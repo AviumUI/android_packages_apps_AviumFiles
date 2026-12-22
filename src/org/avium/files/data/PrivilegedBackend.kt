@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.Environment
 import android.os.IBinder
+import android.os.Process
 import android.os.storage.StorageManager
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
@@ -63,6 +64,8 @@ data class PrivilegedCapabilities(
     val rootBinaryPath: String? = null,
     val rootVersion: String = "",
     val mountManagerMessage: String = "",
+    val rootDaemonActive: Boolean = false,
+    val rootDaemonPid: Int = 0,
 ) {
     val hasRoot: Boolean
         get() = rootMethod != RootMethod.NONE
@@ -210,6 +213,22 @@ class PrivilegedBackend(private val context: Context) {
     private val _capabilities = MutableStateFlow(PrivilegedCapabilities())
     val capabilities: StateFlow<PrivilegedCapabilities> = _capabilities.asStateFlow()
 
+    val rootDaemonClient: RootDaemonClient = RootDaemonClient(context.applicationContext) { info ->
+        updateDaemonState(info)
+    }
+
+    private fun updateDaemonState(info: RootDaemonInfo) {
+        val cur = _capabilities.value
+        val active = info.connected && info.pid > 0
+        val pid = if (active) info.pid else 0
+        if (cur.rootDaemonActive != active || cur.rootDaemonPid != pid) {
+            _capabilities.value = cur.copy(
+                rootDaemonActive = active,
+                rootDaemonPid = pid,
+            )
+        }
+    }
+
     private val _activeMounts = MutableStateFlow<List<ActiveImageMount>>(emptyList())
     val activeMounts: StateFlow<List<ActiveImageMount>> = _activeMounts.asStateFlow()
 
@@ -224,7 +243,7 @@ class PrivilegedBackend(private val context: Context) {
     private class PersistentRootShell {
         private data class Session(
             val suPath: String,
-            val process: Process,
+            val process: java.lang.Process,
             val writer: BufferedWriter,
             val reader: BufferedReader,
             val errQueue: LinkedBlockingQueue<String>,
@@ -499,6 +518,7 @@ class PrivilegedBackend(private val context: Context) {
     }
 
     fun unbind() {
+        rootDaemonClient.disconnect()
         persistentShell.close()
         if (isBound) {
             runCatching { context.unbindService(connection) }
@@ -557,12 +577,25 @@ class PrivilegedBackend(private val context: Context) {
                 }
             }
             val rootDeferred = async {
-                detectRootInternal()
+                // Fast path: zero-su re-attach to an already running background aviumfiles_rootd (< 2 ms)
+                if (rootDaemonClient.ensureConnected(suPath = null)) {
+                    resolveCachedOrDaemonRootIdentity()
+                } else {
+                    val detected = detectRootInternal()
+                    if (detected.first != RootMethod.NONE) {
+                        saveRootIdentityCache(detected)
+                        // Bootstrap persistent background daemon in one shot so subsequent calls need zero su
+                        rootDaemonClient.ensureConnected(detected.second)
+                    }
+                    detected
+                }
             }
             mmDeferred.await() to rootDeferred.await()
         }
 
         val (rootMethod, rootPath, rootVersion) = rootInfo
+        val daemonInfo = rootDaemonClient.info.value
+        val daemonActive = daemonInfo.connected && daemonInfo.pid > 0
         val caps = PrivilegedCapabilities(
             mountManagerAvailable = mmProbe.available,
             mountnsAvailable = mmProbe.mountns,
@@ -573,9 +606,98 @@ class PrivilegedBackend(private val context: Context) {
             rootBinaryPath = rootPath,
             rootVersion = rootVersion,
             mountManagerMessage = mmProbe.message,
+            rootDaemonActive = daemonActive,
+            rootDaemonPid = if (daemonActive) daemonInfo.pid else 0,
         )
         _capabilities.value = caps
         caps
+    }
+
+    suspend fun ensureRootDaemon(): Boolean = withContext(Dispatchers.IO) {
+        if (rootDaemonClient.isConnected) return@withContext true
+        val caps = _capabilities.value
+        val suPath = if (caps.hasRoot) caps.rootBinaryPath ?: "su" else null
+        val ok = rootDaemonClient.ensureConnected(suPath)
+        updateDaemonState(rootDaemonClient.info.value)
+        ok
+    }
+
+    suspend fun restartRootDaemon(): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val caps = _capabilities.value
+            val suPath = caps.rootBinaryPath ?: findExecutableSuPath()
+            if (!caps.hasRoot && suPath == null) {
+                throw SecurityException("Root access is required to restart root daemon")
+            }
+            runCatching { rootDaemonClient.shutdown() }
+            persistentShell.close()
+            val ok = rootDaemonClient.ensureConnected(suPath ?: "su", forceBootstrap = true)
+            val info = rootDaemonClient.info.value
+            updateDaemonState(info)
+            if (!ok || !info.connected || info.pid <= 0) {
+                throw IllegalStateException("Failed to start persistent root daemon")
+            }
+            info.pid
+        }
+    }
+
+    suspend fun stopRootDaemon(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            rootDaemonClient.shutdown()
+            persistentShell.close()
+            updateDaemonState(RootDaemonInfo())
+        }
+    }
+
+    private fun findExecutableSuPath(): String? {
+        for (p in SU_CANDIDATE_PATHS) {
+            val f = File(p)
+            if (f.exists() && f.canExecute()) return p
+        }
+        return null
+    }
+
+    private fun rootIdentityCacheFile(): File = File(context.cacheDir, "rootd_ctl/root_identity.txt")
+
+    private fun saveRootIdentityCache(triple: Triple<RootMethod, String?, String>) {
+        runCatching {
+            val f = rootIdentityCacheFile()
+            f.parentFile?.mkdirs()
+            f.writeText("${triple.first.name}\n${triple.second.orEmpty()}\n${triple.third}\n", Charsets.UTF_8)
+        }
+    }
+
+    private suspend fun resolveCachedOrDaemonRootIdentity(): Triple<RootMethod, String?, String> {
+        val cur = _capabilities.value
+        if (cur.hasRoot) {
+            return Triple(cur.rootMethod, cur.rootBinaryPath, cur.rootVersion)
+        }
+        val cached = runCatching {
+            val f = rootIdentityCacheFile()
+            if (!f.exists()) return@runCatching null
+            val lines = f.readLines(Charsets.UTF_8)
+            val method = lines.getOrNull(0)?.trim()?.let { name ->
+                runCatching { RootMethod.valueOf(name) }.getOrNull()
+            } ?: return@runCatching null
+            if (method == RootMethod.NONE) return@runCatching null
+            val path = lines.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+            val ver = lines.getOrNull(2)?.trim().orEmpty()
+            Triple(method, path, ver)
+        }.getOrNull()
+        if (cached != null) return cached
+
+        val suPath = findExecutableSuPath() ?: "su"
+        val method = when {
+            suPath.contains("/ksu/") -> RootMethod.KERNELSU
+            suPath.contains("/ap/") -> RootMethod.APATCH
+            rootDaemonClient.stat("/data/adb/ksu").getOrNull()?.exists == true -> RootMethod.KERNELSU
+            rootDaemonClient.stat("/data/adb/ap").getOrNull()?.exists == true -> RootMethod.APATCH
+            rootDaemonClient.stat("/data/adb/magisk").getOrNull()?.exists == true -> RootMethod.MAGISK
+            else -> RootMethod.SU
+        }
+        val identity = Triple(method, suPath, "")
+        saveRootIdentityCache(identity)
+        return identity
     }
 
     private suspend fun detectRootInternal(): Triple<RootMethod, String?, String> {
@@ -637,6 +759,14 @@ class PrivilegedBackend(private val context: Context) {
     }
 
     suspend fun runRoot(cmd: String, timeoutSec: Long = 120L): RootResult = withContext(Dispatchers.IO) {
+        if (ensureRootDaemon()) {
+            val rpc = rootDaemonClient.exec(cmd, timeoutSec)
+            rpc.getOrNull()?.let { r ->
+                return@withContext RootResult(exitCode = r.exitCode, stdout = r.stdout, stderr = r.stderr)
+            }
+            val err = rpc.exceptionOrNull()
+            if (err is CancellationException) throw err
+        }
         val suPath = _capabilities.value.rootBinaryPath ?: "su"
         if (timeoutSec <= 30L) {
             persistentShell.exec(suPath, cmd, timeoutSec)?.let { return@withContext it }
@@ -645,7 +775,7 @@ class PrivilegedBackend(private val context: Context) {
     }
 
     private suspend fun execCommandCancellable(args: List<String>, timeoutSec: Long): RootResult {
-        var proc: Process? = null
+        var proc: java.lang.Process? = null
         val completed = AtomicBoolean(false)
         val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
             if (cause != null && !completed.get()) {
@@ -719,6 +849,51 @@ class PrivilegedBackend(private val context: Context) {
             val caps = _capabilities.value
 
             if (caps.hasRoot) {
+                if (ensureRootDaemon()) {
+                    val rpc = rootDaemonClient.listDir(cleanPath, showHidden)
+                    val daemonEntries = rpc.getOrNull()
+                    if (daemonEntries != null) {
+                        val mimeMap = MimeTypeMap.getSingleton()
+                        val items = ArrayList<FileItem>(daemonEntries.size)
+                        for (e in daemonEntries) {
+                            val name = e.name
+                            if (name.isEmpty() || name == "." || name == "..") continue
+                            val hidden = name.startsWith(".")
+                            if (!showHidden && hidden) continue
+                            val isDir = e.isDir || (e.isSymlink && e.symlinkTargetIsDir)
+                            val fullPath = if (cleanPath == "/") "/$name" else "$cleanPath/$name"
+                            val ext = if (isDir) "" else name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                            val mime = if (isDir) {
+                                "vnd.android.document/directory"
+                            } else {
+                                mimeMap.getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                            }
+                            items.add(
+                                FileItem(
+                                    path = fullPath,
+                                    name = name,
+                                    isDirectory = isDir,
+                                    sizeBytes = if (isDir) 0L else e.size.coerceAtLeast(0L),
+                                    lastModifiedMillis = e.mtimeSec * 1000L,
+                                    extension = ext,
+                                    mimeType = mime,
+                                    isHidden = hidden,
+                                    isSymlink = e.isSymlink,
+                                    childCount = -1,
+                                    permissions = formatUnixMode(e.mode, e.isDir, e.isSymlink),
+                                    canRead = true,
+                                    canWrite = false,
+                                ),
+                            )
+                        }
+                        return@runCatching sortItems(items, sortField, sortOrder, foldersFirst)
+                    }
+                    val err = rpc.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    if (err is RootDaemonException && err.errnoVal == 20) {
+                        throw IllegalArgumentException("Not a directory: $cleanPath")
+                    }
+                }
                 val qPath = shellQuote(cleanPath)
                 val targetPath = if (cleanPath == "/") "/" else "$cleanPath/"
                 val qTarget = shellQuote(targetPath)
@@ -846,6 +1021,16 @@ class PrivilegedBackend(private val context: Context) {
                 if (!_capabilities.value.hasRoot) {
                     throw SecurityException("Root access required to read $path")
                 }
+                if (ensureRootDaemon()) {
+                    val rpc = rootDaemonClient.readFile(path, 0L, maxBytes)
+                    val res = rpc.getOrNull()
+                    if (res != null) {
+                        return@runCatching String(res.data, Charsets.UTF_8) to res.truncated
+                    }
+                    val err = rpc.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    if (err is RootDaemonException) throw err
+                }
                 val qPath = shellQuote(path)
                 val res = runRoot("head -c ${maxBytes + 1} $qPath", timeoutSec = 15L)
                 if (!res.isSuccess && res.stdout.isEmpty()) {
@@ -871,6 +1056,30 @@ class PrivilegedBackend(private val context: Context) {
                 while (dest.exists()) {
                     dest = File(outDir, "${baseName}_$idx")
                     idx++
+                }
+                if (ensureRootDaemon()) {
+                    val myUid = Process.myUid()
+                    val rpc = rootDaemonClient.copyFile(
+                        srcPath = path,
+                        dstPath = dest.absolutePath,
+                        srcOffset = 0L,
+                        length = -1L,
+                        chmodMode = 0x1A4,
+                        chownUid = myUid,
+                        chownGid = myUid,
+                    )
+                    if (rpc.isSuccess) {
+                        return@runCatching dest
+                    }
+                    val err = rpc.exceptionOrNull()
+                    if (err is CancellationException) {
+                        runCatching { dest.delete() }
+                        throw err
+                    }
+                    if (err is RootDaemonException) {
+                        runCatching { dest.delete() }
+                        throw err
+                    }
                 }
                 val res = runRoot(
                     "cp -f ${shellQuote(path)} ${shellQuote(dest.absolutePath)} && chmod 644 ${shellQuote(dest.absolutePath)}",
@@ -917,6 +1126,32 @@ class PrivilegedBackend(private val context: Context) {
             }
 
             if (caps.hasRoot) {
+                var daemonListed = false
+                if (ensureRootDaemon()) {
+                    val rpc = rootDaemonClient.listPartitions()
+                    val daemonParts = rpc.getOrNull()
+                    if (daemonParts != null) {
+                        daemonListed = true
+                        for (p in daemonParts) {
+                            if (p.name.isBlank() || p.name == "control") continue
+                            val devPath = p.byNamePath.ifBlank { p.realPath }
+                            val isMapper = devPath.startsWith("/dev/block/mapper/")
+                            val key = "${if (isMapper) "m:" else "p:"}${p.name}"
+                            val existing = resultMap[key]
+                            resultMap[key] = DevicePartitionInfo(
+                                name = p.name,
+                                devPath = devPath,
+                                realPath = p.realPath.ifBlank { devPath },
+                                sizeBytes = if (p.sizeBytes > 0L) p.sizeBytes else existing?.sizeBytes ?: 0L,
+                                isMapper = isMapper,
+                                fsType = p.fsType.ifBlank { existing?.fsType.orEmpty() },
+                            )
+                        }
+                    } else if (rpc.exceptionOrNull() is CancellationException) {
+                        throw rpc.exceptionOrNull()!!
+                    }
+                }
+                if (!daemonListed) {
                 val script = """
                     scan_dir() {
                       dir="${'$'}1"; kind="${'$'}2"
@@ -989,6 +1224,7 @@ class PrivilegedBackend(private val context: Context) {
                         fsType = existing?.fsType.orEmpty(),
                     )
                 }
+                }
             }
 
             resultMap.values.sortedWith(
@@ -1008,10 +1244,42 @@ class PrivilegedBackend(private val context: Context) {
                 throw SecurityException("Root access (KernelSU / Magisk / su) is required to dump raw partitions")
             }
             destFile.parentFile?.mkdirs()
-            val qSrc = shellQuote(part.realPath.ifBlank { part.devPath })
-            val qDst = shellQuote(destFile.absolutePath)
-
+            val srcDev = part.realPath.ifBlank { part.devPath }
             val total = part.sizeBytes.coerceAtLeast(0L)
+
+            if (ensureRootDaemon()) {
+                val myUid = Process.myUid()
+                var lastEmitMs = 0L
+                val rpc = rootDaemonClient.copyFile(
+                    srcPath = srcDev,
+                    dstPath = destFile.absolutePath,
+                    srcOffset = 0L,
+                    length = -1L,
+                    chmodMode = 0x1A4,
+                    chownUid = myUid,
+                    chownGid = myUid,
+                    onProgress = { copied, streamTotal ->
+                        val now = System.currentTimeMillis()
+                        val effectiveTotal = if (streamTotal > 0L) streamTotal else maxOf(total, copied)
+                        if (lastEmitMs == 0L || now - lastEmitMs >= 150L || copied >= effectiveTotal) {
+                            lastEmitMs = now
+                            onProgress(copied, effectiveTotal)
+                        }
+                    },
+                )
+                if (rpc.isSuccess) {
+                    val finalSize = rpc.getOrDefault(0L).let { if (it > 0L) it else runCatching { destFile.length() }.getOrDefault(total) }
+                    onProgress(finalSize, maxOf(total, finalSize))
+                    return@runCatching destFile
+                }
+                val err = rpc.exceptionOrNull()
+                runCatching { destFile.delete() }
+                if (err is CancellationException) throw err
+                if (err is RootDaemonException) throw err
+            }
+
+            val qSrc = shellQuote(srcDev)
+            val qDst = shellQuote(destFile.absolutePath)
             val progressJob = launch(Dispatchers.IO) {
                 while (isActive) {
                     val written = runCatching { destFile.length() }.getOrDefault(0L)
@@ -1468,6 +1736,41 @@ class PrivilegedBackend(private val context: Context) {
             }
 
             if (caps.hasRoot) {
+                if (ensureRootDaemon()) {
+                    val rpc = rootDaemonClient.listDsu()
+                    val daemonDsu = rpc.getOrNull()
+                    if (daemonDsu != null) {
+                        val parts = daemonDsu.map { d ->
+                            DsuPartitionUi(
+                                slot = "gsi",
+                                name = d.name,
+                                mapped = true,
+                                blockDevice = d.devicePath.ifBlank { "/dev/block/mapper/${d.name}" },
+                                verityDevice = "",
+                                mountPath = d.mountPoint,
+                                fsType = d.fsType,
+                                sizeBytes = d.sizeBytes.coerceAtLeast(0L),
+                                readOnly = d.readOnly,
+                                hasAvbHashtree = false,
+                                inUseByRunningDsu = false,
+                            )
+                        }
+                        return@runCatching if (parts.isEmpty()) emptyList() else listOf(
+                            DsuSlotUi(
+                                slot = "gsi",
+                                active = true,
+                                running = false,
+                                enabled = true,
+                                partitions = parts,
+                                userdataExternalMounted = false,
+                                userdataExternalPath = "",
+                                isRootFallback = true,
+                            ),
+                        )
+                    } else if (rpc.exceptionOrNull() is CancellationException) {
+                        throw rpc.exceptionOrNull()!!
+                    }
+                }
                 val script = """
                     set -- /dev/block/mapper/*_gsi*
                     if [ ! -e "${'$'}1" ]; then
@@ -2116,6 +2419,53 @@ class PrivilegedBackend(private val context: Context) {
         if (mnt in protectedExact) return true
         return mnt.startsWith("/system/") || mnt.startsWith("/vendor/") ||
             mnt.startsWith("/apex/") || mnt == "/data/user/0"
+    }
+
+    private fun formatUnixMode(mode: Int, isDir: Boolean, isSymlink: Boolean): String {
+        val sb = StringBuilder(10)
+        val fileType = mode and 0xF000
+        sb.append(
+            when {
+                isSymlink || fileType == 0xA000 -> 'l'
+                isDir || fileType == 0x4000 -> 'd'
+                fileType == 0x6000 -> 'b'
+                fileType == 0x2000 -> 'c'
+                fileType == 0x1000 -> 'p'
+                fileType == 0xC000 -> 's'
+                else -> '-'
+            },
+        )
+        sb.append(if ((mode and 0x100) != 0) 'r' else '-')
+        sb.append(if ((mode and 0x080) != 0) 'w' else '-')
+        sb.append(
+            when {
+                (mode and 0x800) != 0 && (mode and 0x040) != 0 -> 's'
+                (mode and 0x800) != 0 -> 'S'
+                (mode and 0x040) != 0 -> 'x'
+                else -> '-'
+            },
+        )
+        sb.append(if ((mode and 0x020) != 0) 'r' else '-')
+        sb.append(if ((mode and 0x010) != 0) 'w' else '-')
+        sb.append(
+            when {
+                (mode and 0x400) != 0 && (mode and 0x008) != 0 -> 's'
+                (mode and 0x400) != 0 -> 'S'
+                (mode and 0x008) != 0 -> 'x'
+                else -> '-'
+            },
+        )
+        sb.append(if ((mode and 0x004) != 0) 'r' else '-')
+        sb.append(if ((mode and 0x002) != 0) 'w' else '-')
+        sb.append(
+            when {
+                (mode and 0x200) != 0 && (mode and 0x001) != 0 -> 't'
+                (mode and 0x200) != 0 -> 'T'
+                (mode and 0x001) != 0 -> 'x'
+                else -> '-'
+            },
+        )
+        return sb.toString()
     }
 
     private fun sortItems(

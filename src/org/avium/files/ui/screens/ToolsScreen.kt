@@ -61,6 +61,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
 import org.avium.files.R
 import org.avium.files.data.ActiveImageMount
 import org.avium.files.data.DevicePartitionInfo
@@ -74,6 +76,7 @@ import org.avium.files.data.PrivilegedCapabilities
 import org.avium.files.data.RootMethod
 import org.avium.files.ui.DsuFbePromptState
 import org.avium.files.ui.FilesUiState
+import org.avium.files.ui.FilesViewModel
 import org.avium.files.ui.theme.ExpressiveShapes
 import org.avium.files.ui.theme.formatBytes
 import java.util.Locale
@@ -111,9 +114,19 @@ fun ToolsScreen(
     onDismissDsuFbePrompt: () -> Unit,
     onRefreshPartitions: () -> Unit,
     onDumpPartition: (DevicePartitionInfo) -> Unit,
+    onRestartRootDaemon: (() -> Unit)? = null,
+    onStopRootDaemon: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val caps = state.capabilities
+    val fallbackVm: FilesViewModel? =
+        if ((onRestartRootDaemon == null || onStopRootDaemon == null) && LocalViewModelStoreOwner.current != null) {
+            viewModel<FilesViewModel>()
+        } else {
+            null
+        }
+    val effectiveRestartRootDaemon: () -> Unit = onRestartRootDaemon ?: { fallbackVm?.restartRootDaemon() }
+    val effectiveStopRootDaemon: () -> Unit = onStopRootDaemon ?: { fallbackVm?.stopRootDaemon() }
 
     var showMountPathDialog by remember { mutableStateOf(false) }
     var showFsRepairDialog by remember { mutableStateOf(false) }
@@ -155,6 +168,8 @@ fun ToolsScreen(
                     onRedetect = onRedetectCapabilities,
                     onStartBlockd = onStartBlockdAsRoot,
                     onOpenRoot = onOpenRootDirectory,
+                    onRestartRootDaemon = effectiveRestartRootDaemon,
+                    onStopRootDaemon = effectiveStopRootDaemon,
                 )
             }
 
@@ -502,6 +517,8 @@ private fun PrivilegedStatusCard(
     onRedetect: () -> Unit,
     onStartBlockd: () -> Unit,
     onOpenRoot: () -> Unit,
+    onRestartRootDaemon: () -> Unit,
+    onStopRootDaemon: () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -596,6 +613,17 @@ private fun PrivilegedStatusCard(
                     RootMethod.NONE -> "Root: OFF"
                 }
                 StatusPillBadge(label = rootLabel, active = caps.hasRoot)
+                if (caps.rootDaemonActive && caps.rootDaemonPid > 0) {
+                    StatusPillBadge(
+                        label = stringResource(R.string.tools_root_daemon_active, caps.rootDaemonPid),
+                        active = true,
+                    )
+                } else if (caps.hasRoot) {
+                    StatusPillBadge(
+                        label = stringResource(R.string.tools_root_daemon_inactive),
+                        active = false,
+                    )
+                }
                 StatusPillBadge(label = "StorageManager", active = true)
             }
 
@@ -623,6 +651,36 @@ private fun PrivilegedStatusCard(
                         shape = CircleShape,
                     ) {
                         Text(stringResource(R.string.tools_start_blockd_root))
+                    }
+                }
+                if (caps.hasRoot) {
+                    FilledTonalButton(
+                        onClick = onRestartRootDaemon,
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_refresh),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.tools_root_daemon_restart))
+                    }
+                    if (caps.rootDaemonActive) {
+                        FilledTonalButton(
+                            onClick = onStopRootDaemon,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_close),
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.tools_root_daemon_stop))
+                        }
                     }
                 }
             }

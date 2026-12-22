@@ -260,4 +260,12 @@
     <string name="dialog_go_to_path_hint">輸入目錄路徑</string>
     <string name="extract_into_subfolder">解壓縮至同名資料夾「%1$s/」（推薦）</string>
     <string name="extract_into_current">直接解壓縮至目前目錄</string>
+
+    <!-- 常駐 Root 守護程式 -->
+    <string name="tools_root_daemon_active">Root 常駐程式 · PID %1$d</string>
+    <string name="tools_root_daemon_inactive">Root 常駐程式：已停止</string>
+    <string name="tools_root_daemon_restart">重啟常駐程式</string>
+    <string name="tools_root_daemon_stop">停止常駐程式</string>
+    <string name="msg_root_daemon_restarted">Root 常駐程式已重啟（PID %1$d）</string>
+    <string name="msg_root_daemon_stopped">Root 常駐程式已停止</string>
 </resources>

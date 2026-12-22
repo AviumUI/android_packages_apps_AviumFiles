@@ -347,3 +347,29 @@ target_link_libraries(aviumfiles_archive
         -Wl,--no-whole-archive
         ${log-lib}
 )
+
+add_executable(aviumfiles_rootd
+    rootd_main.cpp
+)
+
+set_target_properties(aviumfiles_rootd PROPERTIES
+    OUTPUT_NAME "aviumfiles_rootd"
+    PREFIX "lib"
+    SUFFIX ".so"
+)
+
+target_compile_definitions(aviumfiles_rootd PRIVATE
+    _FILE_OFFSET_BITS=64
+)
+
+target_compile_options(aviumfiles_rootd PRIVATE
+    -O2
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+)
+
+target_link_libraries(aviumfiles_rootd
+    PRIVATE
+        ${log-lib}
+)

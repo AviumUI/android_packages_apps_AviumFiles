@@ -36,3 +36,32 @@ cc_library_shared {
         "-fexceptions",
     ],
 }
+
+cc_binary {
+    name: "aviumfiles_rootd",
+    sdk_version: "current",
+    min_sdk_version: "29",
+    stl: "c++_static",
+    system_ext_specific: true,
+    cpp_std: "c++17",
+    srcs: [
+        "rootd_main.cpp",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    cflags: [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-D_FILE_OFFSET_BITS=64",
+    ],
+}
+
+java_genrule {
+    name: "aviumfiles_rootd_asset",
+    device_first_srcs: [":aviumfiles_rootd"],
+    out: ["aviumfiles_rootd"],
+    cmd: "cp $(in) $(out)",
+}

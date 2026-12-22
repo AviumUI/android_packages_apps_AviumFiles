@@ -260,4 +260,12 @@
     <string name="dialog_go_to_path_hint">输入目录路径</string>
     <string name="extract_into_subfolder">解压到同名文件夹「%1$s/」（推荐）</string>
     <string name="extract_into_current">直接解压到当前目录</string>
+
+    <!-- 常驻 Root 守护进程 -->
+    <string name="tools_root_daemon_active">Root 守护进程 · PID %1$d</string>
+    <string name="tools_root_daemon_inactive">Root 守护进程：已停止</string>
+    <string name="tools_root_daemon_restart">重启守护进程</string>
+    <string name="tools_root_daemon_stop">停止守护进程</string>
+    <string name="msg_root_daemon_restarted">Root 守护进程已重启（PID %1$d）</string>
+    <string name="msg_root_daemon_stopped">Root 守护进程已停止</string>
 </resources>
