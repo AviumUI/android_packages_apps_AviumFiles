@@ -1,0 +1,945 @@
+/*
+ * Copyright (C) 2026 The AviumUI Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.avium.files.ui
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import org.avium.files.R
+import org.avium.files.data.ClipboardOp
+import org.avium.files.data.FileItem
+import org.avium.files.data.FsRepairMode
+import org.avium.files.data.SuperImageEngine
+import org.avium.files.data.ViewMode
+import org.avium.files.ui.components.CompressDialog
+import org.avium.files.ui.components.ConfirmDeleteDialog
+import org.avium.files.ui.components.FileItemMenuSheet
+import org.avium.files.ui.components.FilePropertiesSheet
+import org.avium.files.ui.components.OperationProgressDialog
+import org.avium.files.ui.components.RenameFileDialog
+import org.avium.files.ui.components.SortAndViewSheet
+import org.avium.files.ui.components.TextInputDialog
+import org.avium.files.ui.screens.BrowserScreen
+import org.avium.files.ui.screens.CategoriesScreen
+import org.avium.files.ui.screens.HomeScreen
+import org.avium.files.ui.screens.ToolsScreen
+import org.avium.files.ui.theme.AviumFilesTheme
+import org.avium.files.ui.viewers.ImageViewerDialog
+import org.avium.files.ui.viewers.SuperImageViewerDialog
+import org.avium.files.ui.viewers.TextEditorDialog
+import org.avium.files.ui.viewers.ZipViewerDialog
+import java.io.File
+
+private enum class FilesTab {
+    HOME,
+    FILES,
+    CATEGORIES,
+    TOOLS,
+}
+
+private sealed interface IncomingAction {
+    data class OpenFolder(val path: String) : IncomingAction
+    data class OpenArchive(val item: FileItem) : IncomingAction
+}
+
+private data class SuperViewerTarget(
+    val sourcePath: String,
+    val isLiveSuper: Boolean,
+)
+
+class FilesActivity : ComponentActivity() {
+
+    private val viewModel: FilesViewModel by viewModels()
+    private val pendingIntentAction = MutableStateFlow<IncomingAction?>(null)
+    private var mediaReceiverRegistered = false
+
+    private val mediaVolumeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            viewModel.refreshAll()
+            viewModel.refreshToolsData()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        handleIncomingIntent(intent)
+
+        setContent {
+            AviumFilesTheme {
+                FilesAppRoot(
+                    viewModel = viewModel,
+                    incomingActionFlow = pendingIntentAction,
+                    onConsumeIncomingAction = { pendingIntentAction.value = null },
+                    onRequestAllFilesAccess = ::openAllFilesAccessSettings,
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (!mediaReceiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_MEDIA_MOUNTED)
+                addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+                addAction(Intent.ACTION_MEDIA_REMOVED)
+                addAction(Intent.ACTION_MEDIA_EJECT)
+                addDataScheme("file")
+            }
+            registerReceiver(mediaVolumeReceiver, filter, Context.RECEIVER_EXPORTED)
+            mediaReceiverRegistered = true
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (mediaReceiverRegistered) {
+            runCatching { unregisterReceiver(mediaVolumeReceiver) }
+            mediaReceiverRegistered = false
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshPermission()
+    }
+
+    private fun openAllFilesAccessSettings() {
+        val packageUri = Uri.parse("package:$packageName")
+        val appIntent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, packageUri)
+        val fallbackIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+        runCatching { startActivity(appIntent) }
+            .onFailure { runCatching { startActivity(fallbackIntent) } }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null || intent.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        val mime = intent.type.orEmpty()
+
+        val directFile = resolveDirectFile(uri)
+        if (directFile != null) {
+            if (directFile.isDirectory || mime == "resource/folder") {
+                pendingIntentAction.value = IncomingAction.OpenFolder(directFile.absolutePath)
+                return
+            }
+            if (directFile.isFile) {
+                pendingIntentAction.value = IncomingAction.OpenArchive(fileToItem(directFile, mime))
+                return
+            }
+        }
+
+        if (uri.scheme == "content") {
+            val copied = copyContentUriToCache(uri)
+            if (copied != null) {
+                pendingIntentAction.value = IncomingAction.OpenArchive(fileToItem(copied, mime))
+            }
+        }
+    }
+
+    private fun resolveDirectFile(uri: Uri): File? {
+        if (uri.scheme == "file") {
+            return uri.path?.let { File(it) }
+        }
+        val path = uri.path ?: return null
+        val candidate = File(path)
+        if (candidate.exists()) return candidate
+        return null
+    }
+
+    private fun copyContentUriToCache(uri: Uri): File? {
+        return runCatching {
+            var displayName = "archive.zip"
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val name = c.getString(0)
+                    if (!name.isNullOrBlank()) displayName = name.substringAfterLast('/')
+                }
+            }
+            val dir = File(cacheDir, "incoming_archives").apply { mkdirs() }
+            val outFile = File(dir, displayName)
+            contentResolver.openInputStream(uri)?.use { input ->
+                outFile.outputStream().use { output -> input.copyTo(output) }
+            }
+            outFile
+        }.getOrNull()
+    }
+
+    private fun fileToItem(file: File, mime: String): FileItem {
+        val name = file.name
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return FileItem(
+            path = file.absolutePath,
+            name = name,
+            isDirectory = file.isDirectory,
+            sizeBytes = if (file.isDirectory) 0L else file.length(),
+            lastModifiedMillis = file.lastModified(),
+            extension = ext,
+            mimeType = mime,
+            isHidden = name.startsWith("."),
+            isSymlink = false,
+            childCount = 0,
+            permissions = "",
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FilesAppRoot(
+    viewModel: FilesViewModel,
+    incomingActionFlow: MutableStateFlow<IncomingAction?>,
+    onConsumeIncomingAction: () -> Unit,
+    onRequestAllFilesAccess: () -> Unit,
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val incomingAction by incomingActionFlow.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
+
+    var currentTab by rememberSaveable { mutableStateOf(FilesTab.HOME) }
+
+    // Modal sheets, dialogs, and viewers state
+    var menuItem by remember { mutableStateOf<FileItem?>(null) }
+    var propertiesItem by remember { mutableStateOf<FileItem?>(null) }
+    var showSortSheet by remember { mutableStateOf(false) }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var showNewFileDialog by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<FileItem?>(null) }
+    var compressTargetPaths by remember { mutableStateOf<List<String>?>(null) }
+    var deleteTargets by remember { mutableStateOf<List<FileItem>?>(null) }
+    var imageViewerState by remember { mutableStateOf<Pair<List<FileItem>, Int>?>(null) }
+    var textEditorItem by remember { mutableStateOf<FileItem?>(null) }
+    var archiveViewerItem by remember { mutableStateOf<FileItem?>(null) }
+    var superViewerTarget by remember { mutableStateOf<SuperViewerTarget?>(null) }
+
+    LaunchedEffect(viewModel) {
+        viewModel.events.collect { message ->
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    LaunchedEffect(incomingAction) {
+        when (val action = incomingAction) {
+            is IncomingAction.OpenFolder -> {
+                currentTab = FilesTab.FILES
+                viewModel.navigateTo(action.path)
+                onConsumeIncomingAction()
+            }
+
+            is IncomingAction.OpenArchive -> {
+                currentTab = FilesTab.FILES
+                archiveViewerItem = action.item
+                onConsumeIncomingAction()
+            }
+
+            null -> Unit
+        }
+    }
+
+    val canHandleBack = state.selectedPaths.isNotEmpty() ||
+        (currentTab == FilesTab.FILES && state.searchQuery.isNotBlank()) ||
+        (currentTab == FilesTab.FILES && isInsideSubfolder(state)) ||
+        currentTab != FilesTab.HOME
+
+    BackHandler(enabled = canHandleBack) {
+        when {
+            state.selectedPaths.isNotEmpty() -> viewModel.clearSelection()
+            currentTab == FilesTab.FILES && state.searchQuery.isNotBlank() -> viewModel.setSearchQuery("")
+            currentTab == FilesTab.FILES && viewModel.navigateUp() -> Unit
+            currentTab != FilesTab.HOME -> {
+                viewModel.clearSelection()
+                currentTab = FilesTab.HOME
+            }
+        }
+    }
+
+    fun handleOpenItem(item: FileItem, contextList: List<FileItem>) {
+        when {
+            item.isDirectory -> {
+                currentTab = FilesTab.FILES
+                viewModel.navigateTo(item.path)
+            }
+
+            viewModel.isImgFile(item) -> {
+                coroutineScope.launch {
+                    val isSuper = item.name.lowercase().startsWith("super") || viewModel.checkIsSuperImage(item.path)
+                    if (isSuper) {
+                        superViewerTarget = SuperViewerTarget(item.path, isLiveSuper = false)
+                    } else if (state.capabilities.canMountImages) {
+                        menuItem = item
+                    } else {
+                        viewModel.openExternally(item)
+                    }
+                }
+            }
+
+            viewModel.isImageFile(item) -> {
+                val siblingImages = contextList.filter { viewModel.isImageFile(it) }
+                val images = siblingImages.ifEmpty { listOf(item) }
+                val index = images.indexOfFirst { it.path == item.path }.coerceAtLeast(0)
+                imageViewerState = images to index
+            }
+
+            viewModel.isSupportedArchive(item) -> {
+                archiveViewerItem = item
+            }
+
+            viewModel.isTextEditable(item) -> {
+                textEditorItem = item
+            }
+
+            else -> {
+                viewModel.openExternally(item)
+            }
+        }
+    }
+
+    val isCurrentBookmarked = remember(state.bookmarks, state.currentPath) {
+        state.bookmarks.any { it.path == state.currentPath }
+    }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = {
+                    val titleText = when {
+                        state.selectedPaths.isNotEmpty() ->
+                            stringResource(R.string.selected_count, state.selectedPaths.size)
+                        currentTab == FilesTab.HOME -> stringResource(R.string.app_name)
+                        currentTab == FilesTab.FILES ->
+                            state.activeVolume?.label ?: stringResource(R.string.nav_files)
+                        currentTab == FilesTab.CATEGORIES -> stringResource(R.string.nav_categories)
+                        else -> stringResource(R.string.nav_tools)
+                    }
+                    Text(
+                        text = titleText,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                },
+                navigationIcon = {
+                    if (state.selectedPaths.isNotEmpty()) {
+                        IconButton(onClick = { viewModel.clearSelection() }) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_close),
+                                contentDescription = stringResource(R.string.action_clear),
+                            )
+                        }
+                    } else if (currentTab == FilesTab.FILES && isInsideSubfolder(state)) {
+                        IconButton(onClick = { viewModel.navigateUp() }) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_arrow_back),
+                                contentDescription = stringResource(R.string.action_close),
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = {
+                            if (currentTab == FilesTab.TOOLS) {
+                                viewModel.detectCapabilitiesAndRefreshTools()
+                            } else {
+                                viewModel.refreshAll()
+                            }
+                        },
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_refresh),
+                            contentDescription = stringResource(R.string.action_refresh),
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+            )
+        },
+        bottomBar = {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            ) {
+                NavigationBarItem(
+                    selected = currentTab == FilesTab.HOME,
+                    onClick = {
+                        viewModel.clearSelection()
+                        currentTab = FilesTab.HOME
+                    },
+                    icon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_home),
+                            contentDescription = stringResource(R.string.nav_home),
+                            modifier = Modifier.size(24.dp),
+                        )
+                    },
+                    label = { Text(stringResource(R.string.nav_home)) },
+                )
+                NavigationBarItem(
+                    selected = currentTab == FilesTab.FILES,
+                    onClick = {
+                        viewModel.clearSelection()
+                        currentTab = FilesTab.FILES
+                    },
+                    icon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_folder),
+                            contentDescription = stringResource(R.string.nav_files),
+                            modifier = Modifier.size(24.dp),
+                        )
+                    },
+                    label = { Text(stringResource(R.string.nav_files)) },
+                )
+                NavigationBarItem(
+                    selected = currentTab == FilesTab.CATEGORIES,
+                    onClick = {
+                        viewModel.clearSelection()
+                        currentTab = FilesTab.CATEGORIES
+                    },
+                    icon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_category),
+                            contentDescription = stringResource(R.string.nav_categories),
+                            modifier = Modifier.size(24.dp),
+                        )
+                    },
+                    label = { Text(stringResource(R.string.nav_categories)) },
+                )
+                NavigationBarItem(
+                    selected = currentTab == FilesTab.TOOLS,
+                    onClick = {
+                        viewModel.clearSelection()
+                        currentTab = FilesTab.TOOLS
+                        viewModel.refreshToolsData()
+                    },
+                    icon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_build),
+                            contentDescription = stringResource(R.string.nav_tools),
+                            modifier = Modifier.size(24.dp),
+                        )
+                    },
+                    label = { Text(stringResource(R.string.nav_tools)) },
+                )
+            }
+        },
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            Crossfade(
+                targetState = currentTab,
+                label = "mainTab",
+            ) { tab ->
+                when (tab) {
+                    FilesTab.HOME -> {
+                        HomeScreen(
+                            state = state,
+                            onRefresh = { viewModel.refreshAll() },
+                            onRequestAllFilesAccess = onRequestAllFilesAccess,
+                            onOpenVolume = { vol ->
+                                viewModel.openVolume(vol)
+                                currentTab = FilesTab.FILES
+                            },
+                            onOpenRootDirectory = {
+                                viewModel.openRootDirectory()
+                                currentTab = FilesTab.FILES
+                            },
+                            onOpenCategory = { cat ->
+                                viewModel.openCategory(cat)
+                                currentTab = FilesTab.CATEGORIES
+                            },
+                            onOpenBookmark = { bookmark ->
+                                viewModel.navigateTo(bookmark.path)
+                                currentTab = FilesTab.FILES
+                            },
+                            onOpenFile = { item, list -> handleOpenItem(item, list) },
+                            onFileMoreClick = { item -> menuItem = item },
+                        )
+                    }
+
+                    FilesTab.FILES -> {
+                        BrowserScreen(
+                            state = state,
+                            isCurrentFolderBookmarked = isCurrentBookmarked,
+                            onRefresh = { viewModel.refreshAll() },
+                            onSelectVolume = { vol -> viewModel.openVolume(vol) },
+                            onNavigateTo = { path -> viewModel.navigateTo(path) },
+                            onSearchQueryChange = { q -> viewModel.setSearchQuery(q) },
+                            onOpenSortSheet = { showSortSheet = true },
+                            onToggleViewMode = {
+                                val next = if (state.viewMode == ViewMode.LIST) {
+                                    ViewMode.GRID
+                                } else {
+                                    ViewMode.LIST
+                                }
+                                viewModel.setViewMode(next)
+                            },
+                            onToggleCurrentBookmark = {
+                                val currentPath = state.currentPath
+                                if (currentPath.isNotBlank()) {
+                                    val label = if (currentPath == state.activeVolume?.path) {
+                                        state.activeVolume?.label ?: File(currentPath).name
+                                    } else {
+                                        File(currentPath).name.ifBlank { currentPath }
+                                    }
+                                    viewModel.toggleBookmark(currentPath, label)
+                                }
+                            },
+                            onOpenItem = { item, list -> handleOpenItem(item, list) },
+                            onToggleSelection = { path -> viewModel.toggleSelection(path) },
+                            onSelectAll = { paths -> viewModel.selectAll(paths) },
+                            onClearSelection = { viewModel.clearSelection() },
+                            onMoreClick = { item -> menuItem = item },
+                            onCopySelected = { paths -> viewModel.stageClipboard(paths, ClipboardOp.COPY) },
+                            onMoveSelected = { paths -> viewModel.stageClipboard(paths, ClipboardOp.MOVE) },
+                            onCompressSelected = { paths -> compressTargetPaths = paths },
+                            onExtractSelected = { archive -> viewModel.extractArchive(archive, null) },
+                            onShareSelected = { items -> viewModel.shareItems(items) },
+                            onDeleteSelected = { items -> deleteTargets = items },
+                            onPasteClipboard = { viewModel.pasteClipboard() },
+                            onCancelClipboard = { viewModel.clearClipboard() },
+                            onRequestNewFolder = { showNewFolderDialog = true },
+                            onRequestNewFile = { showNewFileDialog = true },
+                        )
+                    }
+
+                    FilesTab.CATEGORIES -> {
+                        CategoriesScreen(
+                            state = state,
+                            onSelectCategory = { cat -> viewModel.openCategory(cat) },
+                            onSelectEmptyFolders = { viewModel.openEmptyFolders() },
+                            onRefresh = {
+                                if (state.showingEmptyFolders) {
+                                    viewModel.openEmptyFolders()
+                                } else {
+                                    state.activeCategory?.let { viewModel.openCategory(it) }
+                                        ?: viewModel.refreshAll()
+                                }
+                            },
+                            onToggleViewMode = {
+                                val next = if (state.viewMode == ViewMode.LIST) {
+                                    ViewMode.GRID
+                                } else {
+                                    ViewMode.LIST
+                                }
+                                viewModel.setViewMode(next)
+                            },
+                            onOpenItem = { item, list -> handleOpenItem(item, list) },
+                            onToggleSelection = { path -> viewModel.toggleSelection(path) },
+                            onSelectAll = { paths -> viewModel.selectAll(paths) },
+                            onClearSelection = { viewModel.clearSelection() },
+                            onMoreClick = { item -> menuItem = item },
+                            onCopySelected = { paths ->
+                                viewModel.stageClipboard(paths, ClipboardOp.COPY)
+                                currentTab = FilesTab.FILES
+                            },
+                            onMoveSelected = { paths ->
+                                viewModel.stageClipboard(paths, ClipboardOp.MOVE)
+                                currentTab = FilesTab.FILES
+                            },
+                            onCompressSelected = { paths -> compressTargetPaths = paths },
+                            onExtractSelected = { archive -> viewModel.extractArchive(archive, null) },
+                            onShareSelected = { items -> viewModel.shareItems(items) },
+                            onDeleteSelected = { items -> deleteTargets = items },
+                            onCleanAllEmptyFolders = { folders -> deleteTargets = folders },
+                        )
+                    }
+
+                    FilesTab.TOOLS -> {
+                        ToolsScreen(
+                            state = state,
+                            onRefreshTools = { viewModel.refreshToolsData() },
+                            onRedetectCapabilities = { viewModel.detectCapabilitiesAndRefreshTools() },
+                            onStartBlockdAsRoot = { viewModel.startBlockdAsRoot() },
+                            onOpenRootDirectory = {
+                                viewModel.openRootDirectory()
+                                currentTab = FilesTab.FILES
+                            },
+                            onBrowsePath = { path ->
+                                viewModel.navigateTo(path)
+                                currentTab = FilesTab.FILES
+                            },
+                            onMountImagePath = { path, ro ->
+                                viewModel.mountImageFile(path, readOnly = ro) { mnt ->
+                                    viewModel.navigateTo(mnt)
+                                    currentTab = FilesTab.FILES
+                                }
+                            },
+                            onUnmountImage = { viewModel.unmountImage(it) },
+                            onInspectLiveSuper = {
+                                superViewerTarget = SuperViewerTarget(
+                                    sourcePath = SuperImageEngine.LIVE_SUPER_BLOCK_DEV,
+                                    isLiveSuper = true,
+                                )
+                            },
+                            onMountExternalVolume = { viewModel.mountExternalVolume(it) },
+                            onUnmountExternalVolume = { viewModel.unmountExternalVolume(it) },
+                            onFormatExternalVolume = { viewModel.formatExternalVolume(it) },
+                            onPartitionPublic = { viewModel.partitionPublic(it) },
+                            onPartitionPrivate = { viewModel.partitionPrivate(it) },
+                            onPartitionMixed = { id, ratio -> viewModel.partitionMixed(id, ratio) },
+                            onReadPartitionTable = { viewModel.readPartitionTable(it) },
+                            onCreateExternalPartition = { dev, sz, code ->
+                                viewModel.createExternalPartition(dev, sz, code)
+                            },
+                            onDeleteExternalPartition = { dev, num ->
+                                viewModel.deleteExternalPartition(dev, num)
+                            },
+                            onZapAndInitGpt = { viewModel.zapAndInitGpt(it) },
+                            onRunFsRepair = { target, fs, mode -> viewModel.runFsRepair(target, fs, mode) },
+                            onClearFsRepairResult = { viewModel.clearFsRepairResult() },
+                            onMapDsuPartition = { slot, name, verity, ro ->
+                                viewModel.mapDsuPartition(slot, name, verity, ro)
+                            },
+                            onUnmapDsuPartition = { slot, name -> viewModel.unmapDsuPartition(slot, name) },
+                            onMountDsuPartition = { slot, name, fs, ro ->
+                                viewModel.mountDsuPartition(slot, name, fs, ro)
+                            },
+                            onUnmountDsuPartition = { slot, name, path ->
+                                viewModel.unmountDsuPartition(slot, name, path)
+                            },
+                            onMountDsuUserdataExternal = { slot, uid, secret, ro, fromDialog ->
+                                viewModel.mountDsuUserdataExternal(slot, uid, secret, ro, fromDialog)
+                            },
+                            onUnmountDsuUserdataExternal = { viewModel.unmountDsuUserdataExternal(it) },
+                            onDismissDsuFbePrompt = { viewModel.dismissDsuFbePrompt() },
+                            onRefreshPartitions = { viewModel.refreshDevicePartitions() },
+                            onDumpPartition = { viewModel.dumpPartition(it) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Modal Sheets ----
+
+    if (showSortSheet) {
+        SortAndViewSheet(
+            sortField = state.sortField,
+            sortOrder = state.sortOrder,
+            viewMode = state.viewMode,
+            showHidden = state.showHidden,
+            foldersFirst = state.foldersFirst,
+            onSortField = { viewModel.setSortField(it) },
+            onSortOrder = { viewModel.setSortOrder(it) },
+            onViewMode = { viewModel.setViewMode(it) },
+            onShowHidden = { viewModel.setShowHidden(it) },
+            onFoldersFirst = { viewModel.setFoldersFirst(it) },
+            onDismiss = { showSortSheet = false },
+        )
+    }
+
+    menuItem?.let { item ->
+        val contextList = when (currentTab) {
+            FilesTab.HOME -> state.recentFiles
+            FilesTab.FILES -> if (state.searchQuery.isNotBlank()) state.searchResults else state.entries
+            FilesTab.CATEGORIES -> state.categoryEntries
+            FilesTab.TOOLS -> emptyList()
+        }
+        val canMount = state.capabilities.canMountImages && viewModel.isMountableDiskImage(item)
+        val canSuper = viewModel.isImgFile(item)
+        val canRepair = state.capabilities.canRepairFilesystems && viewModel.isImgFile(item)
+        FileItemMenuSheet(
+            item = item,
+            isBookmarked = viewModel.isBookmarked(item.path),
+            isZip = viewModel.isSupportedArchive(item),
+            isText = viewModel.isTextEditable(item),
+            canMountImage = canMount,
+            canInspectSuper = canSuper,
+            canFsRepair = canRepair,
+            onOpen = {
+                menuItem = null
+                handleOpenItem(item, contextList)
+            },
+            onOpenWith = {
+                menuItem = null
+                viewModel.openExternally(item, chooser = true)
+            },
+            onOpenAsArchive = {
+                menuItem = null
+                archiveViewerItem = item
+            },
+            onMountImage = {
+                menuItem = null
+                viewModel.mountImageFile(item.path, readOnly = true) { mnt ->
+                    viewModel.navigateTo(mnt)
+                    currentTab = FilesTab.FILES
+                }
+            },
+            onInspectSuper = {
+                menuItem = null
+                superViewerTarget = SuperViewerTarget(item.path, isLiveSuper = false)
+            },
+            onFsRepair = {
+                menuItem = null
+                viewModel.runFsRepair(item.path, "auto", FsRepairMode.CHECK_ONLY)
+                currentTab = FilesTab.TOOLS
+            },
+            onRename = {
+                menuItem = null
+                renameTarget = item
+            },
+            onCopy = {
+                menuItem = null
+                viewModel.stageClipboard(listOf(item.path), ClipboardOp.COPY)
+                if (currentTab != FilesTab.FILES) currentTab = FilesTab.FILES
+            },
+            onMove = {
+                menuItem = null
+                viewModel.stageClipboard(listOf(item.path), ClipboardOp.MOVE)
+                if (currentTab != FilesTab.FILES) currentTab = FilesTab.FILES
+            },
+            onShare = {
+                menuItem = null
+                viewModel.shareItems(listOf(item))
+            },
+            onCompress = {
+                menuItem = null
+                compressTargetPaths = listOf(item.path)
+            },
+            onExtract = {
+                menuItem = null
+                viewModel.extractArchive(item, null)
+            },
+            onToggleBookmark = {
+                menuItem = null
+                viewModel.toggleBookmark(item.path, item.name)
+            },
+            onProperties = {
+                menuItem = null
+                propertiesItem = item
+            },
+            onDelete = {
+                menuItem = null
+                deleteTargets = listOf(item)
+            },
+            onDismiss = { menuItem = null },
+        )
+    }
+
+    propertiesItem?.let { item ->
+        FilePropertiesSheet(
+            item = item,
+            computeDirSize = viewModel::computeDirectorySize,
+            computeHashes = viewModel::computeHashes,
+            onDismiss = { propertiesItem = null },
+        )
+    }
+
+    // ---- Dialogs ----
+
+    if (showNewFolderDialog) {
+        TextInputDialog(
+            title = stringResource(R.string.dialog_new_folder_title),
+            label = stringResource(R.string.dialog_name_hint),
+            initialValue = "",
+            confirmText = stringResource(R.string.action_create),
+            onConfirm = { name ->
+                showNewFolderDialog = false
+                viewModel.createFolder(name)
+            },
+            onDismiss = { showNewFolderDialog = false },
+        )
+    }
+
+    if (showNewFileDialog) {
+        TextInputDialog(
+            title = stringResource(R.string.dialog_new_file_title),
+            label = stringResource(R.string.dialog_name_hint),
+            initialValue = "",
+            confirmText = stringResource(R.string.action_create),
+            onConfirm = { name ->
+                showNewFileDialog = false
+                viewModel.createFile(name)
+            },
+            onDismiss = { showNewFileDialog = false },
+        )
+    }
+
+    renameTarget?.let { item ->
+        RenameFileDialog(
+            item = item,
+            onConfirm = { newName ->
+                renameTarget = null
+                viewModel.renameItem(item, newName)
+            },
+            onDismiss = { renameTarget = null },
+        )
+    }
+
+    compressTargetPaths?.let { paths ->
+        val defaultName = if (paths.size == 1) {
+            File(paths.first()).nameWithoutExtension.ifBlank { File(paths.first()).name }
+        } else {
+            "Archive"
+        }
+        CompressDialog(
+            initialName = defaultName,
+            onConfirm = { archiveName, format ->
+                compressTargetPaths = null
+                if (format.equals("tar.gz", ignoreCase = true) ||
+                    archiveName.lowercase().endsWith(".tar.gz") ||
+                    archiveName.lowercase().endsWith(".tgz")
+                ) {
+                    viewModel.compressItemsAsTarGz(paths, archiveName)
+                } else {
+                    viewModel.compressItems(paths, archiveName)
+                }
+            },
+            onDismiss = { compressTargetPaths = null },
+        )
+    }
+
+    deleteTargets?.let { targets ->
+        ConfirmDeleteDialog(
+            count = targets.size,
+            firstName = targets.firstOrNull()?.name,
+            onConfirm = {
+                deleteTargets = null
+                viewModel.deleteItems(targets.map { it.path })
+            },
+            onDismiss = { deleteTargets = null },
+        )
+    }
+
+    state.progress?.let { progress ->
+        OperationProgressDialog(progress = progress)
+    }
+
+    // ---- Built-in Viewers ----
+
+    imageViewerState?.let { (images, initialIndex) ->
+        ImageViewerDialog(
+            images = images,
+            initialIndex = initialIndex,
+            onShare = { viewModel.shareItems(listOf(it)) },
+            onOpenWith = { viewModel.openExternally(it, chooser = true) },
+            onDismiss = { imageViewerState = null },
+        )
+    }
+
+    textEditorItem?.let { item ->
+        val savedMessage = stringResource(R.string.viewer_text_saved)
+        TextEditorDialog(
+            item = item,
+            loadText = { path -> viewModel.readTextFile(path) },
+            saveText = { path, content -> viewModel.writeTextFile(path, content) },
+            onSaved = {
+                coroutineScope.launch { snackbarHostState.showSnackbar(savedMessage) }
+                viewModel.refreshAll()
+            },
+            onDismiss = { textEditorItem = null },
+        )
+    }
+
+    archiveViewerItem?.let { item ->
+        ZipViewerDialog(
+            item = item,
+            loadArchive = { path -> viewModel.listArchiveEntries(path) },
+            onExtractAll = {
+                archiveViewerItem = null
+                viewModel.extractArchive(item, null)
+            },
+            onExtractEntry = { entry ->
+                viewModel.extractArchive(item, entry.name)
+            },
+            onDismiss = { archiveViewerItem = null },
+        )
+    }
+
+    superViewerTarget?.let { target ->
+        SuperImageViewerDialog(
+            sourcePath = target.sourcePath,
+            isLiveSuper = target.isLiveSuper,
+            canMount = state.capabilities.canMountImages,
+            loadSuperInfo = { path, isLive, slot -> viewModel.loadSuperImageInfo(path, isLive, slot) },
+            onExtractPartition = { info, part -> viewModel.extractSuperPartition(info, part) },
+            onMountPartition = { info, part ->
+                superViewerTarget = null
+                viewModel.mountSuperPartition(info, part) { mnt ->
+                    viewModel.navigateTo(mnt)
+                    currentTab = FilesTab.FILES
+                }
+            },
+            onDismiss = { superViewerTarget = null },
+        )
+    }
+}
+
+private fun isInsideSubfolder(state: FilesUiState): Boolean {
+    val rawRoot = state.activeVolume?.path ?: return false
+    val root = if (rawRoot == "/") "/" else rawRoot.trimEnd('/')
+    val current = if (state.currentPath == "/") "/" else state.currentPath.trimEnd('/')
+    if (current.isBlank() || current == root) return false
+    return if (root == "/") true else current.startsWith("$root/")
+}

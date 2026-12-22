@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright (C) 2026 The AviumUI Project
+     SPDX-License-Identifier: Apache-2.0 -->
+<permissions>
+    <privapp-permissions package="org.avium.files">
+        <permission name="android.permission.MOUNT_UNMOUNT_FILESYSTEMS" />
+        <permission name="android.permission.MOUNT_FORMAT_FILESYSTEMS" />
+        <permission name="android.permission.WRITE_MEDIA_STORAGE" />
+    </privapp-permissions>
+</permissions>

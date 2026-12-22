@@ -1,0 +1,150 @@
+// Copyright (C) 2026 The AviumUI Project
+// SPDX-License-Identifier: Apache-2.0
+
+package org.avium.files.data
+
+enum class FileCategory {
+    IMAGES,
+    VIDEOS,
+    AUDIO,
+    DOCUMENTS,
+    APKS,
+    ARCHIVES,
+    DOWNLOADS,
+    LARGE_FILES,
+    RECENT,
+    EMPTY_FOLDERS,
+}
+
+enum class SortField {
+    NAME,
+    DATE,
+    SIZE,
+    TYPE,
+}
+
+enum class SortOrder {
+    ASC,
+    DESC,
+}
+
+enum class ViewMode {
+    LIST,
+    GRID,
+}
+
+enum class ClipboardOp {
+    COPY,
+    MOVE,
+}
+
+enum class VolumeKind {
+    INTERNAL,
+    SD_CARD,
+    USB,
+    DSU_EXTERNAL,
+    EXTERNAL_OTHER,
+    ROOT_FS,
+    MOUNTED_IMAGE,
+}
+
+data class StorageVolumeItem(
+    val id: String,
+    val label: String,
+    val path: String,
+    val totalBytes: Long,
+    val freeBytes: Long,
+    val usedBytes: Long,
+    val isPrimary: Boolean,
+    val isRemovable: Boolean,
+    val isExternallyManaged: Boolean,
+    val uuid: String?,
+    val kind: VolumeKind,
+    val fsType: String = "",
+) {
+    val isDsuOrStub: Boolean
+        get() = kind == VolumeKind.DSU_EXTERNAL || isExternallyManaged
+
+    val usedFraction: Float
+        get() = if (totalBytes > 0L) {
+            (usedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+}
+
+data class StorageBreakdown(
+    val imagesBytes: Long = 0L,
+    val imagesCount: Int = 0,
+    val videosBytes: Long = 0L,
+    val videosCount: Int = 0,
+    val audioBytes: Long = 0L,
+    val audioCount: Int = 0,
+    val documentsBytes: Long = 0L,
+    val documentsCount: Int = 0,
+    val apksBytes: Long = 0L,
+    val apksCount: Int = 0,
+    val archivesBytes: Long = 0L,
+    val archivesCount: Int = 0,
+    val downloadsBytes: Long = 0L,
+    val downloadsCount: Int = 0,
+    val otherBytes: Long = 0L,
+    val largeFilesCount: Int = 0,
+) {
+    val docsBytes: Long get() = documentsBytes
+    val docsCount: Int get() = documentsCount
+}
+
+data class FileItem(
+    val path: String,
+    val name: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val lastModifiedMillis: Long,
+    val extension: String,
+    val mimeType: String,
+    val isHidden: Boolean,
+    val isSymlink: Boolean = false,
+    val childCount: Int = -1,
+    val permissions: String = "",
+    val canRead: Boolean = true,
+    val canWrite: Boolean = true,
+) {
+    val parentPath: String get() = java.io.File(path).parent ?: ""
+}
+
+data class ZipEntryItem(
+    val name: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val compressedSizeBytes: Long,
+    val lastModifiedMillis: Long,
+) {
+    val compressedBytes: Long get() = compressedSizeBytes
+}
+
+data class ClipboardState(
+    val op: ClipboardOp,
+    val paths: List<String>,
+) {
+    val isEmpty: Boolean get() = paths.isEmpty()
+    val count: Int get() = paths.size
+}
+
+data class OperationProgress(
+    val label: String,
+    val current: Int,
+    val total: Int,
+    val currentFileName: String = "",
+) {
+    val title: String get() = label
+    val completed: Int get() = current
+    val currentItem: String get() = currentFileName
+    val fraction: Float
+        get() = if (total > 0) (current.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+data class BookmarkItem(
+    val path: String,
+    val label: String,
+)

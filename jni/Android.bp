@@ -1,0 +1,35 @@
+// Copyright (C) 2026 The AviumUI Project
+// SPDX-License-Identifier: Apache-2.0
+
+cc_library_shared {
+    name: "libaviumfiles_archive",
+    system_ext_specific: true,
+    cpp_std: "c++17",
+    srcs: [
+        "archive_jni.cpp",
+    ],
+    header_libs: [
+        "jni_headers",
+    ],
+    whole_static_libs: [
+        "lib7zip_format7zf",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    cflags: [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-D_REENTRANT",
+        "-D_FILE_OFFSET_BITS=64",
+        "-D_LARGEFILE_SOURCE",
+        "-DUNICODE",
+        "-D_UNICODE",
+        "-DZ7_AFFINITY_DISABLE",
+    ],
+    cppflags: [
+        "-fexceptions",
+    ],
+}

@@ -1,0 +1,52 @@
+// Copyright (C) 2026 The AviumUI Project
+// SPDX-License-Identifier: Apache-2.0
+
+android_app {
+    name: "AviumFiles",
+    manifest: "AndroidManifest.xml",
+    srcs: ["src/**/*.kt"],
+    resource_dirs: ["res"],
+    static_libs: [
+        "avium_mountmanager_api",
+        "kotlin-stdlib",
+        "kotlinx_coroutines_android",
+        "androidx.core_core-ktx",
+        "androidx.activity_activity-compose",
+        "androidx.activity_activity-ktx",
+        "androidx.compose.animation_animation",
+        "androidx.compose.runtime_runtime",
+        "androidx.compose.foundation_foundation",
+        "androidx.compose.foundation_foundation-layout",
+        "androidx.compose.material_material-icons-core",
+        "androidx.compose.ui_ui",
+        "androidx.compose.ui_ui-graphics",
+        "androidx.compose.material3_material3",
+        "androidx.lifecycle_lifecycle-runtime-ktx",
+        "androidx.lifecycle_lifecycle-runtime-compose",
+        "androidx.lifecycle_lifecycle-viewmodel-ktx",
+        "androidx.lifecycle_lifecycle-viewmodel-compose",
+        "apache-commons-compress",
+        "xz-java",
+    ],
+    jni_libs: ["libaviumfiles_archive"],
+    required: [
+        "privapp_whitelist_org.avium.files",
+        "avium_blockd",
+    ],
+    privapp_allowlist: "privapp_whitelist_org.avium.files.xml",
+    privileged: true,
+    platform_apis: true,
+    system_ext_specific: true,
+    certificate: "platform",
+    optimize: {
+        enabled: false,
+    },
+}
+
+prebuilt_etc {
+    name: "privapp_whitelist_org.avium.files",
+    src: "privapp_whitelist_org.avium.files.xml",
+    relative_install_path: "permissions",
+    filename_from_src: true,
+    system_ext_specific: true,
+}

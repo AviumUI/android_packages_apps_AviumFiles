@@ -1,0 +1,739 @@
+/*
+ * Copyright (C) 2026 The AviumUI Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.avium.files.ui.screens
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import org.avium.files.R
+import org.avium.files.data.FileItem
+import org.avium.files.data.SortField
+import org.avium.files.data.StorageVolumeItem
+import org.avium.files.data.ViewMode
+import org.avium.files.data.VolumeKind
+import org.avium.files.ui.FilesUiState
+import org.avium.files.ui.components.ClipboardBanner
+import org.avium.files.ui.components.CompactVolumeChip
+import org.avium.files.ui.components.ExpressiveBreadcrumbBar
+import org.avium.files.ui.components.ExpressiveLoadingView
+import org.avium.files.ui.components.FileGridCard
+import org.avium.files.ui.components.FileListRow
+import org.avium.files.ui.components.SelectionFloatingToolbar
+import org.avium.files.ui.theme.ExpressiveShapes
+import org.avium.files.ui.theme.formatBytes
+import org.avium.files.ui.theme.groupedItemShape
+import org.avium.files.ui.theme.isArchiveItem
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BrowserScreen(
+    state: FilesUiState,
+    isCurrentFolderBookmarked: Boolean,
+    onRefresh: () -> Unit,
+    onSelectVolume: (StorageVolumeItem) -> Unit,
+    onNavigateTo: (String) -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onOpenSortSheet: () -> Unit,
+    onToggleViewMode: () -> Unit,
+    onToggleCurrentBookmark: () -> Unit,
+    onOpenItem: (FileItem, List<FileItem>) -> Unit,
+    onToggleSelection: (String) -> Unit,
+    onSelectAll: (List<String>) -> Unit,
+    onClearSelection: () -> Unit,
+    onMoreClick: (FileItem) -> Unit,
+    onCopySelected: (List<String>) -> Unit,
+    onMoveSelected: (List<String>) -> Unit,
+    onCompressSelected: (List<String>) -> Unit,
+    onExtractSelected: (FileItem) -> Unit,
+    onShareSelected: (List<FileItem>) -> Unit,
+    onDeleteSelected: (List<FileItem>) -> Unit,
+    onPasteClipboard: () -> Unit,
+    onCancelClipboard: () -> Unit,
+    onRequestNewFolder: () -> Unit,
+    onRequestNewFile: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var searchExpanded by rememberSaveable { mutableStateOf(false) }
+    var fabExpanded by remember { mutableStateOf(false) }
+    var showVolumePicker by remember { mutableStateOf(false) }
+
+    val displayedItems = if (state.searchQuery.isNotBlank()) state.searchResults else state.entries
+    val selectionMode = state.selectedPaths.isNotEmpty()
+    val selectedItems = remember(displayedItems, state.selectedPaths) {
+        displayedItems.filter { it.path in state.selectedPaths }
+    }
+    val singleArchiveSelected = remember(selectedItems) {
+        selectedItems.singleOrNull()?.takeIf { isArchiveItem(it) }
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Multi-volume quick switcher strip
+            if (state.volumes.size > 1) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    items(state.volumes, key = { it.id }) { vol ->
+                        CompactVolumeChip(
+                            volume = vol,
+                            selected = vol.id == state.activeVolume?.id,
+                            onClick = { onSelectVolume(vol) },
+                        )
+                    }
+                }
+            }
+
+            // Expressive Breadcrumb Bar
+            ExpressiveBreadcrumbBar(
+                volumeLabel = state.activeVolume?.label ?: stringResource(R.string.internal_storage),
+                volumeRoot = state.activeVolume?.path ?: "/storage/emulated/0",
+                currentPath = state.currentPath,
+                onNavigate = onNavigateTo,
+                onVolumePicker = {
+                    if (state.volumes.size > 1) {
+                        showVolumePicker = true
+                    } else {
+                        state.activeVolume?.let { onNavigateTo(it.path) }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+
+            // Search + Sort + View + Bookmark toolbar row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                AssistChip(
+                    onClick = {
+                        if (searchExpanded && state.searchQuery.isNotEmpty()) {
+                            onSearchQueryChange("")
+                        }
+                        searchExpanded = !searchExpanded
+                    },
+                    label = {
+                        Text(
+                            text = if (searchExpanded || state.searchQuery.isNotEmpty()) {
+                                stringResource(R.string.action_close)
+                            } else {
+                                stringResource(R.string.search_hint).substringBefore(" ")
+                            },
+                            maxLines = 1,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(
+                                if (searchExpanded || state.searchQuery.isNotEmpty()) {
+                                    R.drawable.ic_close
+                                } else {
+                                    R.drawable.ic_search
+                                },
+                            ),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    shape = CircleShape,
+                )
+
+                AssistChip(
+                    onClick = onOpenSortSheet,
+                    label = {
+                        Text(
+                            text = stringResource(sortFieldLabelRes(state.sortField)),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_sort),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    shape = CircleShape,
+                )
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                IconButton(onClick = onToggleCurrentBookmark) {
+                    Icon(
+                        painter = painterResource(
+                            if (isCurrentFolderBookmarked) {
+                                R.drawable.ic_bookmark_filled
+                            } else {
+                                R.drawable.ic_bookmark
+                            },
+                        ),
+                        contentDescription = stringResource(
+                            if (isCurrentFolderBookmarked) {
+                                R.string.action_unbookmark
+                            } else {
+                                R.string.action_bookmark
+                            },
+                        ),
+                        tint = if (isCurrentFolderBookmarked) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+
+                IconButton(onClick = onToggleViewMode) {
+                    Icon(
+                        painter = painterResource(
+                            if (state.viewMode == ViewMode.LIST) {
+                                R.drawable.ic_grid_view
+                            } else {
+                                R.drawable.ic_list_view
+                            },
+                        ),
+                        contentDescription = stringResource(
+                            if (state.viewMode == ViewMode.LIST) {
+                                R.string.view_grid
+                            } else {
+                                R.string.view_list
+                            },
+                        ),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // Collapsible inline search field
+            AnimatedVisibility(
+                visible = searchExpanded || state.searchQuery.isNotEmpty(),
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                OutlinedTextField(
+                    value = state.searchQuery,
+                    onValueChange = onSearchQueryChange,
+                    placeholder = { Text(stringResource(R.string.search_hint)) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(24.dp),
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_search),
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
+                    trailingIcon = {
+                        if (state.searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { onSearchQueryChange("") }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_close),
+                                    contentDescription = stringResource(R.string.action_clear),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+
+            // Directory / Search Content inside PullToRefreshBox
+            PullToRefreshBox(
+                isRefreshing = (state.isLoading || state.isSearching) && displayedItems.isNotEmpty(),
+                onRefresh = onRefresh,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                when {
+                    (state.isLoading || state.isSearching) && displayedItems.isEmpty() -> {
+                        ExpressiveLoadingView(modifier = Modifier.fillMaxSize())
+                    }
+
+                    displayedItems.isEmpty() -> {
+                        BrowserEmptyState(
+                            isSearch = state.searchQuery.isNotBlank(),
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    else -> {
+                        AnimatedContent(
+                            targetState = state.viewMode,
+                            transitionSpec = { fadeIn() togetherWith fadeOut() },
+                            label = "browserViewMode",
+                        ) { mode ->
+                            when (mode) {
+                                ViewMode.LIST -> {
+                                    LazyColumn(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentPadding = PaddingValues(
+                                            start = 16.dp,
+                                            end = 16.dp,
+                                            top = 6.dp,
+                                            bottom = 128.dp,
+                                        ),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        itemsIndexed(
+                                            items = displayedItems,
+                                            key = { _, item -> item.path },
+                                        ) { index, item ->
+                                            val isSelected = item.path in state.selectedPaths
+                                            FileListRow(
+                                                item = item,
+                                                selected = isSelected,
+                                                selectionMode = selectionMode,
+                                                shape = groupedItemShape(index, displayedItems.size),
+                                                onClick = {
+                                                    if (selectionMode) {
+                                                        onToggleSelection(item.path)
+                                                    } else {
+                                                        onOpenItem(item, displayedItems)
+                                                    }
+                                                },
+                                                onLongClick = { onToggleSelection(item.path) },
+                                                onMoreClick = { onMoreClick(item) },
+                                            )
+                                        }
+                                    }
+                                }
+
+                                ViewMode.GRID -> {
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Adaptive(minSize = 148.dp),
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentPadding = PaddingValues(
+                                            start = 16.dp,
+                                            end = 16.dp,
+                                            top = 6.dp,
+                                            bottom = 128.dp,
+                                        ),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        items(
+                                            items = displayedItems,
+                                            key = { it.path },
+                                        ) { item ->
+                                            val isSelected = item.path in state.selectedPaths
+                                            FileGridCard(
+                                                item = item,
+                                                selected = isSelected,
+                                                selectionMode = selectionMode,
+                                                onClick = {
+                                                    if (selectionMode) {
+                                                        onToggleSelection(item.path)
+                                                    } else {
+                                                        onOpenItem(item, displayedItems)
+                                                    }
+                                                },
+                                                onLongClick = { onToggleSelection(item.path) },
+                                                onMoreClick = { onMoreClick(item) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Floating Clipboard Banner (copy/move pending paste)
+        AnimatedVisibility(
+            visible = state.clipboard != null && !selectionMode,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+        ) {
+            state.clipboard?.let { clip ->
+                ClipboardBanner(
+                    clipboard = clip,
+                    onPaste = onPasteClipboard,
+                    onCancel = onCancelClipboard,
+                )
+            }
+        }
+
+        // Floating Selection Toolbar
+        AnimatedVisibility(
+            visible = selectionMode,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 12.dp, vertical = 14.dp),
+        ) {
+            SelectionFloatingToolbar(
+                selectedCount = state.selectedPaths.size,
+                canExtract = singleArchiveSelected != null,
+                onCopy = { onCopySelected(state.selectedPaths.toList()) },
+                onMove = { onMoveSelected(state.selectedPaths.toList()) },
+                onCompress = { onCompressSelected(state.selectedPaths.toList()) },
+                onShare = { onShareSelected(selectedItems) },
+                onDelete = { onDeleteSelected(selectedItems) },
+                onSelectAll = { onSelectAll(displayedItems.map { it.path }) },
+                onClear = onClearSelection,
+                onExtract = singleArchiveSelected?.let { archive ->
+                    { onExtractSelected(archive) }
+                },
+            )
+        }
+
+        // Expressive Expandable Create FAB (New Folder / New File)
+        AnimatedVisibility(
+            visible = !selectionMode && state.clipboard == null && state.currentPath.isNotBlank(),
+            enter = scaleIn() + fadeIn(),
+            exit = scaleOut() + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 18.dp, bottom = 18.dp),
+        ) {
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                AnimatedVisibility(
+                    visible = fabExpanded,
+                    enter = fadeIn() + slideInVertically { it / 2 },
+                    exit = fadeOut() + slideOutVertically { it / 2 },
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        FabMenuPill(
+                            label = stringResource(R.string.action_new_file),
+                            iconRes = R.drawable.ic_note_add,
+                            onClick = {
+                                fabExpanded = false
+                                onRequestNewFile()
+                            },
+                        )
+                        FabMenuPill(
+                            label = stringResource(R.string.action_new_folder),
+                            iconRes = R.drawable.ic_create_new_folder,
+                            onClick = {
+                                fabExpanded = false
+                                onRequestNewFolder()
+                            },
+                        )
+                    }
+                }
+
+                FloatingActionButton(
+                    onClick = { fabExpanded = !fabExpanded },
+                    shape = RoundedCornerShape(20.dp),
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                ) {
+                    Icon(
+                        painter = painterResource(
+                            if (fabExpanded) R.drawable.ic_close else R.drawable.ic_create_new_folder,
+                        ),
+                        contentDescription = stringResource(R.string.action_new_folder),
+                    )
+                }
+            }
+        }
+    }
+
+    // Volume Picker Modal Sheet (triggered from breadcrumb bar root pill)
+    val rootLabel = stringResource(R.string.root_filesystem)
+    val pickerVolumes = remember(state.volumes, state.capabilities.canBrowseRoot, state.activeImageMounts, rootLabel) {
+        buildList {
+            addAll(state.volumes)
+            if (state.capabilities.canBrowseRoot) {
+                add(
+                    StorageVolumeItem(
+                        id = "root_fs",
+                        label = rootLabel,
+                        path = "/",
+                        totalBytes = 0L,
+                        freeBytes = 0L,
+                        usedBytes = 0L,
+                        isPrimary = false,
+                        isRemovable = false,
+                        isExternallyManaged = false,
+                        uuid = null,
+                        kind = VolumeKind.ROOT_FS,
+                        fsType = "rootfs",
+                    ),
+                )
+            }
+            state.activeImageMounts.forEach { m ->
+                add(
+                    StorageVolumeItem(
+                        id = "img_${m.id}",
+                        label = m.displayName,
+                        path = m.mountPoint,
+                        totalBytes = 0L,
+                        freeBytes = 0L,
+                        usedBytes = 0L,
+                        isPrimary = false,
+                        isRemovable = true,
+                        isExternallyManaged = true,
+                        uuid = m.id,
+                        kind = VolumeKind.MOUNTED_IMAGE,
+                        fsType = m.fsType,
+                    ),
+                )
+            }
+        }
+    }
+    if (showVolumePicker && pickerVolumes.isNotEmpty()) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showVolumePicker = false },
+            sheetState = sheetState,
+            shape = ExpressiveShapes.SheetShape,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.storage_volumes),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+                pickerVolumes.forEachIndexed { idx, vol ->
+                    val selected = vol.id == state.activeVolume?.id
+                    val shape = groupedItemShape(idx, pickerVolumes.size)
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .clickable {
+                                showVolumePicker = false
+                                onSelectVolume(vol)
+                            },
+                        shape = shape,
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(
+                                    when {
+                                        vol.kind == VolumeKind.ROOT_FS -> R.drawable.ic_terminal
+                                        vol.kind == VolumeKind.MOUNTED_IMAGE -> R.drawable.ic_disc
+                                        vol.isPrimary -> R.drawable.ic_storage
+                                        vol.kind == VolumeKind.DSU_EXTERNAL || vol.kind == VolumeKind.USB -> R.drawable.ic_usb
+                                        vol.isRemovable -> R.drawable.ic_sd_storage
+                                        else -> R.drawable.ic_storage
+                                    },
+                                ),
+                                contentDescription = null,
+                                tint = if (selected) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = vol.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = if (vol.totalBytes > 0L) {
+                                        stringResource(
+                                            R.string.storage_used_of,
+                                            formatBytes(vol.usedBytes),
+                                            formatBytes(vol.totalBytes),
+                                        )
+                                    } else {
+                                        vol.path
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (selected) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_check),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FabMenuPill(
+    label: String,
+    iconRes: Int,
+    onClick: () -> Unit,
+) {
+    ExtendedFloatingActionButton(
+        onClick = onClick,
+        shape = RoundedCornerShape(18.dp),
+        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        icon = {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+            )
+        },
+        text = {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+        },
+    )
+}
+
+@Composable
+private fun BrowserEmptyState(
+    isSearch: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier,
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(32.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.size(68.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        painter = painterResource(
+                            if (isSearch) R.drawable.ic_search else R.drawable.ic_folder_open,
+                        ),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(32.dp),
+                    )
+                }
+            }
+            Text(
+                text = stringResource(
+                    if (isSearch) R.string.no_search_results else R.string.empty_folder,
+                ),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+private fun sortFieldLabelRes(field: SortField): Int = when (field) {
+    SortField.NAME -> R.string.sort_name
+    SortField.DATE -> R.string.sort_date
+    SortField.SIZE -> R.string.sort_size
+    SortField.TYPE -> R.string.sort_type
+}

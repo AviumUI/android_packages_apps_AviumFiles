@@ -1,0 +1,1537 @@
+/*
+ * Copyright (C) 2026 AviumUI
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.avium.files.ui.components
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.widget.Toast
+import androidx.annotation.DrawableRes
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.launch
+import org.avium.files.R
+import org.avium.files.data.FileItem
+import org.avium.files.data.OperationProgress
+import org.avium.files.data.SortField
+import org.avium.files.data.SortOrder
+import org.avium.files.data.ViewMode
+import org.avium.files.ui.theme.ExpressiveShapes
+import org.avium.files.ui.theme.fileIconRes
+import org.avium.files.ui.theme.fileToneColors
+import org.avium.files.ui.theme.formatBytes
+import org.avium.files.ui.theme.formatDate
+import org.avium.files.ui.theme.formatFullDateTime
+import org.avium.files.ui.theme.groupedItemShape
+import org.avium.files.ui.theme.safeFormatString
+
+@Composable
+fun TextInputDialog(
+    title: String,
+    label: String,
+    initialValue: String = "",
+    confirmText: String,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val initialSelectionEnd = remember(initialValue) {
+        val dot = initialValue.lastIndexOf('.')
+        if (dot > 0) dot else initialValue.length
+    }
+    var fieldValue by remember(initialValue) {
+        mutableStateOf(
+            TextFieldValue(
+                text = initialValue,
+                selection = TextRange(0, initialSelectionEnd),
+            ),
+        )
+    }
+    val focusRequester = remember { FocusRequester() }
+    val trimmed = fieldValue.text.trim()
+    val isValid = trimmed.isNotEmpty() && !trimmed.contains('/') && trimmed != "." && trimmed != ".."
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = ExpressiveShapes.DialogShape,
+        title = {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.headlineSmall,
+            )
+        },
+        text = {
+            OutlinedTextField(
+                value = fieldValue,
+                onValueChange = { fieldValue = it },
+                label = { Text(label) },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                trailingIcon = {
+                    if (fieldValue.text.isNotEmpty()) {
+                        IconButton(onClick = { fieldValue = TextFieldValue("") }) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_close),
+                                contentDescription = stringResource(R.string.action_clear),
+                            )
+                        }
+                    }
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (isValid) onConfirm(trimmed)
+                    },
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester),
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = { if (isValid) onConfirm(trimmed) },
+                enabled = isValid,
+                shape = ExpressiveShapes.PillShape,
+            ) {
+                Text(confirmText)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+private val COMPOUND_EXTENSIONS = listOf(
+    "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar.lz4", "tar.lz", "tar.lzma",
+)
+
+fun splitFilenameStemAndExt(name: String): Pair<String, String> {
+    if (name.isEmpty()) return "" to ""
+    val lower = name.lowercase()
+    for (compound in COMPOUND_EXTENSIONS) {
+        val suffix = ".$compound"
+        if (lower.endsWith(suffix) && name.length > suffix.length) {
+            val stem = name.substring(0, name.length - suffix.length)
+            val ext = name.substring(name.length - compound.length)
+            return stem to ext
+        }
+    }
+    val dot = name.lastIndexOf('.')
+    // Dotfiles like ".bashrc" (dot == 0) have no separate extension
+    if (dot <= 0 || dot == name.lastIndex) {
+        return name to ""
+    }
+    return name.substring(0, dot) to name.substring(dot + 1)
+}
+
+@Composable
+fun RenameFileDialog(
+    item: FileItem,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    if (item.isDirectory) {
+        TextInputDialog(
+            title = stringResource(R.string.dialog_rename_title),
+            label = stringResource(R.string.dialog_name_hint),
+            initialValue = item.name,
+            confirmText = stringResource(R.string.action_rename),
+            onConfirm = onConfirm,
+            onDismiss = onDismiss,
+        )
+        return
+    }
+
+    val (origStem, origExt) = remember(item.name) { splitFilenameStemAndExt(item.name) }
+    var stemValue by remember(item.name) {
+        mutableStateOf(
+            TextFieldValue(
+                text = origStem,
+                selection = TextRange(0, origStem.length),
+            ),
+        )
+    }
+    var extValue by remember(item.name) { mutableStateOf(origExt) }
+    val focusRequester = remember { FocusRequester() }
+
+    val cleanStem = stemValue.text.trim()
+    val cleanExt = extValue.trim().trimStart('.')
+    val combined = if (cleanExt.isEmpty()) cleanStem else "$cleanStem.$cleanExt"
+    val extChanged = !cleanExt.equals(origExt, ignoreCase = true)
+    val isValid = cleanStem.isNotEmpty() &&
+        !combined.contains('/') &&
+        combined != "." &&
+        combined != ".."
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = ExpressiveShapes.DialogShape,
+        title = {
+            Text(
+                text = stringResource(R.string.dialog_rename_title),
+                style = MaterialTheme.typography.headlineSmall,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = stemValue,
+                    onValueChange = { stemValue = it },
+                    label = { Text(stringResource(R.string.rename_stem_label)) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    trailingIcon = {
+                        if (stemValue.text.isNotEmpty()) {
+                            IconButton(onClick = { stemValue = TextFieldValue("") }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_close),
+                                    contentDescription = stringResource(R.string.action_clear),
+                                )
+                            }
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester),
+                )
+
+                OutlinedTextField(
+                    value = extValue,
+                    onValueChange = { extValue = it },
+                    label = { Text(stringResource(R.string.rename_ext_label)) },
+                    prefix = { Text(".", fontFamily = FontFamily.Monospace) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    trailingIcon = {
+                        if (extValue.isNotEmpty()) {
+                            IconButton(onClick = { extValue = "" }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_close),
+                                    contentDescription = stringResource(R.string.action_clear),
+                                )
+                            }
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (isValid) onConfirm(combined)
+                        },
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (combined.isNotEmpty()) {
+                    val previewResolved = safeFormatString(
+                        resId = R.string.rename_full_preview,
+                        fallback = combined,
+                        combined,
+                    )
+                    val previewText = if (previewResolved.contains(combined)) {
+                        previewResolved
+                    } else {
+                        "$previewResolved: $combined"
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = previewText,
+                            style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        )
+                    }
+                }
+
+                if (extChanged) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_info),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = stringResource(R.string.rename_ext_warning),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { if (isValid) onConfirm(combined) },
+                enabled = isValid,
+                shape = ExpressiveShapes.PillShape,
+            ) {
+                Text(stringResource(R.string.action_rename))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+fun CompressDialog(
+    initialName: String,
+    onConfirm: (archiveName: String, format: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val initialStem = remember(initialName) {
+        val (stem, ext) = splitFilenameStemAndExt(initialName)
+        if (ext.equals("zip", ignoreCase = true) || ext.equals("tar.gz", ignoreCase = true)) {
+            stem
+        } else {
+            initialName
+        }
+    }
+    var nameValue by remember(initialStem) {
+        mutableStateOf(
+            TextFieldValue(
+                text = initialStem,
+                selection = TextRange(0, initialStem.length),
+            ),
+        )
+    }
+    var selectedFormat by remember { mutableStateOf("zip") }
+    val focusRequester = remember { FocusRequester() }
+
+    val cleanBase = nameValue.text.trim()
+        .removeSuffix(".tar.gz")
+        .removeSuffix(".tgz")
+        .removeSuffix(".zip")
+        .trim()
+    val finalName = if (cleanBase.isNotEmpty()) "$cleanBase.$selectedFormat" else ""
+    val isValid = cleanBase.isNotEmpty() && !cleanBase.contains('/') && cleanBase != "." && cleanBase != ".."
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = ExpressiveShapes.DialogShape,
+        title = {
+            Text(
+                text = stringResource(R.string.dialog_compress_title),
+                style = MaterialTheme.typography.headlineSmall,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = nameValue,
+                    onValueChange = { nameValue = it },
+                    label = { Text(stringResource(R.string.dialog_name_hint)) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            if (isValid) onConfirm(finalName, selectedFormat)
+                        },
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    FilterChip(
+                        selected = selectedFormat == "zip",
+                        onClick = { selectedFormat = "zip" },
+                        shape = ExpressiveShapes.PillShape,
+                        leadingIcon = if (selectedFormat == "zip") {
+                            {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_check),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        label = { Text(stringResource(R.string.compress_format_zip)) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    FilterChip(
+                        selected = selectedFormat == "tar.gz",
+                        onClick = { selectedFormat = "tar.gz" },
+                        shape = ExpressiveShapes.PillShape,
+                        leadingIcon = if (selectedFormat == "tar.gz") {
+                            {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_check),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        label = { Text(stringResource(R.string.compress_format_targz)) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                if (finalName.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = finalName,
+                            style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { if (isValid) onConfirm(finalName, selectedFormat) },
+                enabled = isValid,
+                shape = ExpressiveShapes.PillShape,
+            ) {
+                Text(stringResource(R.string.action_confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+fun ConfirmDeleteDialog(
+    count: Int,
+    firstName: String?,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val fallbackMsg = if (count == 1 && !firstName.isNullOrBlank()) {
+        "Delete \"$firstName\" permanently?"
+    } else {
+        "Delete $count selected items permanently?"
+    }
+    val message = safeFormatString(
+        resId = R.string.dialog_delete_message,
+        fallback = fallbackMsg,
+        count,
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = ExpressiveShapes.DialogShape,
+        icon = {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.errorContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_delete),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+        },
+        title = {
+            Text(
+                text = stringResource(R.string.dialog_delete_title),
+                style = MaterialTheme.typography.headlineSmall,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (count == 1 && !firstName.isNullOrBlank() && !message.contains(firstName)) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Text(
+                            text = firstName,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                shape = ExpressiveShapes.PillShape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+            ) {
+                Text(stringResource(R.string.action_delete))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SortAndViewSheet(
+    sortField: SortField,
+    sortOrder: SortOrder,
+    viewMode: ViewMode,
+    showHidden: Boolean,
+    foldersFirst: Boolean,
+    onSortField: (SortField) -> Unit,
+    onSortOrder: (SortOrder) -> Unit,
+    onViewMode: (ViewMode) -> Unit,
+    onShowHidden: (Boolean) -> Unit,
+    onFoldersFirst: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = ExpressiveShapes.SheetShape,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.sort_by),
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+
+            // View Mode selector pills
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                ViewModeOptionCard(
+                    label = stringResource(R.string.view_list),
+                    iconRes = R.drawable.ic_list_view,
+                    selected = viewMode == ViewMode.LIST,
+                    onClick = { onViewMode(ViewMode.LIST) },
+                    modifier = Modifier.weight(1f),
+                )
+                ViewModeOptionCard(
+                    label = stringResource(R.string.view_grid),
+                    iconRes = R.drawable.ic_grid_view,
+                    selected = viewMode == ViewMode.GRID,
+                    onClick = { onViewMode(ViewMode.GRID) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            // Sort Field chips
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.sort_by),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val fields = listOf(
+                        SortField.NAME to R.string.sort_name,
+                        SortField.DATE to R.string.sort_date,
+                        SortField.SIZE to R.string.sort_size,
+                        SortField.TYPE to R.string.sort_type,
+                    )
+                    fields.forEach { (field, labelRes) ->
+                        FilterChip(
+                            selected = sortField == field,
+                            onClick = { onSortField(field) },
+                            shape = ExpressiveShapes.PillShape,
+                            leadingIcon = if (sortField == field) {
+                                {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_check),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            label = { Text(stringResource(labelRes)) },
+                        )
+                    }
+                }
+            }
+
+            // Sort Order chips
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                FilterChip(
+                    selected = sortOrder == SortOrder.ASC,
+                    onClick = { onSortOrder(SortOrder.ASC) },
+                    shape = ExpressiveShapes.PillShape,
+                    modifier = Modifier.weight(1f),
+                    label = { Text(stringResource(R.string.sort_asc)) },
+                )
+                FilterChip(
+                    selected = sortOrder == SortOrder.DESC,
+                    onClick = { onSortOrder(SortOrder.DESC) },
+                    shape = ExpressiveShapes.PillShape,
+                    modifier = Modifier.weight(1f),
+                    label = { Text(stringResource(R.string.sort_desc)) },
+                )
+            }
+
+            // Grouped display toggles
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                SheetToggleRow(
+                    title = stringResource(R.string.folders_first),
+                    iconRes = R.drawable.ic_folder,
+                    checked = foldersFirst,
+                    onCheckedChange = onFoldersFirst,
+                    shape = groupedItemShape(0, 2),
+                )
+                SheetToggleRow(
+                    title = stringResource(R.string.show_hidden),
+                    iconRes = if (showHidden) R.drawable.ic_visibility else R.drawable.ic_visibility_off,
+                    checked = showHidden,
+                    onCheckedChange = onShowHidden,
+                    shape = groupedItemShape(1, 2),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ViewModeOptionCard(
+    label: String,
+    @DrawableRes iconRes: Int,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        border = if (selected) {
+            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            null
+        },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = if (selected) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (selected) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SheetToggleRow(
+    title: String,
+    @DrawableRes iconRes: Int,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    shape: RoundedCornerShape,
+) {
+    Surface(
+        onClick = { onCheckedChange(!checked) },
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(Modifier.width(14.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+            )
+        }
+    }
+}
+
+private data class MenuActionItem(
+    val label: String,
+    @DrawableRes val iconRes: Int,
+    val destructive: Boolean = false,
+    val onClick: () -> Unit,
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FileItemMenuSheet(
+    item: FileItem,
+    isBookmarked: Boolean,
+    isZip: Boolean,
+    isText: Boolean,
+    onOpen: () -> Unit,
+    onOpenWith: () -> Unit,
+    onOpenAsArchive: () -> Unit = {},
+    canMountImage: Boolean = false,
+    canInspectSuper: Boolean = false,
+    canFsRepair: Boolean = false,
+    onMountImage: () -> Unit = {},
+    onInspectSuper: () -> Unit = {},
+    onFsRepair: () -> Unit = {},
+    onRename: () -> Unit,
+    onCopy: () -> Unit,
+    onMove: () -> Unit,
+    onShare: () -> Unit,
+    onCompress: () -> Unit,
+    onExtract: () -> Unit,
+    onToggleBookmark: () -> Unit,
+    onProperties: () -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val (toneBg, toneFg) = fileToneColors(item)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = ExpressiveShapes.SheetShape,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // File Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(ExpressiveShapes.ThumbShape)
+                        .background(toneBg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painter = painterResource(fileIconRes(item)),
+                        contentDescription = null,
+                        tint = toneFg,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+                Spacer(Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    val sub = buildString {
+                        if (!item.isDirectory) {
+                            append(formatBytes(item.sizeBytes))
+                            append(" · ")
+                        }
+                        append(formatDate(item.lastModifiedMillis))
+                    }
+                    Text(
+                        text = sub,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(onClick = onToggleBookmark) {
+                    Icon(
+                        painter = painterResource(
+                            if (isBookmarked) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark,
+                        ),
+                        contentDescription = stringResource(
+                            if (isBookmarked) R.string.action_unbookmark else R.string.action_bookmark,
+                        ),
+                        tint = if (isBookmarked) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            }
+
+            // Quick Action Tiles Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                QuickMenuTile(
+                    label = stringResource(R.string.action_copy),
+                    iconRes = R.drawable.ic_copy,
+                    onClick = onCopy,
+                    modifier = Modifier.weight(1f),
+                )
+                QuickMenuTile(
+                    label = stringResource(R.string.action_move),
+                    iconRes = R.drawable.ic_cut,
+                    onClick = onMove,
+                    modifier = Modifier.weight(1f),
+                )
+                QuickMenuTile(
+                    label = stringResource(R.string.action_rename),
+                    iconRes = R.drawable.ic_rename,
+                    onClick = onRename,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!item.isDirectory) {
+                    QuickMenuTile(
+                        label = stringResource(R.string.action_share),
+                        iconRes = R.drawable.ic_share,
+                        onClick = onShare,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    QuickMenuTile(
+                        label = stringResource(R.string.action_open),
+                        iconRes = R.drawable.ic_folder_open,
+                        onClick = onOpen,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // Grouped Action Rows
+            val actions = buildList {
+                if (!item.isDirectory) {
+                    add(
+                        MenuActionItem(
+                            label = if (isText) {
+                                stringResource(R.string.viewer_text_title)
+                            } else {
+                                stringResource(R.string.action_open)
+                            },
+                            iconRes = if (isText) R.drawable.ic_description else R.drawable.ic_open_in_new,
+                            onClick = onOpen,
+                        ),
+                    )
+                    add(
+                        MenuActionItem(
+                            label = stringResource(R.string.action_open_with),
+                            iconRes = R.drawable.ic_open_in_new,
+                            onClick = onOpenWith,
+                        ),
+                    )
+                    add(
+                        MenuActionItem(
+                            label = stringResource(R.string.action_open_as_archive),
+                            iconRes = R.drawable.ic_archive,
+                            onClick = onOpenAsArchive,
+                        ),
+                    )
+                    if (canMountImage) {
+                        add(
+                            MenuActionItem(
+                                label = stringResource(R.string.action_mount_image),
+                                iconRes = R.drawable.ic_disc,
+                                onClick = onMountImage,
+                            ),
+                        )
+                    }
+                    if (canInspectSuper) {
+                        add(
+                            MenuActionItem(
+                                label = stringResource(R.string.action_open_as_super),
+                                iconRes = R.drawable.ic_layers,
+                                onClick = onInspectSuper,
+                            ),
+                        )
+                    }
+                    if (canFsRepair) {
+                        add(
+                            MenuActionItem(
+                                label = stringResource(R.string.action_fs_repair),
+                                iconRes = R.drawable.ic_build,
+                                onClick = onFsRepair,
+                            ),
+                        )
+                    }
+                }
+                if (isZip) {
+                    add(
+                        MenuActionItem(
+                            label = stringResource(R.string.action_extract),
+                            iconRes = R.drawable.ic_unarchive,
+                            onClick = onExtract,
+                        ),
+                    )
+                }
+                add(
+                    MenuActionItem(
+                        label = stringResource(R.string.action_compress),
+                        iconRes = R.drawable.ic_archive,
+                        onClick = onCompress,
+                    ),
+                )
+                add(
+                    MenuActionItem(
+                        label = stringResource(
+                            if (isBookmarked) R.string.action_unbookmark else R.string.action_bookmark,
+                        ),
+                        iconRes = if (isBookmarked) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark,
+                        onClick = onToggleBookmark,
+                    ),
+                )
+                add(
+                    MenuActionItem(
+                        label = stringResource(R.string.action_properties),
+                        iconRes = R.drawable.ic_info,
+                        onClick = onProperties,
+                    ),
+                )
+                add(
+                    MenuActionItem(
+                        label = stringResource(R.string.action_delete),
+                        iconRes = R.drawable.ic_delete,
+                        destructive = true,
+                        onClick = onDelete,
+                    ),
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                actions.forEachIndexed { index, action ->
+                    val shape = groupedItemShape(index, actions.size)
+                    val bgColor = if (action.destructive) {
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    }
+                    val fgColor = if (action.destructive) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
+
+                    Surface(
+                        onClick = action.onClick,
+                        shape = shape,
+                        color = bgColor,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                painter = painterResource(action.iconRes),
+                                contentDescription = null,
+                                tint = fgColor,
+                                modifier = Modifier.size(21.dp),
+                            )
+                            Spacer(Modifier.width(14.dp))
+                            Text(
+                                text = action.label,
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontWeight = if (action.destructive) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                color = fgColor,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickMenuTile(
+    label: String,
+    @DrawableRes iconRes: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp, horizontal = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(22.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FilePropertiesSheet(
+    item: FileItem,
+    computeDirSize: suspend (String) -> Pair<Long, Int>,
+    computeHashes: suspend (String) -> Pair<String, String>,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val (toneBg, toneFg) = fileToneColors(item)
+
+    var dirStats by remember(item.path) { mutableStateOf<Pair<Long, Int>?>(null) }
+    var computingDir by remember(item.path) { mutableStateOf(item.isDirectory) }
+
+    var hashes by remember(item.path) { mutableStateOf<Pair<String, String>?>(null) }
+    var computingHashes by remember(item.path) { mutableStateOf(false) }
+
+    LaunchedEffect(item.path, item.isDirectory) {
+        if (item.isDirectory) {
+            computingDir = true
+            dirStats = runCatching { computeDirSize(item.path) }.getOrNull()
+            computingDir = false
+        }
+    }
+
+    fun copyToClipboard(label: String, value: String) {
+        val cm = context.getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText(label, value))
+        Toast.makeText(context, label, Toast.LENGTH_SHORT).show()
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = ExpressiveShapes.SheetShape,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.prop_title),
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+
+            // Header badge
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(ExpressiveShapes.ThumbShape)
+                        .background(toneBg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painter = painterResource(fileIconRes(item)),
+                        contentDescription = null,
+                        tint = toneFg,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+                Spacer(Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    val mime = item.mimeType.orEmpty().ifBlank {
+                        if (item.isDirectory) "inode/directory" else "application/octet-stream"
+                    }
+                    Text(
+                        text = mime,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // Property rows
+            val rows = buildList {
+                add(Triple(stringResource(R.string.prop_path), item.path, true))
+                val typeDesc = when {
+                    item.isDirectory && item.isSymlink -> "Folder (Symlink)"
+                    item.isDirectory -> "Folder"
+                    item.isSymlink -> "${item.extension.orEmpty().uppercase().ifBlank { "File" }} (Symlink)"
+                    item.extension.orEmpty().isNotBlank() -> "${item.extension.orEmpty().uppercase()} · ${item.mimeType.orEmpty()}"
+                    else -> item.mimeType.orEmpty().ifBlank { "File" }
+                }
+                add(Triple(stringResource(R.string.prop_type), typeDesc, false))
+
+                val sizeText = if (item.isDirectory) {
+                    when {
+                        computingDir -> stringResource(R.string.prop_calculating)
+                        dirStats != null -> "${formatBytes(dirStats!!.first)} (${dirStats!!.first} B)"
+                        else -> "—"
+                    }
+                } else {
+                    "${formatBytes(item.sizeBytes)} (${item.sizeBytes} B)"
+                }
+                add(Triple(stringResource(R.string.prop_size), sizeText, false))
+
+                if (item.isDirectory) {
+                    val itemsVal = when {
+                        computingDir -> stringResource(R.string.prop_calculating)
+                        dirStats != null -> safeFormatString(
+                            R.string.items_count,
+                            "${dirStats!!.second} items",
+                            dirStats!!.second,
+                        )
+                        item.childCount >= 0 -> safeFormatString(
+                            R.string.items_count,
+                            "${item.childCount} items",
+                            item.childCount,
+                        )
+                        else -> "—"
+                    }
+                    add(Triple(stringResource(R.string.prop_items), itemsVal, false))
+                }
+
+                add(Triple(stringResource(R.string.prop_modified), formatFullDateTime(item.lastModifiedMillis), false))
+                val perms = item.permissions.orEmpty().ifBlank { "—" }
+                add(Triple(stringResource(R.string.prop_permissions), perms, false))
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                rows.forEachIndexed { index, (label, value, copyable) ->
+                    Surface(
+                        shape = groupedItemShape(index, rows.size),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = if (copyable) {
+                            Modifier.clickable { copyToClipboard(label, value) }
+                        } else {
+                            Modifier
+                        },
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = value,
+                                style = if (label == stringResource(R.string.prop_permissions)) {
+                                    MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace)
+                                } else {
+                                    MaterialTheme.typography.bodyMedium
+                                },
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // On-demand MD5 / SHA-256 checksum section for files
+            if (!item.isDirectory) {
+                Surface(
+                    shape = ExpressiveShapes.TileShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.prop_checksum),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        when {
+                            hashes != null -> {
+                                ChecksumCopyBlock(
+                                    algorithm = "MD5",
+                                    digest = hashes!!.first,
+                                    onCopy = { copyToClipboard("MD5", hashes!!.first) },
+                                )
+                                ChecksumCopyBlock(
+                                    algorithm = "SHA-256",
+                                    digest = hashes!!.second,
+                                    onCopy = { copyToClipboard("SHA-256", hashes!!.second) },
+                                )
+                            }
+                            computingHashes -> {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(6.dp)
+                                            .clip(ExpressiveShapes.PillShape),
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.prop_calculating),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            else -> {
+                                FilledTonalButton(
+                                    onClick = {
+                                        computingHashes = true
+                                        scope.launch {
+                                            hashes = runCatching { computeHashes(item.path) }.getOrNull()
+                                            computingHashes = false
+                                        }
+                                    },
+                                    shape = ExpressiveShapes.PillShape,
+                                ) {
+                                    Text(stringResource(R.string.prop_calc_checksum))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChecksumCopyBlock(
+    algorithm: String,
+    digest: String,
+    onCopy: () -> Unit,
+) {
+    Surface(
+        onClick = onCopy,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = algorithm,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = digest,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Icon(
+                painter = painterResource(R.drawable.ic_copy),
+                contentDescription = stringResource(R.string.action_copy),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun OperationProgressDialog(
+    progress: OperationProgress,
+) {
+    val fraction = if (progress.total > 0) {
+        (progress.completed.toFloat() / progress.total.toFloat()).coerceIn(0f, 1f)
+    } else {
+        null
+    }
+
+    Dialog(
+        onDismissRequest = {},
+        properties = DialogProperties(
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false,
+        ),
+    ) {
+        Surface(
+            shape = ExpressiveShapes.DialogShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                if (fraction != null) {
+                    ContainedLoadingIndicator(progress = { fraction })
+                } else {
+                    ContainedLoadingIndicator()
+                }
+
+                Text(
+                    text = progress.title.ifBlank { stringResource(R.string.progress_working) },
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                if (progress.currentItem.isNotBlank()) {
+                    Text(
+                        text = progress.currentItem,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (fraction != null) {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(ExpressiveShapes.PillShape),
+                    )
+                    Text(
+                        text = "${progress.completed} / ${progress.total}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(ExpressiveShapes.PillShape),
+                    )
+                }
+            }
+        }
+    }
+}

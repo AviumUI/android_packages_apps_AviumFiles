@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright (C) 2026 The AviumUI Project
+     SPDX-License-Identifier: Apache-2.0 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#DCE7FF"
+        android:pathData="M0,0 H108 V108 H0 Z" />
+    <path
+        android:fillColor="#C6DAFF"
+        android:pathData="M0,0 H108 V48 C82,66 36,64 0,46 Z" />
+    <path
+        android:fillColor="#E9F0FF"
+        android:pathData="M0,74 C30,62 76,66 108,82 V108 H0 Z" />
+</vector>

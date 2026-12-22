@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright (C) 2026 The AviumUI Project
+     SPDX-License-Identifier: Apache-2.0 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Top folder tab silhouette -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,34 H48.2 C50.1,34 51.9,34.9 53.0,36.4 L55.4,39.6 C56.1,40.5 57.2,41 58.4,41 H74 C76.8,41 79,43.2 79,46 V46.2 H29 V39 C29,36.2 31.2,34 34,34 Z" />
+    <!-- Front folder body with cutout pill -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M35,49 H73 C76.3,49 79,51.7 79,55 V68 C79,71.9 75.9,75 72,75 H36 C32.1,75 29,71.9 29,68 V55 C29,51.7 31.7,49 35,49 Z M45,59.5 H63 C64.4,59.5 65.5,60.6 65.5,62 C65.5,63.4 64.4,64.5 63,64.5 H45 C43.6,64.5 42.5,63.4 42.5,62 C42.5,60.6 43.6,59.5 45,59.5 Z" />
+</vector>
