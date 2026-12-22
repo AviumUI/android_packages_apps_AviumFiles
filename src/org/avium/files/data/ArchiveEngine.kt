@@ -61,6 +61,34 @@ enum class ArchiveFormat(val displayName: String) {
     UNKNOWN("Unknown"),
 }
 
+enum class CompressFormat(
+    val extension: String,
+    val displayName: String,
+    val supportsLevel: Boolean,
+    val supportsThreads: Boolean,
+    val supportsPassword: Boolean,
+    val supportsSolid: Boolean,
+    val methods: List<String>,
+) {
+    SEVEN_Z("7z", "7Z", true, true, true, true, listOf("LZMA2", "LZMA", "PPMd", "BZip2", "Copy")),
+    ZIP("zip", "ZIP", true, true, true, false, listOf("Deflate", "BZip2", "LZMA", "Copy")),
+    TAR("tar", "TAR", false, false, false, false, emptyList()),
+    TAR_GZ("tar.gz", "TAR.GZ", true, false, false, false, emptyList()),
+    TAR_BZ2("tar.bz2", "TAR.BZ2", true, true, false, false, emptyList()),
+    TAR_XZ("tar.xz", "TAR.XZ", true, true, false, false, emptyList()),
+    WIM("wim", "WIM", false, false, false, false, emptyList()),
+}
+
+data class CompressOptions(
+    val format: CompressFormat = CompressFormat.SEVEN_Z,
+    val level: Int = 5,
+    val threads: Int = 0,
+    val method: String = "",
+    val solid: Boolean = true,
+    val password: String = "",
+    val encryptHeaders: Boolean = false,
+)
+
 internal class TransferSpeedTracker {
     private val startNs: Long = System.nanoTime()
     private var lastSampleNs: Long = startNs
@@ -575,6 +603,408 @@ object ArchiveEngine {
             isCancelled = isCancelled,
             onDetailedProgress = onProgress,
         )
+    }
+
+    suspend fun compressWithOptions(
+        sources: List<File>,
+        destFile: File,
+        options: CompressOptions = CompressOptions(),
+        isCancelled: () -> Boolean = { false },
+        onProgress: (OperationProgress) -> Unit = {},
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            checkNotCancelled(isCancelled)
+            if (sources.isEmpty()) {
+                throw IllegalArgumentException("No files selected for compression")
+            }
+
+            if (!NativeArchiveBridge.available) {
+                return@runCatching when (options.format) {
+                    CompressFormat.ZIP -> {
+                        if (options.password.isNotEmpty()) {
+                            throw UnsupportedOperationException(
+                                "Encrypted ZIP compression requires native archive library",
+                            )
+                        }
+                        compressToZip(sources, destFile, isCancelled, onProgress).getOrThrow()
+                    }
+                    CompressFormat.TAR_GZ -> {
+                        compressToTarGz(sources, destFile, isCancelled, onProgress).getOrThrow()
+                    }
+                    else -> throw UnsupportedOperationException(
+                        "Native archive library unavailable for ${options.format.displayName} compression",
+                    )
+                }
+            }
+
+            destFile.parentFile?.mkdirs()
+            val outputCanonical = destFile.canonicalPath
+            val workItems = ArrayList<Pair<File, String>>()
+            for (src in sources) {
+                checkNotCancelled(isCancelled)
+                if (!src.exists()) continue
+                collectArchiveItems(src, src.name, outputCanonical, workItems)
+            }
+            if (workItems.isEmpty()) {
+                throw IllegalArgumentException("No readable files found to compress")
+            }
+
+            val totalItems = workItems.size.coerceAtLeast(1)
+            val totalInputBytes = workItems.sumOf { (f, _) ->
+                if (f.isDirectory) 0L else f.length().coerceAtLeast(0L)
+            }
+            val sourcePaths = Array(workItems.size) { workItems[it].first.absolutePath }
+            val entryNames = Array(workItems.size) { workItems[it].second.trimEnd('/') }
+
+            val effectiveThreads = if (options.threads > 0) {
+                options.threads.coerceIn(1, 32)
+            } else {
+                Runtime.getRuntime().availableProcessors().coerceIn(1, 16)
+            }
+            val effectiveLevel = options.level.coerceIn(0, 9)
+            val effectiveMethod = options.method.trim().ifEmpty { null }
+            val effectivePassword = if (options.format.supportsPassword && options.password.isNotEmpty()) {
+                options.password
+            } else {
+                null
+            }
+            val effectiveEncryptHeaders = options.format == CompressFormat.SEVEN_Z &&
+                effectivePassword != null &&
+                options.encryptHeaders
+
+            when (options.format) {
+                CompressFormat.SEVEN_Z,
+                CompressFormat.ZIP,
+                CompressFormat.TAR,
+                CompressFormat.WIM -> {
+                    val nativeFormat = when (options.format) {
+                        CompressFormat.SEVEN_Z -> "7z"
+                        CompressFormat.ZIP -> "zip"
+                        CompressFormat.TAR -> "tar"
+                        CompressFormat.WIM -> "wim"
+                        else -> error("Unreachable")
+                    }
+                    compressSingleStageNative(
+                        nativeFormat = nativeFormat,
+                        displayFormat = options.format.displayName,
+                        destFile = destFile,
+                        sourcePaths = sourcePaths,
+                        entryNames = entryNames,
+                        totalItems = totalItems,
+                        totalInputBytes = totalInputBytes,
+                        level = if (options.format.supportsLevel) effectiveLevel else 0,
+                        threads = if (options.format.supportsThreads) effectiveThreads else 1,
+                        method = if (options.format.methods.isNotEmpty()) effectiveMethod else null,
+                        solid = options.format.supportsSolid && options.solid,
+                        password = effectivePassword,
+                        encryptHeaders = effectiveEncryptHeaders,
+                        isCancelled = isCancelled,
+                        onProgress = onProgress,
+                    )
+                }
+                CompressFormat.TAR_GZ,
+                CompressFormat.TAR_BZ2,
+                CompressFormat.TAR_XZ -> {
+                    val stage2Format = when (options.format) {
+                        CompressFormat.TAR_GZ -> "gzip"
+                        CompressFormat.TAR_BZ2 -> "bzip2"
+                        CompressFormat.TAR_XZ -> "xz"
+                        else -> error("Unreachable")
+                    }
+                    compressTarThenStreamNative(
+                        stage2Format = stage2Format,
+                        displayFormat = options.format.displayName,
+                        destFile = destFile,
+                        sourcePaths = sourcePaths,
+                        entryNames = entryNames,
+                        totalItems = totalItems,
+                        totalInputBytes = totalInputBytes,
+                        level = effectiveLevel,
+                        threads = if (options.format.supportsThreads) effectiveThreads else 1,
+                        isCancelled = isCancelled,
+                        onProgress = onProgress,
+                    )
+                }
+            }
+            destFile
+        }.onFailure {
+            runCatching { destFile.delete() }
+        }
+    }
+
+    private fun compressSingleStageNative(
+        nativeFormat: String,
+        displayFormat: String,
+        destFile: File,
+        sourcePaths: Array<String>,
+        entryNames: Array<String>,
+        totalItems: Int,
+        totalInputBytes: Long,
+        level: Int,
+        threads: Int,
+        method: String?,
+        solid: Boolean,
+        password: String?,
+        encryptHeaders: Boolean,
+        isCancelled: () -> Boolean,
+        onProgress: (OperationProgress) -> Unit,
+    ) {
+        val tracker = TransferSpeedTracker()
+        val throttledProgress = throttleOperationProgress(onProgress)
+        var lastBytesDone = 0L
+        var lastTotalBytes = totalInputBytes
+
+        onProgress(
+            OperationProgress(
+                label = "compress",
+                current = 0,
+                total = totalItems,
+                currentFileName = destFile.name,
+                bytesProcessed = 0L,
+                totalBytes = totalInputBytes,
+                cancellable = true,
+            ),
+        )
+
+        val callback = object : NativeProgressCallback {
+            override fun onProgress(
+                bytesDone: Long,
+                totalBytes: Long,
+                currentIndex: Int,
+                totalCount: Int,
+                currentName: String,
+            ): Boolean {
+                if (isCancelled()) return false
+                lastBytesDone = bytesDone.coerceAtLeast(0L)
+                val effectiveTotal = if (totalBytes > 0L) totalBytes else totalInputBytes
+                if (effectiveTotal > 0L) lastTotalBytes = effectiveTotal
+                val (speed, eta) = tracker.record(lastBytesDone, lastTotalBytes)
+                throttledProgress(
+                    OperationProgress(
+                        label = "compress",
+                        current = currentIndex.coerceIn(0, totalCount.coerceAtLeast(totalItems)),
+                        total = totalCount.coerceAtLeast(totalItems),
+                        currentFileName = currentName.ifEmpty { destFile.name },
+                        bytesProcessed = lastBytesDone,
+                        totalBytes = lastTotalBytes,
+                        speedBytesPerSec = speed,
+                        etaSeconds = eta,
+                        cancellable = true,
+                    ),
+                )
+                return !isCancelled()
+            }
+        }
+
+        val res = NativeArchiveBridge.native7zCreateArchive(
+            format = nativeFormat,
+            destPath = destFile.absolutePath,
+            sourcePaths = sourcePaths,
+            entryNames = entryNames,
+            level = level,
+            threads = threads,
+            method = method,
+            solid = solid,
+            password = password,
+            encryptHeaders = encryptHeaders,
+            callback = callback,
+        )
+
+        if (res == -5 || isCancelled()) {
+            runCatching { destFile.delete() }
+            throw CancellationException("Compression cancelled")
+        }
+        if (res != 0) {
+            runCatching { destFile.delete() }
+            throw IllegalStateException("Failed to create $displayFormat archive (code=$res)")
+        }
+
+        val finalBytes = maxOf(lastBytesDone, lastTotalBytes, totalInputBytes)
+        val (finalSpeed, _) = tracker.record(finalBytes, finalBytes)
+        onProgress(
+            OperationProgress(
+                label = "compress",
+                current = totalItems,
+                total = totalItems,
+                currentFileName = destFile.name,
+                bytesProcessed = finalBytes,
+                totalBytes = finalBytes,
+                speedBytesPerSec = finalSpeed,
+                etaSeconds = 0L,
+                cancellable = true,
+            ),
+        )
+    }
+
+    private fun compressTarThenStreamNative(
+        stage2Format: String,
+        displayFormat: String,
+        destFile: File,
+        sourcePaths: Array<String>,
+        entryNames: Array<String>,
+        totalItems: Int,
+        totalInputBytes: Long,
+        level: Int,
+        threads: Int,
+        isCancelled: () -> Boolean,
+        onProgress: (OperationProgress) -> Unit,
+    ) {
+        val tempDir = destFile.parentFile?.takeIf { it.exists() || it.mkdirs() }
+        val tempTar = File.createTempFile(".avium_tar_", ".tar", tempDir)
+        val displayTotalBytes = totalInputBytes.coerceAtLeast(1000L)
+        val throttledProgress = throttleOperationProgress(onProgress)
+
+        try {
+            onProgress(
+                OperationProgress(
+                    label = "compress",
+                    current = 0,
+                    total = totalItems,
+                    currentFileName = destFile.name,
+                    bytesProcessed = 0L,
+                    totalBytes = displayTotalBytes,
+                    cancellable = true,
+                ),
+            )
+
+            // Phase 1 (0% - 25%): pack files into temporary .tar
+            val phase1Tracker = TransferSpeedTracker()
+            val phase1Cb = object : NativeProgressCallback {
+                override fun onProgress(
+                    bytesDone: Long,
+                    totalBytes: Long,
+                    currentIndex: Int,
+                    totalCount: Int,
+                    currentName: String,
+                ): Boolean {
+                    if (isCancelled()) return false
+                    val p1Total = if (totalBytes > 0L) totalBytes else totalInputBytes
+                    val p1Done = bytesDone.coerceAtLeast(0L)
+                    val fraction = if (p1Total > 0L) {
+                        (p1Done.toDouble() / p1Total.toDouble()).coerceIn(0.0, 1.0)
+                    } else if (totalCount > 0) {
+                        (currentIndex.toDouble() / totalCount.toDouble()).coerceIn(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                    val mappedBytes = (fraction * 0.25 * displayTotalBytes.toDouble()).toLong()
+                    val (speed, _) = phase1Tracker.record(p1Done, p1Total)
+                    throttledProgress(
+                        OperationProgress(
+                            label = "compress",
+                            current = currentIndex.coerceIn(0, totalCount.coerceAtLeast(totalItems)),
+                            total = totalCount.coerceAtLeast(totalItems),
+                            currentFileName = currentName.ifEmpty { destFile.name },
+                            bytesProcessed = mappedBytes,
+                            totalBytes = displayTotalBytes,
+                            speedBytesPerSec = speed,
+                            etaSeconds = -1L,
+                            cancellable = true,
+                        ),
+                    )
+                    return !isCancelled()
+                }
+            }
+
+            val tarRes = NativeArchiveBridge.native7zCreateArchive(
+                format = "tar",
+                destPath = tempTar.absolutePath,
+                sourcePaths = sourcePaths,
+                entryNames = entryNames,
+                level = 0,
+                threads = 1,
+                method = null,
+                solid = false,
+                password = null,
+                encryptHeaders = false,
+                callback = phase1Cb,
+            )
+
+            if (tarRes == -5 || isCancelled()) {
+                throw CancellationException("Compression cancelled")
+            }
+            if (tarRes != 0) {
+                throw IllegalStateException("Failed to create intermediate TAR archive (code=$tarRes)")
+            }
+
+            // Phase 2 (25% - 100%): compress temporary .tar -> .tar.gz / .tar.bz2 / .tar.xz
+            val tarSize = tempTar.length().coerceAtLeast(1L)
+            val innerTarName = destFile.name
+                .replace(Regex("""\.(gz|bz2|xz)$""", RegexOption.IGNORE_CASE), "")
+                .let { if (it.endsWith(".tar", ignoreCase = true)) it else "$it.tar" }
+
+            val phase2Tracker = TransferSpeedTracker()
+            val phase2Cb = object : NativeProgressCallback {
+                override fun onProgress(
+                    bytesDone: Long,
+                    totalBytes: Long,
+                    currentIndex: Int,
+                    totalCount: Int,
+                    currentName: String,
+                ): Boolean {
+                    if (isCancelled()) return false
+                    val p2Total = if (totalBytes > 0L) totalBytes else tarSize
+                    val p2Done = bytesDone.coerceAtLeast(0L)
+                    val fraction = (p2Done.toDouble() / p2Total.toDouble()).coerceIn(0.0, 1.0)
+                    val mappedBytes = ((0.25 + fraction * 0.75) * displayTotalBytes.toDouble()).toLong()
+                    val (speed, eta) = phase2Tracker.record(p2Done, p2Total)
+                    throttledProgress(
+                        OperationProgress(
+                            label = "compress",
+                            current = totalItems,
+                            total = totalItems,
+                            currentFileName = destFile.name,
+                            bytesProcessed = mappedBytes,
+                            totalBytes = displayTotalBytes,
+                            speedBytesPerSec = speed,
+                            etaSeconds = eta,
+                            cancellable = true,
+                        ),
+                    )
+                    return !isCancelled()
+                }
+            }
+
+            val streamRes = NativeArchiveBridge.native7zCreateArchive(
+                format = stage2Format,
+                destPath = destFile.absolutePath,
+                sourcePaths = arrayOf(tempTar.absolutePath),
+                entryNames = arrayOf(innerTarName),
+                level = level,
+                threads = threads,
+                method = null,
+                solid = false,
+                password = null,
+                encryptHeaders = false,
+                callback = phase2Cb,
+            )
+
+            if (streamRes == -5 || isCancelled()) {
+                runCatching { destFile.delete() }
+                throw CancellationException("Compression cancelled")
+            }
+            if (streamRes != 0) {
+                runCatching { destFile.delete() }
+                throw IllegalStateException("Failed to create $displayFormat archive (code=$streamRes)")
+            }
+
+            val (finalSpeed, _) = phase2Tracker.record(tarSize, tarSize)
+            onProgress(
+                OperationProgress(
+                    label = "compress",
+                    current = totalItems,
+                    total = totalItems,
+                    currentFileName = destFile.name,
+                    bytesProcessed = displayTotalBytes,
+                    totalBytes = displayTotalBytes,
+                    speedBytesPerSec = finalSpeed,
+                    etaSeconds = 0L,
+                    cancellable = true,
+                ),
+            )
+        } finally {
+            runCatching { tempTar.delete() }
+        }
     }
 
     suspend fun compressToZip(

@@ -73,18 +73,26 @@ fun SuperImageViewerDialog(
     onMountPartition: (SuperImageInfo, LpPartitionInfo) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var selectedSlot by remember(sourcePath, isLiveSuper) { mutableIntStateOf(0) }
+    var requestedSlot by remember(sourcePath, isLiveSuper) {
+        mutableIntStateOf(if (isLiveSuper) -1 else 0)
+    }
+    var selectedSlot by remember(sourcePath, isLiveSuper) {
+        mutableIntStateOf(if (isLiveSuper) -1 else 0)
+    }
     var isLoading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var superInfo by remember { mutableStateOf<SuperImageInfo?>(null) }
     var searchQuery by remember { mutableStateOf("") }
 
-    LaunchedEffect(sourcePath, isLiveSuper, selectedSlot) {
+    LaunchedEffect(sourcePath, isLiveSuper, requestedSlot) {
         isLoading = true
         errorMsg = null
-        loadSuperInfo(sourcePath, isLiveSuper, selectedSlot)
+        loadSuperInfo(sourcePath, isLiveSuper, requestedSlot)
             .onSuccess { info ->
                 superInfo = info
+                if (selectedSlot < 0 || selectedSlot != info.selectedSlot) {
+                    selectedSlot = info.selectedSlot
+                }
                 isLoading = false
             }
             .onFailure { err ->
@@ -111,7 +119,7 @@ fun SuperImageViewerDialog(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                text = sourcePath,
+                                text = superInfo?.sourcePath ?: sourcePath,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -195,7 +203,8 @@ fun SuperImageViewerDialog(
                         else info.partitions.filter {
                             it.name.lowercase(Locale.ROOT).contains(q) ||
                                 it.groupName.lowercase(Locale.ROOT).contains(q) ||
-                                it.detectedFs.lowercase(Locale.ROOT).contains(q)
+                                it.detectedFs.lowercase(Locale.ROOT).contains(q) ||
+                                it.currentMountPoint.lowercase(Locale.ROOT).contains(q)
                         }
                     }
 
@@ -211,7 +220,12 @@ fun SuperImageViewerDialog(
                             SuperSummaryCard(
                                 info = info,
                                 selectedSlot = selectedSlot,
-                                onSelectSlot = { selectedSlot = it },
+                                onSelectSlot = { slot ->
+                                    if (slot != selectedSlot) {
+                                        selectedSlot = slot
+                                        requestedSlot = slot
+                                    }
+                                },
                             )
                         }
 
@@ -342,20 +356,26 @@ private fun SuperSummaryCard(
             }
 
             if (info.slotCount > 1) {
-                Row(
+                val activeDisplaySlot = if (selectedSlot >= 0) selectedSlot else info.selectedSlot
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     for (s in 0 until info.slotCount) {
-                        val suffix = when (s) {
-                            0 -> "Slot A (0)"
-                            1 -> "Slot B (1)"
+                        val baseLabel = when (s) {
+                            0 -> "Slot A"
+                            1 -> "Slot B"
                             else -> "Slot $s"
                         }
+                        val chipLabel = if (info.activeSlotIndex == s) {
+                            "$baseLabel (Active)"
+                        } else {
+                            baseLabel
+                        }
                         FilterChip(
-                            selected = selectedSlot == s,
+                            selected = activeDisplaySlot == s,
                             onClick = { onSelectSlot(s) },
-                            label = { Text(suffix) },
+                            label = { Text(chipLabel) },
                         )
                     }
                 }
@@ -427,6 +447,7 @@ private fun SuperPartitionCard(
     onExtract: () -> Unit,
     onMount: () -> Unit,
 ) {
+    val isLiveMounted = partition.currentMountPoint.isNotBlank()
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
@@ -482,8 +503,27 @@ private fun SuperPartitionCard(
                 }
             }
 
-            if (partition.isReadOnly || partition.isUpdated || partition.isDisabled) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (isLiveMounted || partition.isReadOnly || partition.isUpdated || partition.isDisabled) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (isLiveMounted) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        ) {
+                            Text(
+                                text = "Mounted: ${partition.currentMountPoint}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
                     if (partition.isReadOnly) SuperBadge(label = "RO")
                     if (partition.isUpdated) SuperBadge(label = "UPDATED")
                     if (partition.isDisabled) SuperBadge(label = "DISABLED")
@@ -512,20 +552,24 @@ private fun SuperPartitionCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (canMount) {
+                    if (canMount || isLiveMounted) {
                         FilledTonalButton(
                             onClick = onMount,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(14.dp),
                         ) {
                             Icon(
-                                painter = painterResource(R.drawable.ic_disc),
+                                painter = painterResource(
+                                    if (isLiveMounted) R.drawable.ic_folder_open else R.drawable.ic_disc,
+                                ),
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.size(6.dp))
                             Text(
-                                text = stringResource(R.string.super_action_mount_browse),
+                                text = stringResource(
+                                    if (isLiveMounted) R.string.tools_action_browse else R.string.super_action_mount_browse,
+                                ),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )

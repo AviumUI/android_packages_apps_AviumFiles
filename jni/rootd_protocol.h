@@ -38,6 +38,8 @@ constexpr uint16_t OP_LIST_PARTITIONS = 0x0020u;
 constexpr uint16_t OP_LIST_DSU = 0x0021u;
 constexpr uint16_t OP_PROBE_SUPER = 0x0022u;
 constexpr uint16_t OP_UNSPARSE_IMAGE = 0x0023u;
+constexpr uint16_t OP_ATTACH_LOOP = 0x0024u;
+constexpr uint16_t OP_DETACH_LOOP = 0x0025u;
 
 constexpr uint16_t OP_EXEC = 0x0030u;
 

@@ -5,6 +5,7 @@ package org.avium.files.data
 
 import android.content.Context
 import android.os.Process
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -69,6 +70,7 @@ data class LpPartitionInfo(
     val sizeBytes: Long,
     val extents: List<LpExtentInfo>,
     val detectedFs: String,
+    val currentMountPoint: String = "",
 ) {
     val isReadOnly: Boolean get() = (attributes and SuperImageEngine.LP_PARTITION_ATTR_READONLY) != 0
     val isUpdated: Boolean get() = (attributes and SuperImageEngine.LP_PARTITION_ATTR_UPDATED) != 0
@@ -92,6 +94,7 @@ data class SuperImageInfo(
     val groups: List<LpGroupInfo>,
     val blockDevices: List<LpBlockDeviceInfo>,
     val partitions: List<LpPartitionInfo>,
+    val activeSlotIndex: Int = -1,
 )
 
 interface RandomAccessImageSource : Closeable {
@@ -348,11 +351,51 @@ object SuperImageEngine {
 
     const val LIVE_SUPER_BLOCK_DEV = "/dev/block/by-name/super"
 
+    private const val TAG = "SuperImageEngine"
+    private const val LIVE_SUPER_HEADER_READ_BYTES = 4L * 1024L * 1024L
+
+    private val LIVE_SUPER_CANDIDATES = listOf(
+        LIVE_SUPER_BLOCK_DEV,
+        "/dev/block/bootdevice/by-name/super",
+        "/dev/block/platform/soc/1d84000.ufshc/by-name/super",
+    )
+
+    private val CMDLINE_SLOT_SUFFIX_REGEX = Regex("""(?:^|\s)androidboot\.slot_suffix=([^\s]+)""")
+    private val CMDLINE_SLOT_REGEX = Regex("""(?:^|\s)androidboot\.slot=([^\s]+)""")
+    private val IGNORED_VIRTUAL_FS = setOf(
+        "tmpfs",
+        "proc",
+        "sysfs",
+        "devpts",
+        "cgroup",
+        "cgroup2",
+        "selinuxfs",
+        "devtmpfs",
+        "pstore",
+        "tracefs",
+        "debugfs",
+        "configfs",
+        "binder",
+        "autofs",
+    )
+    private val REAL_BLOCK_FS = setOf("EROFS", "EXT4", "EXT3", "EXT2", "F2FS", "SQUASHFS")
+
     private const val EROFS_SUPER_MAGIC = 0xE0F5E1E2.toInt()
     private const val F2FS_SUPER_MAGIC = 0xF2F52010.toInt()
     private const val EXT_SUPER_MAGIC = 0xEF53
     private const val SQUASHFS_MAGIC = 0x73717368 // "hsqs" LE
     private const val PROGRESS_THROTTLE_MS = 100L
+
+    private data class ProcMountEntry(
+        val device: String,
+        val mountPoint: String,
+        val fsType: String,
+    )
+
+    private data class LiveShellProbeResult(
+        val fsTypes: Map<String, String>,
+        val mapperRealPaths: Map<String, String>,
+    )
 
     fun isSuperImageFile(path: String): Boolean {
         val f = File(path)
@@ -401,18 +444,27 @@ object SuperImageEngine {
     suspend fun inspectLiveSuperPartition(
         context: Context,
         backend: PrivilegedBackend,
-        slotIndex: Int = 0,
+        slotIndex: Int = -1,
     ): Result<SuperImageInfo> = withContext(Dispatchers.IO) {
         runCatching {
             if (!backend.capabilities.value.hasRoot) {
-                throw SecurityException("Root access (KernelSU / Magisk / su) is required to inspect live /dev/block/by-name/super")
+                throw SecurityException("Root access (KernelSU / Magisk / su) is required to inspect live super partition")
             }
 
+            val useDaemon = backend.ensureRootDaemon()
+            val liveSuperDev = resolveLiveSuperBlockDev(backend, useDaemon)
+                ?: throw IllegalStateException(
+                    "This device does not have a live super partition (checked /dev/block/by-name/super, /dev/block/bootdevice/by-name/super, and /dev/block/platform)",
+                )
+            val detectedActiveSlot = detectActiveSlotIndex(backend, useDaemon)
+            val effectiveSlot = if (slotIndex < 0) detectedActiveSlot.coerceAtLeast(0) else slotIndex
+            val procMounts = readProcMounts(backend, useDaemon)
+
             // Fast path: single zero-fork native C++ RPC via aviumfiles_rootd (~3 ms)
-            if (backend.ensureRootDaemon()) {
+            if (useDaemon) {
                 val probeRes = backend.rootDaemonClient.probeSuper(
-                    superDevPath = LIVE_SUPER_BLOCK_DEV,
-                    headerReadBytes = 2L * 1024L * 1024L,
+                    superDevPath = liveSuperDev,
+                    headerReadBytes = LIVE_SUPER_HEADER_READ_BYTES,
                 )
                 val probe = probeRes.getOrNull()
                 if (probe != null && probe.headerBytes.size >= 8192) {
@@ -423,31 +475,51 @@ object SuperImageEngine {
                     ).use { memSource ->
                         parseLpMetadata(
                             source = memSource,
-                            sourcePath = LIVE_SUPER_BLOCK_DEV,
+                            sourcePath = liveSuperDev,
                             displayName = "super (live)",
                             format = SuperImageFormat.LIVE_BLOCK,
                             fileSizeBytes = superSize,
-                            requestedSlot = slotIndex,
+                            requestedSlot = effectiveSlot,
                             probeFsFromSource = false,
                         )
                     }
                     val mapperFs = HashMap<String, String>(probe.mappers.size)
+                    val mapperMountPoints = HashMap<String, String>(probe.mappers.size)
                     for (m in probe.mappers) {
                         if (m.fsType.isNotBlank()) {
                             mapperFs[m.name] = m.fsType.uppercase(Locale.ROOT)
                         }
+                        val mp = m.mountPoint.ifBlank {
+                            findMountPointForDevice(
+                                realPath = m.realPath,
+                                mapperPath = "/dev/block/mapper/${m.name}",
+                                procMounts = procMounts,
+                            )
+                        }
+                        if (mp.isNotBlank()) {
+                            mapperMountPoints[m.name] = mp
+                        }
                     }
-                    val devToRead = probe.resolvedDev.ifBlank { LIVE_SUPER_BLOCK_DEV }
+                    val devToRead = probe.resolvedDev.ifBlank { liveSuperDev }
                     val probedPartitions = parsed.partitions.map { part ->
                         if (part.extents.isEmpty() || part.sizeBytes == 0L) {
-                            part.copy(detectedFs = "EMPTY")
+                            part.copy(detectedFs = "EMPTY", currentMountPoint = "")
                         } else {
+                            val mountPoint = resolveLiveMountPoint(
+                                part = part,
+                                activeSlotIndex = detectedActiveSlot,
+                                slotCount = parsed.slotCount,
+                                mapperMountPoints = mapperMountPoints,
+                                procMounts = procMounts,
+                            )
                             val fromMapper = mapperFs[part.name]
-                            if (fromMapper != null) {
-                                part.copy(detectedFs = fromMapper)
+                                ?: mapperFs["${part.name}-verity"]
+                                ?: mapperFs["${part.name}_verity"]
+                            val detected = if (fromMapper != null) {
+                                fromMapper
                             } else {
                                 val firstLinear = part.extents.firstOrNull { it.isLinear }
-                                val detected = if (firstLinear == null) {
+                                val fromHdr = if (firstLinear == null) {
                                     "EMPTY"
                                 } else {
                                     val hdr = backend.rootDaemonClient.readFile(
@@ -457,28 +529,35 @@ object SuperImageEngine {
                                     ).getOrNull()?.data
                                     if (hdr != null && hdr.size >= 4096) detectFsFromHeader(hdr) else "RAW"
                                 }
-                                part.copy(detectedFs = detected)
+                                if (fromHdr == "RAW" && mountPoint.isNotBlank()) {
+                                    findFsTypeForMountPoint(mountPoint, procMounts) ?: fromHdr
+                                } else {
+                                    fromHdr
+                                }
                             }
+                            part.copy(detectedFs = detected, currentMountPoint = mountPoint)
                         }
                     }
                     return@runCatching parsed.copy(
                         totalSizeBytes = if (superSize > 0L) superSize else parsed.totalSizeBytes,
                         partitions = probedPartitions,
+                        activeSlotIndex = detectedActiveSlot,
                     )
                 }
                 val err = probeRes.exceptionOrNull()
                 if (err is CancellationException) throw err
                 if (err is RootDaemonException && err.errnoVal == 2) {
-                    throw IllegalStateException("This device does not have a /dev/block/by-name/super partition")
+                    throw IllegalStateException("This device does not have a live super partition ($liveSuperDev)")
                 }
             }
 
             val tmpFile = File(context.cacheDir, "live_super_meta.bin")
             val qTmp = PrivilegedBackend.shellQuote(tmpFile.absolutePath)
+            val qSuper = PrivilegedBackend.shellQuote(liveSuperDev)
             val metaScript = """
-                if [ ! -e $LIVE_SUPER_BLOCK_DEV ]; then echo 'NO_SUPER'; exit 2; fi
-                dd if=$LIVE_SUPER_BLOCK_DEV of=$qTmp bs=4096 count=512 status=none && chmod 644 $qTmp || exit 3
-                real=$(readlink -f $LIVE_SUPER_BLOCK_DEV 2>/dev/null || echo $LIVE_SUPER_BLOCK_DEV)
+                if [ ! -e $qSuper ]; then echo 'NO_SUPER'; exit 2; fi
+                dd if=$qSuper of=$qTmp bs=4096 count=1024 status=none && chmod 644 $qTmp || exit 3
+                real=$(readlink -f $qSuper 2>/dev/null || echo $qSuper)
                 base="${'$'}{real##*/}"
                 if [ -r "/sys/class/block/${'$'}base/size" ] && read sec < "/sys/class/block/${'$'}base/size" 2>/dev/null; then
                   printf 'SZ_SEC:%s\n' "${'$'}sec"
@@ -489,7 +568,7 @@ object SuperImageEngine {
             val ddRes = backend.runRoot(metaScript, timeoutSec = 20L)
             if (!ddRes.isSuccess) {
                 throw IllegalStateException(
-                    if (ddRes.stdout.contains("NO_SUPER")) "This device does not have a /dev/block/by-name/super partition"
+                    if (ddRes.stdout.contains("NO_SUPER")) "This device does not have a live super partition ($liveSuperDev)"
                     else "Failed to read live super metadata: ${ddRes.combinedOutput}",
                 )
             }
@@ -510,26 +589,51 @@ object SuperImageEngine {
                 val parsed = RandomAccessFile(tmpFile, "r").use { raf ->
                     parseLpMetadata(
                         source = RawImageSource(raf),
-                        sourcePath = LIVE_SUPER_BLOCK_DEV,
+                        sourcePath = liveSuperDev,
                         displayName = "super (live)",
                         format = SuperImageFormat.LIVE_BLOCK,
                         fileSizeBytes = superSize,
-                        requestedSlot = slotIndex,
+                        requestedSlot = effectiveSlot,
                         probeFsFromSource = false,
                     )
                 }
-                // Batch-probe FS type across ALL live partitions in 1 single root shell script
-                val fsMap = probeLivePartitionsFsBatch(parsed.partitions, backend)
+                // Batch-probe FS type & mapper realpaths across ALL live partitions in 1 single root shell script
+                val shellProbe = probeLivePartitionsFsBatch(parsed.partitions, backend, liveSuperDev)
+                val mapperMountPoints = HashMap<String, String>(shellProbe.mapperRealPaths.size)
+                for ((mName, mReal) in shellProbe.mapperRealPaths) {
+                    val mp = findMountPointForDevice(
+                        realPath = mReal,
+                        mapperPath = "/dev/block/mapper/$mName",
+                        procMounts = procMounts,
+                    )
+                    if (mp.isNotBlank()) {
+                        mapperMountPoints[mName] = mp
+                    }
+                }
                 val probedPartitions = parsed.partitions.map { part ->
                     if (part.extents.isEmpty() || part.sizeBytes == 0L) {
-                        part.copy(detectedFs = "EMPTY")
+                        part.copy(detectedFs = "EMPTY", currentMountPoint = "")
                     } else {
-                        part.copy(detectedFs = fsMap[part.name] ?: "RAW")
+                        val mountPoint = resolveLiveMountPoint(
+                            part = part,
+                            activeSlotIndex = detectedActiveSlot,
+                            slotCount = parsed.slotCount,
+                            mapperMountPoints = mapperMountPoints,
+                            procMounts = procMounts,
+                        )
+                        val rawFs = shellProbe.fsTypes[part.name] ?: "RAW"
+                        val fs = if (rawFs == "RAW" && mountPoint.isNotBlank()) {
+                            findFsTypeForMountPoint(mountPoint, procMounts) ?: rawFs
+                        } else {
+                            rawFs
+                        }
+                        part.copy(detectedFs = fs, currentMountPoint = mountPoint)
                     }
                 }
                 parsed.copy(
                     totalSizeBytes = if (superSize > 0L) superSize else parsed.totalSizeBytes,
                     partitions = probedPartitions,
+                    activeSlotIndex = detectedActiveSlot,
                 )
             } finally {
                 runCatching { tmpFile.delete() }
@@ -537,14 +641,219 @@ object SuperImageEngine {
         }
     }
 
+    private suspend fun resolveLiveSuperBlockDev(
+        backend: PrivilegedBackend,
+        useDaemon: Boolean,
+    ): String? {
+        if (useDaemon) {
+            for (candidate in LIVE_SUPER_CANDIDATES) {
+                val st = backend.rootDaemonClient.stat(candidate).getOrNull()
+                if (st != null && st.exists && !st.isDir) {
+                    return candidate
+                }
+            }
+        }
+        val findScript = """
+            for p in /dev/block/by-name/super /dev/block/bootdevice/by-name/super /dev/block/platform/soc/1d84000.ufshc/by-name/super; do
+              if [ -b "${'$'}p" ]; then printf '%s\n' "${'$'}p"; exit 0; fi
+            done
+            for p in $(find /dev/block/platform -maxdepth 4 -name super 2>/dev/null); do
+              if [ -b "${'$'}p" ]; then printf '%s\n' "${'$'}p"; exit 0; fi
+            done
+            exit 1
+        """.trimIndent()
+        val res = backend.runRoot(findScript, timeoutSec = 5L)
+        if (res.isSuccess) {
+            val found = res.stdout.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("/dev/") }
+            if (!found.isNullOrBlank()) return found
+        }
+        return null
+    }
+
+    private suspend fun detectActiveSlotIndex(
+        backend: PrivilegedBackend,
+        useDaemon: Boolean,
+    ): Int {
+        // 1. Try Android SystemProperties (ro.boot.slot_suffix) locally
+        val propSuffix = runCatching {
+            val cls = Class.forName("android.os.SystemProperties")
+            val get = cls.getMethod("get", String::class.java, String::class.java)
+            (get.invoke(null, "ro.boot.slot_suffix", "") as? String).orEmpty()
+        }.getOrDefault("")
+        parseSlotSuffixValue(propSuffix)?.let { return it }
+
+        // 2. Try local /proc/cmdline
+        val localCmdline = runCatching { File("/proc/cmdline").readText() }.getOrDefault("")
+        parseSlotFromCmdline(localCmdline)?.let { return it }
+
+        // 3. Try rootd zero-fork read of /proc/cmdline
+        if (useDaemon) {
+            val daemonCmdline = backend.rootDaemonClient.readFile("/proc/cmdline", 0L, 8192)
+                .getOrNull()?.data?.toString(Charsets.UTF_8).orEmpty()
+            parseSlotFromCmdline(daemonCmdline)?.let { return it }
+        }
+
+        // 4. Shell fallback: getprop ro.boot.slot_suffix + /proc/cmdline
+        val res = backend.runRoot(
+            "getprop ro.boot.slot_suffix 2>/dev/null; echo ''; cat /proc/cmdline 2>/dev/null || true",
+            timeoutSec = 5L,
+        )
+        if (res.stdout.isNotBlank()) {
+            val lines = res.stdout.lines()
+            lines.firstOrNull()?.let { firstLine ->
+                parseSlotSuffixValue(firstLine)?.let { return it }
+            }
+            parseSlotFromCmdline(res.stdout)?.let { return it }
+        }
+        return -1
+    }
+
+    private fun parseSlotSuffixValue(raw: String): Int? =
+        when (raw.trim().lowercase(Locale.ROOT)) {
+            "_a", "a", "0" -> 0
+            "_b", "b", "1" -> 1
+            else -> null
+        }
+
+    private fun parseSlotFromCmdline(cmdline: String): Int? {
+        if (cmdline.isBlank()) return null
+        CMDLINE_SLOT_SUFFIX_REGEX.find(cmdline)?.groupValues?.getOrNull(1)?.let { suffix ->
+            parseSlotSuffixValue(suffix)?.let { return it }
+        }
+        CMDLINE_SLOT_REGEX.find(cmdline)?.groupValues?.getOrNull(1)?.let { suffix ->
+            parseSlotSuffixValue(suffix)?.let { return it }
+        }
+        return null
+    }
+
+    private suspend fun readProcMounts(
+        backend: PrivilegedBackend,
+        useDaemon: Boolean,
+    ): List<ProcMountEntry> {
+        var text = runCatching { File("/proc/mounts").readText() }.getOrDefault("")
+        if (text.isBlank() && useDaemon) {
+            text = backend.rootDaemonClient.readFile("/proc/mounts", 0L, 131072)
+                .getOrNull()?.data?.toString(Charsets.UTF_8).orEmpty()
+        }
+        if (text.isBlank()) {
+            text = backend.runRoot("cat /proc/mounts 2>/dev/null || true", timeoutSec = 5L).stdout
+        }
+        if (text.isBlank()) return emptyList()
+
+        val entries = ArrayList<ProcMountEntry>(64)
+        for (line in text.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val parts = trimmed.split(' ')
+            if (parts.size >= 3) {
+                entries.add(
+                    ProcMountEntry(
+                        device = parts[0],
+                        mountPoint = parts[1],
+                        fsType = parts[2],
+                    ),
+                )
+            }
+        }
+        return entries
+    }
+
+    private fun findMountPointForDevice(
+        realPath: String,
+        mapperPath: String,
+        procMounts: List<ProcMountEntry>,
+    ): String {
+        if (procMounts.isEmpty()) return ""
+        val match = procMounts.firstOrNull { m ->
+            (realPath.isNotBlank() && m.device == realPath) || m.device == mapperPath
+        }
+        return match?.mountPoint.orEmpty()
+    }
+
+    private fun findFsTypeForMountPoint(
+        mountPoint: String,
+        procMounts: List<ProcMountEntry>,
+    ): String? {
+        for (m in procMounts) {
+            if (m.mountPoint == mountPoint) {
+                val upper = m.fsType.uppercase(Locale.ROOT)
+                if (upper in REAL_BLOCK_FS) return upper
+            }
+        }
+        return null
+    }
+
+    private fun resolveLiveMountPoint(
+        part: LpPartitionInfo,
+        activeSlotIndex: Int,
+        slotCount: Int,
+        mapperMountPoints: Map<String, String>,
+        procMounts: List<ProcMountEntry>,
+    ): String {
+        if (part.sizeBytes <= 0L || part.extents.isEmpty()) return ""
+
+        // 1. Direct /dev/block/mapper/<name> (or dm-verity wrapper) match
+        mapperMountPoints[part.name]?.takeIf { it.isNotBlank() }?.let { return it }
+        mapperMountPoints["${part.name}-verity"]?.takeIf { it.isNotBlank() }?.let { return it }
+        mapperMountPoints["${part.name}_verity"]?.takeIf { it.isNotBlank() }?.let { return it }
+
+        // 2. Check whether this partition belongs to the currently booted active slot
+        val baseName: String
+        val matchesActiveSlot: Boolean
+        when {
+            part.name.endsWith("_a") -> {
+                baseName = part.name.removeSuffix("_a")
+                matchesActiveSlot = activeSlotIndex == 0
+            }
+            part.name.endsWith("_b") -> {
+                baseName = part.name.removeSuffix("_b")
+                matchesActiveSlot = activeSlotIndex == 1
+            }
+            else -> {
+                baseName = part.name
+                matchesActiveSlot = slotCount <= 1 || activeSlotIndex < 0
+            }
+        }
+        if (!matchesActiveSlot) return ""
+
+        // 3. Un-suffixed verity/mapper alias for active slot (e.g. vendor-verity -> /vendor)
+        mapperMountPoints["$baseName-verity"]?.takeIf { it.isNotBlank() }?.let { return it }
+        mapperMountPoints[baseName]?.takeIf { it.isNotBlank() }?.let { return it }
+
+        // 4. Standard Android dynamic partition mount points cross-checked with /proc/mounts
+        val standardPath = when (baseName) {
+            "system" -> "/"
+            "vendor" -> "/vendor"
+            "product" -> "/product"
+            "system_ext" -> "/system_ext"
+            "odm" -> "/odm"
+            "vendor_dlkm" -> "/vendor_dlkm"
+            "system_dlkm" -> "/system_dlkm"
+            "odm_dlkm" -> "/odm_dlkm"
+            else -> null
+        } ?: return ""
+
+        val isMounted = if (standardPath == "/") {
+            procMounts.any { it.mountPoint == "/" }
+        } else {
+            procMounts.any {
+                it.mountPoint == standardPath &&
+                    it.fsType.lowercase(Locale.ROOT) !in IGNORED_VIRTUAL_FS
+            }
+        }
+        return if (isMounted) standardPath else ""
+    }
+
     private suspend fun probeLivePartitionsFsBatch(
         partitions: List<LpPartitionInfo>,
         backend: PrivilegedBackend,
-    ): Map<String, String> {
+        superDevPath: String = LIVE_SUPER_BLOCK_DEV,
+    ): LiveShellProbeResult {
         val nonEmpty = partitions.filter { it.sizeBytes > 0L && it.extents.isNotEmpty() }
-        if (nonEmpty.isEmpty()) return emptyMap()
+        if (nonEmpty.isEmpty()) return LiveShellProbeResult(emptyMap(), emptyMap())
 
         val result = HashMap<String, String>(nonEmpty.size)
+        val mapperRealPaths = HashMap<String, String>()
         val probeTargets = ArrayList<Pair<LpPartitionInfo, LpExtentInfo>>(nonEmpty.size)
         for (part in nonEmpty) {
             val firstLinear = part.extents.firstOrNull { it.isLinear }
@@ -554,9 +863,17 @@ object SuperImageEngine {
                 probeTargets.add(part to firstLinear)
             }
         }
-        if (probeTargets.isEmpty()) return result
+        if (probeTargets.isEmpty()) return LiveShellProbeResult(result, mapperRealPaths)
 
+        val qSuper = PrivilegedBackend.shellQuote(superDevPath)
         val script = buildString {
+            append("for mp in /dev/block/mapper/*; do\n")
+            append("  [ -b \"\$mp\" ] || continue\n")
+            append("  mname=\"\${mp##*/}\"\n")
+            append("  [ \"\$mname\" = \"control\" ] && continue\n")
+            append("  mreal=\$(readlink -f \"\$mp\" 2>/dev/null || echo \"\$mp\")\n")
+            append("  printf 'M|%s|%s\\n' \"\$mname\" \"\$mreal\"\n")
+            append("done\n")
             append("blkid_typed=\"|\"\n")
             append("set --\n")
             for ((part, _) in probeTargets) {
@@ -584,7 +901,7 @@ object SuperImageEngine {
             append("  case \"\$blkid_typed\" in\n")
             append("    *\"|\${name}|\"*) return ;;\n")
             append("  esac\n")
-            append("  hex=\$(dd if=").append(LIVE_SUPER_BLOCK_DEV)
+            append("  hex=\$(dd if=").append(qSuper)
                 .append(" bs=\"\$bs\" skip=\"\$sk\" count=\"\$cnt\" status=none 2>/dev/null | od -An -tx1 -v | tr -d ' \\n')\n")
             append("  printf 'H|%s|%s\\n' \"\$name\" \"\$hex\"\n")
             append("}\n")
@@ -606,6 +923,12 @@ object SuperImageEngine {
 
         for (line in res.stdout.lineSequence()) {
             when {
+                line.startsWith("M|") -> {
+                    val parts = line.split('|', limit = 3)
+                    if (parts.size == 3 && parts[1].isNotBlank() && parts[2].isNotBlank()) {
+                        mapperRealPaths[parts[1]] = parts[2].trim()
+                    }
+                }
                 line.startsWith("B|") -> {
                     val body = line.substring(2)
                     val colonIdx = body.indexOf(':')
@@ -637,7 +960,7 @@ object SuperImageEngine {
                 }
             }
         }
-        return result
+        return LiveShellProbeResult(result, mapperRealPaths)
     }
 
     private fun parseLpMetadata(
@@ -671,41 +994,49 @@ object SuperImageEngine {
             "Invalid metadata_max_size: $metadataMaxSize"
         }
 
-        val slot = requestedSlot.coerceIn(0, slotCount - 1)
+        var slot = requestedSlot.coerceIn(0, slotCount - 1)
         val primaryMetaBase = (LP_PARTITION_RESERVED_BYTES + 2 * LP_METADATA_GEOMETRY_SIZE).toLong()
-        val primarySlotOffset = primaryMetaBase + slot.toLong() * metadataMaxSize.toLong()
-        val backupSlotOffset = primaryMetaBase + (slotCount + slot).toLong() * metadataMaxSize.toLong()
 
         val hdrBuf = ByteArray(256)
-        var headerOffset = primarySlotOffset
-        var readHdr = source.readAt(headerOffset, hdrBuf, 0, hdrBuf.size)
-        if (readHdr < 128 || readIntLE(hdrBuf, 0) != LP_METADATA_HEADER_MAGIC) {
-            headerOffset = backupSlotOffset
-            readHdr = source.readAt(headerOffset, hdrBuf, 0, hdrBuf.size)
+        fun tryLoadSlot(targetSlot: Int): ByteArray? {
+            val primarySlotOffset = primaryMetaBase + targetSlot.toLong() * metadataMaxSize.toLong()
+            val backupSlotOffset = primaryMetaBase + (slotCount + targetSlot).toLong() * metadataMaxSize.toLong()
+            for (candidateOffset in longArrayOf(primarySlotOffset, backupSlotOffset)) {
+                val readHdr = source.readAt(candidateOffset, hdrBuf, 0, hdrBuf.size)
+                if (readHdr < 128 || readIntLE(hdrBuf, 0) != LP_METADATA_HEADER_MAGIC) continue
+                val major = readShortLE(hdrBuf, 4)
+                val hdrSize = readIntLE(hdrBuf, 8)
+                val tblSize = readIntLE(hdrBuf, 44)
+                if (major != LP_METADATA_MAJOR_VERSION) continue
+                if (hdrSize !in 128..4096 || tblSize !in 0..(metadataMaxSize - hdrSize)) continue
+                val tblBuf = ByteArray(tblSize)
+                val readTables = source.readAt(candidateOffset + hdrSize.toLong(), tblBuf, 0, tblSize)
+                if (readTables == tblSize) {
+                    return tblBuf
+                }
+            }
+            return null
         }
-        require(readHdr >= 128 && readIntLE(hdrBuf, 0) == LP_METADATA_HEADER_MAGIC) {
+
+        var tables = tryLoadSlot(slot)
+        if (tables == null && slot != 0) {
+            Log.w(TAG, "LpMetadataHeader magic not found or truncated in slot $slot ($sourcePath); falling back to slot 0")
+            slot = 0
+            tables = tryLoadSlot(0)
+        }
+        require(tables != null) {
             "LpMetadataHeader magic not found in slot $slot"
         }
 
         val majorVer = readShortLE(hdrBuf, 4)
         val minorVer = readShortLE(hdrBuf, 6)
         val headerSize = readIntLE(hdrBuf, 8)
-        val tablesSize = readIntLE(hdrBuf, 44)
-        require(majorVer == LP_METADATA_MAJOR_VERSION) { "Unsupported LpMetadata major version: $majorVer" }
-        require(headerSize in 128..4096 && tablesSize in 0..(metadataMaxSize - headerSize)) {
-            "Invalid LpMetadata header/tables size ($headerSize / $tablesSize)"
-        }
-
         val partDesc = readTableDesc(hdrBuf, 80)
         val extDesc = readTableDesc(hdrBuf, 92)
         val grpDesc = readTableDesc(hdrBuf, 104)
         val devDesc = readTableDesc(hdrBuf, 116)
         val headerFlags = if (headerSize >= 132) readIntLE(hdrBuf, 128) else 0
         val isVirtualAb = (headerFlags and LP_HEADER_FLAG_VIRTUAL_AB_DEVICE) != 0
-
-        val tables = ByteArray(tablesSize)
-        val readTables = source.readAt(headerOffset + headerSize.toLong(), tables, 0, tablesSize)
-        require(readTables == tablesSize) { "Truncated LpMetadata tables" }
 
         // Parse Block Devices
         val blockDevices = ArrayList<LpBlockDeviceInfo>(devDesc.numEntries)
@@ -856,9 +1187,15 @@ object SuperImageEngine {
             if (superInfo.format == SuperImageFormat.LIVE_BLOCK) {
                 val b = backend ?: throw SecurityException("Root backend required for live super extraction")
                 if (!b.capabilities.value.hasRoot) {
-                    throw SecurityException("Root access required to extract from live /dev/block/by-name/super")
+                    throw SecurityException("Root access required to extract from live super partition")
                 }
-                return@runCatching extractFromLiveSuper(partition, destFile, b, onProgress)
+                return@runCatching extractFromLiveSuper(
+                    partition = partition,
+                    destFile = destFile,
+                    backend = b,
+                    onProgress = onProgress,
+                    superDevPath = superInfo.sourcePath.ifBlank { LIVE_SUPER_BLOCK_DEV },
+                )
             }
 
             val total = partition.sizeBytes
@@ -924,6 +1261,7 @@ object SuperImageEngine {
         destFile: File,
         backend: PrivilegedBackend,
         onProgress: (Long, Long) -> Unit,
+        superDevPath: String = LIVE_SUPER_BLOCK_DEV,
     ): File = coroutineScope {
         val total = partition.sizeBytes
         val mapperDev = "/dev/block/mapper/${partition.name}"
@@ -959,7 +1297,7 @@ object SuperImageEngine {
                     onProgress = { copied, streamTotal -> emitThrottled(copied, streamTotal) },
                 )
                 singleLinearExt != null -> backend.rootDaemonClient.copyFile(
-                    srcPath = LIVE_SUPER_BLOCK_DEV,
+                    srcPath = superDevPath,
                     dstPath = destFile.absolutePath,
                     srcOffset = singleLinearExt.targetData * LP_SECTOR_SIZE,
                     length = singleLinearExt.sizeBytes,
@@ -985,6 +1323,7 @@ object SuperImageEngine {
 
         val qDst = PrivilegedBackend.shellQuote(destFile.absolutePath)
         val qMapper = PrivilegedBackend.shellQuote(mapperDev)
+        val qSuper = PrivilegedBackend.shellQuote(superDevPath)
 
         val progressJob = launch(Dispatchers.IO) {
             var lastReported = -1L
@@ -1012,7 +1351,7 @@ object SuperImageEngine {
                         if (ext.isZero) {
                             append("dd if=/dev/zero of=$qDst bs=512 seek=$outSector count=${ext.numSectors} conv=notrunc status=none && ")
                         } else {
-                            append("dd if=$LIVE_SUPER_BLOCK_DEV of=$qDst bs=512 skip=${ext.targetData} seek=$outSector count=${ext.numSectors} conv=notrunc status=none && ")
+                            append("dd if=$qSuper of=$qDst bs=512 skip=${ext.targetData} seek=$outSector count=${ext.numSectors} conv=notrunc status=none && ")
                         }
                         outSector += ext.numSectors
                     }
@@ -1043,10 +1382,6 @@ object SuperImageEngine {
     ): Result<ActiveImageMount> = withContext(Dispatchers.IO) {
         runCatching {
             require(!partition.isEmpty) { "Logical partition ${partition.name} is empty" }
-            val caps = backend.capabilities.value
-            if (!caps.canMountImages) {
-                throw SecurityException("MountManager/BlockD or Root access is required to mount logical partitions")
-            }
 
             val fsHint = when (partition.detectedFs.uppercase(Locale.ROOT)) {
                 "EROFS" -> "erofs"
@@ -1056,53 +1391,117 @@ object SuperImageEngine {
                 else -> ""
             }
 
-            // Case 1: Live /dev/block/by-name/super
+            // Case 1: Live super block device
             if (superInfo.format == SuperImageFormat.LIVE_BLOCK) {
+                val superDevPath = superInfo.sourcePath.ifBlank { LIVE_SUPER_BLOCK_DEV }
+
+                // Case A: Already mounted live partition -> jump straight to its live mount point (never double-mount!)
+                if (partition.currentMountPoint.isNotBlank()) {
+                    return@runCatching ActiveImageMount(
+                        id = "live_${PrivilegedBackend.sanitizeMountName(partition.name)}",
+                        sourcePath = superDevPath,
+                        displayName = partition.name,
+                        mountPoint = partition.currentMountPoint,
+                        loopDev = "",
+                        dmName = null,
+                        fsType = fsHint.ifBlank { partition.detectedFs.lowercase(Locale.ROOT) },
+                        readOnly = true,
+                        backend = "Live-System",
+                    )
+                }
+
+                val caps = backend.capabilities.value
+                if (!caps.canMountImages) {
+                    throw SecurityException("MountManager/BlockD or Root access is required to mount logical partitions")
+                }
+
+                // Case B: Mapped in /dev/block/mapper/<name> but not currently mounted
                 val mapperDev = "/dev/block/mapper/${partition.name}"
-                val exists = backend.runRoot("test -e ${PrivilegedBackend.shellQuote(mapperDev)} && echo Y || echo N", timeoutSec = 5L)
-                if (exists.stdout.contains("Y")) {
-                    return@runCatching backend.mountExistingBlockDeviceRo(
+                val mapperExists = if (backend.ensureRootDaemon()) {
+                    backend.rootDaemonClient.stat(mapperDev).getOrNull()?.exists == true
+                } else {
+                    backend.runRoot(
+                        "test -e ${PrivilegedBackend.shellQuote(mapperDev)} && echo Y || echo N",
+                        timeoutSec = 5L,
+                    ).stdout.contains("Y")
+                }
+                if (mapperExists) {
+                    val existingRes = backend.mountExistingBlockDeviceRo(
                         blockDev = mapperDev,
                         displayName = partition.name,
                         fsTypeHint = fsHint,
-                    ).getOrThrow()
+                    )
+                    if (existingRes.isSuccess) return@runCatching existingRes.getOrThrow()
+                    val existingErr = existingRes.exceptionOrNull()
+                    if (existingErr is CancellationException) throw existingErr
+                    Log.w(TAG, "mountExistingBlockDeviceRo failed for $mapperDev: ${existingErr?.message}; trying loop/dm fallback")
                 }
-                val dmTable = buildDmTable(partition)
-                return@runCatching backend.mountRawMultiExtentViaDm(
-                    backingPath = LIVE_SUPER_BLOCK_DEV,
-                    displayName = partition.name,
-                    dmTableLines = dmTable,
-                    fsTypeHint = fsHint,
-                    backingIsBlockDevice = true,
-                ).getOrThrow()
-            }
 
-            // Case 2: Raw super.img
-            if (superInfo.format == SuperImageFormat.RAW) {
-                if (partition.extents.size == 1 && partition.extents.first().isLinear) {
-                    val ext = partition.extents.first()
-                    return@runCatching backend.mountRawImageRange(
-                        filePath = superInfo.sourcePath,
-                        displayName = "${partition.name}.img",
+                // Case C: Unmapped inactive slot partition (e.g. system_b while booted in Slot A)
+                // C1: Single linear extent -> prefer zero-fork kernel loop ioctl (works without dmsetup!)
+                if (partition.extents.size == 1 && partition.extents[0].isLinear) {
+                    val ext = partition.extents[0]
+                    val loopRes = backend.mountRawImageRange(
+                        filePath = superDevPath,
+                        displayName = partition.name,
                         offsetBytes = ext.targetData * LP_SECTOR_SIZE,
                         sizeLimitBytes = ext.sizeBytes,
                         fsTypeHint = fsHint,
                         readOnly = true,
-                    ).getOrThrow()
+                    )
+                    if (loopRes.isSuccess) return@runCatching loopRes.getOrThrow()
+                    val loopErr = loopRes.exceptionOrNull()
+                    if (loopErr is CancellationException) throw loopErr
+                    Log.w(TAG, "mountRawImageRange on live $superDevPath failed for ${partition.name}: ${loopErr?.message}; trying dmsetup")
                 }
-                if (caps.hasRoot) {
-                    val dmTable = buildDmTable(partition)
-                    return@runCatching backend.mountRawMultiExtentViaDm(
-                        backingPath = superInfo.sourcePath,
-                        displayName = partition.name,
-                        dmTableLines = dmTable,
-                        fsTypeHint = fsHint,
-                        backingIsBlockDevice = false,
-                    ).getOrThrow()
+
+                // C2: Multi-extent (or loop fallback) -> dmsetup linear table
+                val dmTable = buildDmTable(partition)
+                val dmRes = backend.mountRawMultiExtentViaDm(
+                    backingPath = superDevPath,
+                    displayName = partition.name,
+                    dmTableLines = dmTable,
+                    fsTypeHint = fsHint,
+                    backingIsBlockDevice = true,
+                )
+                if (dmRes.isSuccess) return@runCatching dmRes.getOrThrow()
+                val dmErr = dmRes.exceptionOrNull()
+                if (dmErr is CancellationException) throw dmErr
+                Log.w(TAG, "mountRawMultiExtentViaDm failed for ${partition.name}: ${dmErr?.message}; falling back to cache extract")
+                // C3: Fall through to Case 3 (extract single partition to cacheDir/super_mounts & mount)
+            } else {
+                val caps = backend.capabilities.value
+                if (!caps.canMountImages) {
+                    throw SecurityException("MountManager/BlockD or Root access is required to mount logical partitions")
+                }
+
+                // Case 2: Raw super.img
+                if (superInfo.format == SuperImageFormat.RAW) {
+                    if (partition.extents.size == 1 && partition.extents.first().isLinear) {
+                        val ext = partition.extents.first()
+                        return@runCatching backend.mountRawImageRange(
+                            filePath = superInfo.sourcePath,
+                            displayName = "${partition.name}.img",
+                            offsetBytes = ext.targetData * LP_SECTOR_SIZE,
+                            sizeLimitBytes = ext.sizeBytes,
+                            fsTypeHint = fsHint,
+                            readOnly = true,
+                        ).getOrThrow()
+                    }
+                    if (caps.hasRoot) {
+                        val dmTable = buildDmTable(partition)
+                        return@runCatching backend.mountRawMultiExtentViaDm(
+                            backingPath = superInfo.sourcePath,
+                            displayName = partition.name,
+                            dmTableLines = dmTable,
+                            fsTypeHint = fsHint,
+                            backingIsBlockDevice = false,
+                        ).getOrThrow()
+                    }
                 }
             }
 
-            // Case 3: Sparse super.img (or multi-extent with BlockD-only) -> extract single partition to cache & mount!
+            // Case 3: Sparse super.img (or live/multi-extent fallback without dmsetup) -> extract single partition to cache & mount!
             val tmpDir = File(context.cacheDir, "super_mounts").apply { mkdirs() }
             val tmpImg = File(tmpDir, "${PrivilegedBackend.sanitizeMountName(partition.name)}_${System.currentTimeMillis()}.img")
             extractLogicalPartition(superInfo, partition, tmpImg, backend, onProgress).getOrThrow()

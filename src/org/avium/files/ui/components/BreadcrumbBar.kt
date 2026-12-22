@@ -20,6 +20,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -129,6 +130,7 @@ fun ExpressiveBreadcrumbBar(
     archiveSession: ArchiveBrowseSession? = null,
     onNavigateArchiveInner: ((String) -> Unit)? = null,
     onExitArchiveTo: ((String) -> Unit)? = null,
+    showStorageChip: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val crumbs = remember(
@@ -148,41 +150,45 @@ fun ExpressiveBreadcrumbBar(
         currentPath,
         archiveSession?.archivePath,
         archiveSession?.innerPath,
+        showStorageChip,
     ) {
-        if (crumbs.isNotEmpty()) {
-            listState.animateScrollToItem(crumbs.size)
+        val targetIndex = if (showStorageChip) crumbs.size else crumbs.lastIndex
+        if (targetIndex >= 0) {
+            listState.animateScrollToItem(targetIndex)
         }
     }
 
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (showStorageChip) 6.dp else 4.dp),
     ) {
         LazyRow(
             state = listState,
             modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(vertical = 6.dp),
+            contentPadding = PaddingValues(vertical = if (showStorageChip) 6.dp else 2.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (showStorageChip) 4.dp else 2.dp),
         ) {
-            item(key = "__volume_picker__") {
-                Surface(
-                    onClick = onVolumePicker,
-                    shape = ExpressiveShapes.PillShape,
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+            if (showStorageChip) {
+                item(key = "__volume_picker__", contentType = "storage_chip") {
+                    Surface(
+                        onClick = onVolumePicker,
+                        shape = ExpressiveShapes.PillShape,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
                     ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_storage),
-                            contentDescription = stringResource(R.string.location_picker_title),
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.size(16.dp),
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_storage),
+                                contentDescription = stringResource(R.string.location_picker_title),
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -190,6 +196,7 @@ fun ExpressiveBreadcrumbBar(
             itemsIndexed(
                 items = crumbs,
                 key = { index, crumb -> "${index}_${crumb.kind}_${crumb.fullPath}_${crumb.label}" },
+                contentType = { _, _ -> "crumb" },
             ) { index, crumb ->
                 val isCurrent = index == crumbs.lastIndex
                 val isArchiveRoot = crumb.kind == CrumbKind.ARCHIVE_ROOT
@@ -212,18 +219,19 @@ fun ExpressiveBreadcrumbBar(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (showStorageChip) 4.dp else 2.dp),
                 ) {
                     if (index > 0) {
                         Icon(
                             painter = painterResource(R.drawable.ic_chevron_right),
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.outline,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(if (showStorageChip) 16.dp else 14.dp),
                         )
                     }
 
                     Surface(
+                        modifier = if (showStorageChip) Modifier else Modifier.defaultMinSize(minHeight = 28.dp),
                         onClick = {
                             when (crumb.kind) {
                                 CrumbKind.REAL_PATH -> {
@@ -259,9 +267,12 @@ fun ExpressiveBreadcrumbBar(
                         color = bgColor,
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            modifier = Modifier.padding(
+                                horizontal = if (showStorageChip) 12.dp else 8.dp,
+                                vertical = if (showStorageChip) 7.dp else 4.dp,
+                            ),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             if (isArchiveRoot) {
                                 Icon(
@@ -273,7 +284,11 @@ fun ExpressiveBreadcrumbBar(
                             }
                             Text(
                                 text = crumb.label,
-                                style = MaterialTheme.typography.labelLarge.copy(
+                                style = (if (showStorageChip) {
+                                    MaterialTheme.typography.labelLarge
+                                } else {
+                                    MaterialTheme.typography.labelMedium
+                                }).copy(
                                     fontWeight = if (isCurrent || isArchiveRoot) FontWeight.Bold else FontWeight.Medium,
                                 ),
                                 color = fgColor,
@@ -291,16 +306,20 @@ fun ExpressiveBreadcrumbBar(
                 onClick = onJumpToPath,
                 shape = ExpressiveShapes.PillShape,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = if (showStorageChip) Modifier else Modifier.defaultMinSize(minHeight = 28.dp),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    modifier = Modifier.padding(
+                        horizontal = if (showStorageChip) 10.dp else 8.dp,
+                        vertical = if (showStorageChip) 7.dp else 5.dp,
+                    ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_rename),
                         contentDescription = stringResource(R.string.dialog_go_to_path_title),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(if (showStorageChip) 16.dp else 14.dp),
                     )
                 }
             }

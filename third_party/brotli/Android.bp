@@ -1,0 +1,24 @@
+// Copyright (C) 2026 The AviumUI Project
+// SPDX-License-Identifier: Apache-2.0
+//
+// Vendored pure-C Brotli codec (upstream google/brotli, MIT license).
+
+cc_library_static {
+    name: "libavium_brotli",
+    sdk_version: "current",
+    min_sdk_version: "29",
+    stl: "none",
+    system_ext_specific: true,
+    cflags: [
+        "-O2",
+        "-Wno-error",
+        "-Wno-unused-parameter",
+        "-Wno-sign-compare",
+    ],
+    export_include_dirs: ["c/include"],
+    srcs: [
+        "c/common/*.c",
+        "c/dec/*.c",
+        "c/enc/*.c",
+    ],
+}

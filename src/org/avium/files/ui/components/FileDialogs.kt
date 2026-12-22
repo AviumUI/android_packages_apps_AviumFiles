@@ -87,6 +87,8 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.launch
 import org.avium.files.R
 import org.avium.files.data.FileItem
+import org.avium.files.data.FileRepository
+import org.avium.files.data.OtaBlockImageEngine
 import org.avium.files.data.OperationProgress
 import org.avium.files.data.SortField
 import org.avium.files.data.SortOrder
@@ -99,6 +101,7 @@ import org.avium.files.ui.theme.formatDate
 import org.avium.files.ui.theme.formatFullDateTime
 import org.avium.files.ui.theme.groupedItemShape
 import org.avium.files.ui.theme.safeFormatString
+import java.io.File
 
 @Composable
 fun TextInputDialog(
@@ -635,6 +638,141 @@ fun ExtractDestinationDialog(
             }
         },
         confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+fun ConfirmDecompressOtaDialog(
+    item: FileItem,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val isNewDatBr = OtaBlockImageEngine.isNewDatBrFile(item.name)
+    val isNewDat = OtaBlockImageEngine.isNewDatFile(item.name)
+    val siblingTransferList = remember(item.path) {
+        if (isNewDatBr || isNewDat) OtaBlockImageEngine.findSiblingTransferList(File(item.path)) else null
+    }
+    val prefix = remember(item.name) {
+        when {
+            isNewDatBr && item.name.length > ".new.dat.br".length -> item.name.dropLast(".new.dat.br".length)
+            isNewDat && item.name.length > ".new.dat".length -> item.name.dropLast(".new.dat".length)
+            OtaBlockImageEngine.isBrotliFile(item.name) && item.name.length > 3 -> item.name.dropLast(3)
+            else -> item.name
+        }
+    }
+    val expectedTransferName = "$prefix.transfer.list"
+    val outputName = when {
+        isNewDatBr -> if (siblingTransferList != null) "$prefix.img" else "$prefix.new.dat"
+        isNewDat -> "$prefix.img"
+        else -> prefix.ifBlank { "${item.name}.out" }
+    }
+    val missingRequiredTransferList = isNewDat && siblingTransferList == null
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = ExpressiveShapes.DialogShape,
+        icon = {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_unarchive),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+        },
+        title = {
+            Text(
+                text = stringResource(R.string.dialog_decompress_ota_title),
+                style = MaterialTheme.typography.headlineSmall,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = stringResource(
+                        R.string.dialog_decompress_ota_source,
+                        "${item.name} (${formatBytes(item.sizeBytes)})",
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = stringResource(R.string.dialog_decompress_ota_output, outputName),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (isNewDatBr || isNewDat) {
+                    val statusBg = when {
+                        siblingTransferList != null -> MaterialTheme.colorScheme.primaryContainer
+                        missingRequiredTransferList -> MaterialTheme.colorScheme.errorContainer
+                        else -> MaterialTheme.colorScheme.secondaryContainer
+                    }
+                    val statusFg = when {
+                        siblingTransferList != null -> MaterialTheme.colorScheme.onPrimaryContainer
+                        missingRequiredTransferList -> MaterialTheme.colorScheme.onErrorContainer
+                        else -> MaterialTheme.colorScheme.onSecondaryContainer
+                    }
+                    val statusText = when {
+                        siblingTransferList != null -> stringResource(
+                            R.string.dialog_decompress_ota_transfer_found,
+                            siblingTransferList.name,
+                        )
+                        isNewDatBr -> stringResource(
+                            R.string.dialog_decompress_ota_transfer_missing_br,
+                            expectedTransferName,
+                        )
+                        else -> stringResource(
+                            R.string.dialog_decompress_ota_transfer_missing_dat,
+                            expectedTransferName,
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = statusBg,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = statusFg,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                enabled = !missingRequiredTransferList,
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Text(stringResource(R.string.action_extract))
+            }
+        },
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text(stringResource(R.string.action_cancel))
@@ -1214,7 +1352,7 @@ fun FileItemMenuSheet(
                         )
                     }
                 }
-                if (isZip) {
+                if (isZip || FileRepository.isOtaBlockOrBrFile(item)) {
                     add(
                         MenuActionItem(
                             label = stringResource(R.string.action_extract),

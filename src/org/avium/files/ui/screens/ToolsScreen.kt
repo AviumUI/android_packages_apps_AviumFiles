@@ -107,6 +107,7 @@ fun ToolsScreen(
     onZapAndInitGpt: suspend (String) -> Result<String>,
     onRunFsRepair: (targetPath: String, fsType: String, mode: FsRepairMode) -> Unit,
     onClearFsRepairResult: () -> Unit,
+    onConvertSimgToRaw: ((srcPath: String, onConverted: (String) -> Unit) -> Unit)? = null,
     onMapDsuPartition: (slot: String, name: String, enableVerity: Boolean, readOnly: Boolean) -> Unit,
     onUnmapDsuPartition: (slot: String, name: String) -> Unit,
     onMountDsuPartition: (slot: String, name: String, fsType: String, readOnly: Boolean) -> Unit,
@@ -344,6 +345,8 @@ fun ToolsScreen(
                     ) { slot ->
                         DsuSlotCard(
                             slot = slot,
+                            dsuFbePrompt = state.dsuFbePrompt,
+                            dsuActionSeq = state.dsuActionSeq,
                             onMap = { p -> onMapDsuPartition(slot.slot, p.name, false, true) },
                             onUnmap = { p -> onUnmapDsuPartition(slot.slot, p.name) },
                             onMount = { p -> onMountDsuPartition(slot.slot, p.name, p.fsType, true) },
@@ -461,6 +464,7 @@ fun ToolsScreen(
             lastResult = state.lastFsRepairResult,
             onRun = { target, fs, mode -> onRunFsRepair(target, fs, mode) },
             onClearResult = onClearFsRepairResult,
+            onConvertSimgToRaw = onConvertSimgToRaw,
             onDismiss = { showFsRepairDialog = false },
         )
     }
@@ -1120,6 +1124,8 @@ private fun ActiveMountRow(
 @Composable
 private fun DsuSlotCard(
     slot: DsuSlotUi,
+    dsuFbePrompt: DsuFbePromptState? = null,
+    dsuActionSeq: Long = 0L,
     onMap: (DsuPartitionUi) -> Unit,
     onUnmap: (DsuPartitionUi) -> Unit,
     onMount: (DsuPartitionUi) -> Unit,
@@ -1130,8 +1136,14 @@ private fun DsuSlotCard(
 ) {
     var busyPartition by remember(slot.slot) { mutableStateOf<String?>(null) }
     var busyUserdata by remember(slot.slot) { mutableStateOf(false) }
+    val hasUserdataPartition = remember(slot.partitions) {
+        slot.partitions.any { part ->
+            part.name.equals("userdata_gsi", ignoreCase = true) ||
+                part.name.lowercase(Locale.ROOT).startsWith("userdata")
+        }
+    }
 
-    androidx.compose.runtime.LaunchedEffect(slot) {
+    androidx.compose.runtime.LaunchedEffect(slot, dsuFbePrompt, dsuActionSeq) {
         busyPartition = null
         busyUserdata = false
     }
@@ -1177,7 +1189,7 @@ private fun DsuSlotCard(
                 }
             }
 
-            if (!slot.isRootFallback && !slot.running) {
+            if (!slot.running && (slot.userdataExternalMounted || hasUserdataPartition)) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1299,7 +1311,7 @@ private fun DsuSlotCard(
                     ) {
                         if (!part.inUseByRunningDsu) {
                             if (part.mountPath.isBlank()) {
-                                if (isUserdataGsi && !slot.isRootFallback && !slot.running && !slot.userdataExternalMounted) {
+                                if (isUserdataGsi && !slot.running && !slot.userdataExternalMounted) {
                                     Button(
                                         onClick = {
                                             busyUserdata = true
@@ -1308,11 +1320,19 @@ private fun DsuSlotCard(
                                         enabled = !isBusy && !busyUserdata,
                                         shape = RoundedCornerShape(12.dp),
                                     ) {
-                                        Icon(
-                                            painter = painterResource(R.drawable.ic_shield),
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp),
-                                        )
+                                        if (busyUserdata) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                            )
+                                        } else {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_shield),
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
                                         Spacer(Modifier.width(6.dp))
                                         Text(stringResource(R.string.tools_dsu_mount_userdata))
                                     }

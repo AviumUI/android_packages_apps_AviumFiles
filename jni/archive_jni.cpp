@@ -44,7 +44,12 @@
 #include "7zip/IStream.h"
 #include "7zip/ICoder.h"
 #include "7zip/Archive/IArchive.h"
+#include "7zip/IPassword.h"
 #include "7zip/Compress/ZstdDecoder.h"
+
+// Vendored pure-C Brotli codec (exported via libavium_brotli)
+#include <brotli/decode.h>
+#include <brotli/encode.h>
 
 // Exported by Format7zF (ArchiveExports.cpp & DllExports2.cpp)
 STDAPI CreateObject(const GUID *clsid, const GUID *iid, void **outObject);
@@ -57,6 +62,8 @@ namespace {
 static constexpr UInt32 kMaxInspectEntries = 10000;
 static constexpr size_t kHeaderProbeSize = 64 * 1024;
 static constexpr uint64_t kWindowsEpochDiff = 116444736000000000ULL;
+static constexpr UInt32 kWinAttrDirectory = 0x00000010U;
+static constexpr UInt32 kWinAttrNormal = 0x00000080U;
 
 // =============================================================================
 // String & Utility Helpers
@@ -76,6 +83,15 @@ std::string WideToUtf8(const wchar_t *wstr) {
     AString a;
     ConvertUnicodeToUTF8(u, a);
     return std::string(a.Ptr(), a.Len());
+}
+
+UString Utf8ToUString(const std::string &utf8) {
+    UString u;
+    if (!utf8.empty()) {
+        AString a(utf8.c_str());
+        ConvertUTF8ToUnicode(a, u);
+    }
+    return u;
 }
 
 std::string GetFileBasename(const std::string &path) {
@@ -243,6 +259,18 @@ int64_t FileTimeToUnixMillis(const FILETIME &ft) {
                  static_cast<uint64_t>(ft.dwLowDateTime);
     if (t <= kWindowsEpochDiff) return 0;
     return static_cast<int64_t>((t - kWindowsEpochDiff) / 10000ULL);
+}
+
+FILETIME UnixTimespecToFileTime(const struct timespec &ts) {
+    FILETIME ft{};
+    int64_t sec = ts.tv_sec >= 0 ? static_cast<int64_t>(ts.tv_sec) : 0;
+    int64_t nsec = ts.tv_nsec >= 0 ? static_cast<int64_t>(ts.tv_nsec) : 0;
+    uint64_t ticks = static_cast<uint64_t>(sec) * 10000000ULL +
+                     static_cast<uint64_t>(nsec / 100) +
+                     kWindowsEpochDiff;
+    ft.dwLowDateTime = static_cast<DWORD>(ticks & 0xFFFFFFFFULL);
+    ft.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+    return ft;
 }
 
 uint64_t PropToUInt64(const NWindows::NCOM::CPropVariant &prop) {
@@ -465,7 +493,7 @@ private:
 
 class CPosixFileInStream final : public IInStream, public IStreamGetSize, public CMyUnknownImp {
 public:
-    Z7_COM_UNKNOWN_IMP_2(IInStream, IStreamGetSize)
+    Z7_COM_UNKNOWN_IMP_3(ISequentialInStream, IInStream, IStreamGetSize)
 public:
     CPosixFileInStream() : fd_(-1), size_(0) {}
     ~CPosixFileInStream() { Close(); }
@@ -570,9 +598,9 @@ private:
     std::atomic<bool> cancelled_{false};
 };
 
-class CPosixFileOutStream final : public ISequentialOutStream, public CMyUnknownImp {
+class CPosixFileOutStream final : public IOutStream, public CMyUnknownImp {
 public:
-    Z7_COM_UNKNOWN_IMP_1(ISequentialOutStream)
+    Z7_COM_UNKNOWN_IMP_2(ISequentialOutStream, IOutStream)
 public:
     CPosixFileOutStream() : fd_(-1) {}
     ~CPosixFileOutStream() { Close(); }
@@ -611,6 +639,45 @@ public:
         return S_OK;
     }
 
+    Z7_COM7F_IMF(Seek(Int64 offset, UInt32 seekOrigin, UInt64 *newPosition)) override {
+        if (fd_ < 0) return E_FAIL;
+        int whence;
+        switch (seekOrigin) {
+            case STREAM_SEEK_SET: whence = SEEK_SET; break;
+            case STREAM_SEEK_CUR: whence = SEEK_CUR; break;
+            case STREAM_SEEK_END: whence = SEEK_END; break;
+            default: return STG_E_INVALIDFUNCTION;
+        }
+        off_t curPos = ::lseek(fd_, 0, SEEK_CUR);
+        if (curPos < 0) return E_FAIL;
+        int64_t target = 0;
+        if (whence == SEEK_SET) {
+            target = offset;
+        } else if (whence == SEEK_CUR) {
+            target = static_cast<int64_t>(curPos) + offset;
+        } else {
+            struct stat st {};
+            if (fstat(fd_, &st) != 0) return E_FAIL;
+            target = static_cast<int64_t>(st.st_size) + offset;
+        }
+        if (target < 0) {
+            return HRESULT_WIN32_ERROR_NEGATIVE_SEEK;
+        }
+        off_t res = ::lseek(fd_, static_cast<off_t>(target), SEEK_SET);
+        if (res < 0) return E_FAIL;
+        if (newPosition) *newPosition = static_cast<UInt64>(res);
+        return S_OK;
+    }
+
+    Z7_COM7F_IMF(SetSize(UInt64 newSize)) override {
+        if (fd_ < 0) return E_FAIL;
+        int r;
+        do {
+            r = ::ftruncate(fd_, static_cast<off_t>(newSize));
+        } while (r < 0 && errno == EINTR);
+        return r == 0 ? S_OK : E_FAIL;
+    }
+
 private:
     int fd_;
 };
@@ -633,6 +700,7 @@ struct FormatInfo {
     std::string lowerName;
     GUID classId{};
     bool hasClassId = false;
+    bool canUpdate = false;
     std::vector<std::string> extensions;
     UInt32 flags = 0;
     UInt32 sigOffset = 0;
@@ -759,6 +827,12 @@ std::vector<FormatInfo> LoadAllFormats() {
                     info.signatures.emplace_back(p + pos, p + pos + sigLen);
                     pos += sigLen;
                 }
+            }
+        }
+        {
+            NWindows::NCOM::CPropVariant prop;
+            if (GetHandlerProperty2(i, NArchive::NHandlerPropID::kUpdate, &prop) == S_OK) {
+                info.canUpdate = PropToBool(prop);
             }
         }
         GetIsArc(i, &info.isArc);
@@ -1367,6 +1441,323 @@ bool ZstdDecompressFileCore(
     return true;
 }
 
+// =============================================================================
+// Brotli Streaming File Codec
+// =============================================================================
+
+struct ScopedPosixFd {
+    int fd = -1;
+    ScopedPosixFd() = default;
+    explicit ScopedPosixFd(int f) : fd(f) {}
+    ~ScopedPosixFd() { Close(); }
+    ScopedPosixFd(const ScopedPosixFd &) = delete;
+    ScopedPosixFd &operator=(const ScopedPosixFd &) = delete;
+    void Close() {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+};
+
+bool WriteAllFd(int fd, const uint8_t *buf, size_t len) {
+    size_t written = 0;
+    while (written < len) {
+        ssize_t n = ::write(fd, buf + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        written += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+int BrotliDecompressFileCore(
+    const std::string &srcPath,
+    const std::string &dstPath,
+    const JniProgressBridge *progress
+) {
+    if (srcPath.empty() || dstPath.empty()) return -1;
+
+    ScopedPosixFd srcFd(::open(srcPath.c_str(), O_RDONLY | O_CLOEXEC));
+    if (srcFd.fd < 0) {
+        LOGE("BrotliDecompress: open src failed: %s (errno=%d)", srcPath.c_str(), errno);
+        return -1;
+    }
+
+    struct stat st {};
+    uint64_t srcSize = 0;
+    if (::fstat(srcFd.fd, &st) == 0 && st.st_size > 0) {
+        srcSize = static_cast<uint64_t>(st.st_size);
+    }
+
+    ScopedPosixFd dstFd(::open(dstPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644));
+    if (dstFd.fd < 0) {
+        LOGE("BrotliDecompress: open dst failed: %s (errno=%d)", dstPath.c_str(), errno);
+        return -2;
+    }
+
+    struct ScopedBrotliDec {
+        BrotliDecoderState *state = nullptr;
+        ~ScopedBrotliDec() {
+            if (state) BrotliDecoderDestroyInstance(state);
+        }
+    } dec{BrotliDecoderCreateInstance(nullptr, nullptr, nullptr)};
+
+    if (!dec.state) {
+        dstFd.Close();
+        ::unlink(dstPath.c_str());
+        return -3;
+    }
+
+    const std::string dstBasename = GetFileBasename(dstPath);
+    if (progress && progress->IsValid()) {
+        if (!progress->Emit(0, srcSize, 0, 1, dstBasename)) {
+            dstFd.Close();
+            ::unlink(dstPath.c_str());
+            return -5;
+        }
+    }
+
+    constexpr size_t kChunkSize = 256 * 1024;
+    std::vector<uint8_t> inBuf(kChunkSize);
+    std::vector<uint8_t> outBuf(kChunkSize);
+
+    size_t availIn = 0;
+    const uint8_t *nextIn = inBuf.data();
+    uint64_t bytesRead = 0;
+    bool eof = false;
+    int64_t lastReportMs = NowMonotonicMs();
+
+    auto cleanupFail = [&](int code) -> int {
+        dstFd.Close();
+        srcFd.Close();
+        ::unlink(dstPath.c_str());
+        return code;
+    };
+
+    for (;;) {
+        if (availIn == 0 && !eof) {
+            ssize_t n = -1;
+            do {
+                n = ::read(srcFd.fd, inBuf.data(), kChunkSize);
+            } while (n < 0 && errno == EINTR);
+            if (n < 0) {
+                LOGE("BrotliDecompress: read error (errno=%d)", errno);
+                return cleanupFail(-2);
+            }
+            if (n == 0) {
+                eof = true;
+                nextIn = nullptr;
+            } else {
+                availIn = static_cast<size_t>(n);
+                nextIn = inBuf.data();
+                bytesRead += static_cast<uint64_t>(n);
+            }
+        }
+
+        size_t availOut = kChunkSize;
+        uint8_t *nextOut = outBuf.data();
+        BrotliDecoderResult res = BrotliDecoderDecompressStream(
+            dec.state,
+            &availIn,
+            &nextIn,
+            &availOut,
+            &nextOut,
+            nullptr
+        );
+
+        size_t produced = kChunkSize - availOut;
+        if (produced > 0) {
+            if (!WriteAllFd(dstFd.fd, outBuf.data(), produced)) {
+                LOGE("BrotliDecompress: write error (errno=%d)", errno);
+                return cleanupFail(-2);
+            }
+        }
+
+        if (progress && progress->IsValid()) {
+            int64_t nowMs = NowMonotonicMs();
+            if (nowMs - lastReportMs >= 80) {
+                lastReportMs = nowMs;
+                uint64_t consumed = (bytesRead >= static_cast<uint64_t>(availIn))
+                                        ? (bytesRead - static_cast<uint64_t>(availIn))
+                                        : bytesRead;
+                if (!progress->Emit(consumed, srcSize, 0, 1, dstBasename)) {
+                    return cleanupFail(-5);
+                }
+            }
+        }
+
+        if (res == BROTLI_DECODER_RESULT_SUCCESS) {
+            break;
+        } else if (res == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
+            if (eof) {
+                LOGE("BrotliDecompress: unexpected EOF in brotli stream");
+                return cleanupFail(-3);
+            }
+        } else if (res == BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) {
+            continue;
+        } else {
+            LOGE("BrotliDecompress: decoder error code=%d",
+                 static_cast<int>(BrotliDecoderGetErrorCode(dec.state)));
+            return cleanupFail(-3);
+        }
+    }
+
+    dstFd.Close();
+    srcFd.Close();
+    if (progress && progress->IsValid()) {
+        progress->Emit(srcSize, srcSize, 1, 1, dstBasename);
+    }
+    return 0;
+}
+
+int BrotliCompressFileCore(
+    const std::string &srcPath,
+    const std::string &dstPath,
+    int quality,
+    int lgwin,
+    const JniProgressBridge *progress
+) {
+    if (srcPath.empty() || dstPath.empty()) return -1;
+
+    int q = (quality < 0) ? 6 : std::clamp(quality, BROTLI_MIN_QUALITY, BROTLI_MAX_QUALITY);
+    int w = (lgwin <= 0) ? 22 : std::clamp(lgwin, BROTLI_MIN_WINDOW_BITS, BROTLI_MAX_WINDOW_BITS);
+
+    ScopedPosixFd srcFd(::open(srcPath.c_str(), O_RDONLY | O_CLOEXEC));
+    if (srcFd.fd < 0) {
+        LOGE("BrotliCompress: open src failed: %s (errno=%d)", srcPath.c_str(), errno);
+        return -1;
+    }
+
+    struct stat st {};
+    uint64_t srcSize = 0;
+    if (::fstat(srcFd.fd, &st) == 0 && st.st_size > 0) {
+        srcSize = static_cast<uint64_t>(st.st_size);
+    }
+
+    ScopedPosixFd dstFd(::open(dstPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644));
+    if (dstFd.fd < 0) {
+        LOGE("BrotliCompress: open dst failed: %s (errno=%d)", dstPath.c_str(), errno);
+        return -2;
+    }
+
+    struct ScopedBrotliEnc {
+        BrotliEncoderState *state = nullptr;
+        ~ScopedBrotliEnc() {
+            if (state) BrotliEncoderDestroyInstance(state);
+        }
+    } enc{BrotliEncoderCreateInstance(nullptr, nullptr, nullptr)};
+
+    if (!enc.state) {
+        dstFd.Close();
+        ::unlink(dstPath.c_str());
+        return -3;
+    }
+
+    BrotliEncoderSetParameter(enc.state, BROTLI_PARAM_QUALITY, static_cast<uint32_t>(q));
+    BrotliEncoderSetParameter(enc.state, BROTLI_PARAM_LGWIN, static_cast<uint32_t>(w));
+    if (srcSize > 0) {
+        uint32_t sizeHint = (srcSize > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(srcSize);
+        BrotliEncoderSetParameter(enc.state, BROTLI_PARAM_SIZE_HINT, sizeHint);
+    }
+
+    const std::string dstBasename = GetFileBasename(dstPath);
+    if (progress && progress->IsValid()) {
+        if (!progress->Emit(0, srcSize, 0, 1, dstBasename)) {
+            dstFd.Close();
+            ::unlink(dstPath.c_str());
+            return -5;
+        }
+    }
+
+    constexpr size_t kChunkSize = 256 * 1024;
+    std::vector<uint8_t> inBuf(kChunkSize);
+    std::vector<uint8_t> outBuf(kChunkSize);
+
+    size_t availIn = 0;
+    const uint8_t *nextIn = inBuf.data();
+    uint64_t bytesRead = 0;
+    bool eof = false;
+    int64_t lastReportMs = NowMonotonicMs();
+
+    auto cleanupFail = [&](int code) -> int {
+        dstFd.Close();
+        srcFd.Close();
+        ::unlink(dstPath.c_str());
+        return code;
+    };
+
+    while (!BrotliEncoderIsFinished(enc.state)) {
+        if (availIn == 0 && !eof) {
+            ssize_t n = -1;
+            do {
+                n = ::read(srcFd.fd, inBuf.data(), kChunkSize);
+            } while (n < 0 && errno == EINTR);
+            if (n < 0) {
+                LOGE("BrotliCompress: read error (errno=%d)", errno);
+                return cleanupFail(-2);
+            }
+            if (n == 0) {
+                eof = true;
+                nextIn = nullptr;
+            } else {
+                availIn = static_cast<size_t>(n);
+                nextIn = inBuf.data();
+                bytesRead += static_cast<uint64_t>(n);
+            }
+        }
+
+        BrotliEncoderOperation op = eof ? BROTLI_OPERATION_FINISH : BROTLI_OPERATION_PROCESS;
+        size_t availOut = kChunkSize;
+        uint8_t *nextOut = outBuf.data();
+
+        BROTLI_BOOL ok = BrotliEncoderCompressStream(
+            enc.state,
+            op,
+            &availIn,
+            &nextIn,
+            &availOut,
+            &nextOut,
+            nullptr
+        );
+        if (!ok) {
+            LOGE("BrotliCompress: encoder error");
+            return cleanupFail(-3);
+        }
+
+        size_t produced = kChunkSize - availOut;
+        if (produced > 0) {
+            if (!WriteAllFd(dstFd.fd, outBuf.data(), produced)) {
+                LOGE("BrotliCompress: write error (errno=%d)", errno);
+                return cleanupFail(-2);
+            }
+        }
+
+        if (progress && progress->IsValid()) {
+            int64_t nowMs = NowMonotonicMs();
+            if (nowMs - lastReportMs >= 80) {
+                lastReportMs = nowMs;
+                uint64_t consumed = (bytesRead >= static_cast<uint64_t>(availIn))
+                                        ? (bytesRead - static_cast<uint64_t>(availIn))
+                                        : bytesRead;
+                if (!progress->Emit(consumed, srcSize, 0, 1, dstBasename)) {
+                    return cleanupFail(-5);
+                }
+            }
+        }
+    }
+
+    dstFd.Close();
+    srcFd.Close();
+    if (progress && progress->IsValid()) {
+        progress->Emit(srcSize, srcSize, 1, 1, dstBasename);
+    }
+    return 0;
+}
+
 bool Inspect7zCore(const std::string &archivePath, std::vector<std::string> &linesOut) {
     linesOut.clear();
     CMyComPtr<IInArchive> archive;
@@ -1567,6 +1958,460 @@ int Extract7zCore(
     }
     cbSpec->EmitFinalProgress();
     return cbSpec->ExtractedCount();
+}
+
+
+// =============================================================================
+// Archive Creation / Update Callback & Multi-Format Native Compression
+// =============================================================================
+
+struct UpdateItem {
+    std::string sourcePath;
+    std::string entryName;
+    bool isDir = false;
+    uint64_t size = 0;
+    uint32_t posixMode = 0;
+    FILETIME mtime{};
+    bool hasMtime = false;
+};
+
+class CArchiveUpdateCallbackImpl final
+    : public IArchiveUpdateCallback,
+      public ICryptoGetTextPassword2,
+      public CMyUnknownImp {
+public:
+    Z7_COM_UNKNOWN_IMP_3(IArchiveUpdateCallback, IProgress, ICryptoGetTextPassword2)
+public:
+    CArchiveUpdateCallbackImpl(
+        std::vector<UpdateItem> items,
+        std::string password,
+        const JniProgressBridge *progress,
+        UInt64 initialTotalBytes
+    )
+        : items_(std::move(items)),
+          password_(std::move(password)),
+          progress_(progress),
+          totalBytes_(initialTotalBytes),
+          totalCount_(static_cast<int>(items_.size())) {}
+
+    Z7_COM7F_IMF(SetTotal(UInt64 size)) override {
+        std::lock_guard<std::mutex> lk(progressMu_);
+        if (size > 0) {
+            totalBytes_ = size;
+        }
+        return cancelled_ ? E_ABORT : S_OK;
+    }
+
+    Z7_COM7F_IMF(SetCompleted(const UInt64 *completeValue)) override {
+        uint64_t bytesDone = 0;
+        uint64_t totalB = 0;
+        int curIdx = 0;
+        int totCount = 0;
+        std::string curName;
+        bool shouldEmit = false;
+
+        {
+            std::lock_guard<std::mutex> lk(progressMu_);
+            if (cancelled_) return E_ABORT;
+            if (completeValue) {
+                lastBytesDone_ = *completeValue;
+            }
+            if (progress_ && progress_->IsValid()) {
+                int64_t now = NowMonotonicMs();
+                if (lastEmitMs_ == 0 || now - lastEmitMs_ >= 80) {
+                    lastEmitMs_ = now;
+                    bytesDone = lastBytesDone_;
+                    totalB = totalBytes_;
+                    curIdx = currentIndex_;
+                    totCount = totalCount_;
+                    curName = currentName_;
+                    shouldEmit = true;
+                }
+            }
+        }
+
+        if (shouldEmit) {
+            if (!progress_->Emit(bytesDone, totalB, curIdx, totCount, curName)) {
+                std::lock_guard<std::mutex> lk(progressMu_);
+                cancelled_ = true;
+                return E_ABORT;
+            }
+        }
+        return S_OK;
+    }
+
+    Z7_COM7F_IMF(GetUpdateItemInfo(
+        UInt32 /*index*/,
+        Int32 *newData,
+        Int32 *newProps,
+        UInt32 *indexInArchive
+    )) override {
+        if (IsCancelled()) return E_ABORT;
+        if (newData) *newData = 1;
+        if (newProps) *newProps = 1;
+        if (indexInArchive) *indexInArchive = static_cast<UInt32>(-1);
+        return S_OK;
+    }
+
+    Z7_COM7F_IMF(GetProperty(UInt32 index, PROPID propID, PROPVARIANT *value)) override {
+        if (!value) return E_INVALIDARG;
+        if (index >= items_.size()) return E_INVALIDARG;
+        const UpdateItem &item = items_[index];
+        NWindows::NCOM::CPropVariant prop;
+        switch (propID) {
+            case kpidIsAnti:
+                prop = false;
+                break;
+            case kpidPath:
+                prop = Utf8ToUString(item.entryName);
+                break;
+            case kpidIsDir:
+                prop = item.isDir;
+                break;
+            case kpidSize:
+                prop = static_cast<UInt64>(item.isDir ? 0ULL : item.size);
+                break;
+            case kpidAttrib:
+                prop = static_cast<UInt32>(item.isDir ? kWinAttrDirectory : kWinAttrNormal);
+                break;
+            case kpidPosixAttrib:
+                prop = static_cast<UInt32>(item.posixMode);
+                break;
+            case kpidMTime:
+                if (item.hasMtime) {
+                    prop = item.mtime;
+                }
+                break;
+            default:
+                break;
+        }
+        prop.Detach(value);
+        return S_OK;
+    }
+
+    Z7_COM7F_IMF(GetStream(UInt32 index, ISequentialInStream **inStream)) override {
+        if (!inStream) return E_INVALIDARG;
+        *inStream = nullptr;
+        if (index >= items_.size()) return E_INVALIDARG;
+
+        const UpdateItem &item = items_[index];
+        {
+            uint64_t bytesDone = 0;
+            uint64_t totalB = 0;
+            int curIdx = 0;
+            int totCount = 0;
+            std::string curName;
+            bool shouldEmit = false;
+
+            {
+                std::lock_guard<std::mutex> lk(progressMu_);
+                if (cancelled_) return E_ABORT;
+                currentIndex_ = static_cast<int>(index) + 1;
+                currentName_ = GetFileBasename(item.entryName);
+                if (progress_ && progress_->IsValid()) {
+                    int64_t now = NowMonotonicMs();
+                    if (lastEmitMs_ == 0 || now - lastEmitMs_ >= 80) {
+                        lastEmitMs_ = now;
+                        bytesDone = lastBytesDone_;
+                        totalB = totalBytes_;
+                        curIdx = currentIndex_;
+                        totCount = totalCount_;
+                        curName = currentName_;
+                        shouldEmit = true;
+                    }
+                }
+            }
+
+            if (shouldEmit) {
+                if (!progress_->Emit(bytesDone, totalB, curIdx, totCount, curName)) {
+                    std::lock_guard<std::mutex> lk(progressMu_);
+                    cancelled_ = true;
+                    return E_ABORT;
+                }
+            }
+        }
+
+        if (item.isDir) {
+            return S_OK;
+        }
+
+        auto *fileInSpec = new CPosixFileInStream();
+        CMyComPtr<ISequentialInStream> fileIn(fileInSpec);
+        if (!fileInSpec->Open(item.sourcePath)) {
+            LOGW("Failed to open source file for archive creation: %s (errno=%d)\n",
+                 item.sourcePath.c_str(), errno);
+            return E_FAIL;
+        }
+        *inStream = fileIn.Detach();
+        return S_OK;
+    }
+
+    Z7_COM7F_IMF(SetOperationResult(Int32 /*operationResult*/)) override {
+        return IsCancelled() ? E_ABORT : S_OK;
+    }
+
+    Z7_COM7F_IMF(CryptoGetTextPassword2(Int32 *passwordIsDefined, BSTR *password)) override {
+        if (password_.empty()) {
+            if (passwordIsDefined) *passwordIsDefined = 0;
+            if (password) *password = nullptr;
+            return S_OK;
+        }
+        if (passwordIsDefined) *passwordIsDefined = 1;
+        if (password) {
+            UString u = Utf8ToUString(password_);
+            *password = ::SysAllocString(u.Ptr());
+            if (!*password) return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+
+    void EmitFinalProgress() {
+        if (!progress_ || !progress_->IsValid()) return;
+        uint64_t finalBytes = 0;
+        uint64_t totalB = 0;
+        int finalCount = 0;
+        {
+            std::lock_guard<std::mutex> lk(progressMu_);
+            if (cancelled_) return;
+            totalB = totalBytes_;
+            finalBytes = std::max<uint64_t>(lastBytesDone_, totalBytes_);
+            finalCount = std::max(currentIndex_, totalCount_);
+        }
+        progress_->Emit(finalBytes, totalB, finalCount, finalCount, "");
+    }
+
+    bool IsCancelled() const {
+        std::lock_guard<std::mutex> lk(progressMu_);
+        return cancelled_;
+    }
+
+private:
+    std::vector<UpdateItem> items_;
+    std::string password_;
+    const JniProgressBridge *progress_ = nullptr;
+    mutable std::mutex progressMu_;
+    UInt64 totalBytes_ = 0;
+    UInt64 lastBytesDone_ = 0;
+    int totalCount_ = 0;
+    int currentIndex_ = 0;
+    std::string currentName_;
+    int64_t lastEmitMs_ = 0;
+    bool cancelled_ = false;
+};
+
+int Create7zCore(
+    const std::string &format,
+    const std::string &destPath,
+    const std::vector<std::string> &sourcePaths,
+    const std::vector<std::string> &entryNames,
+    int level,
+    int threads,
+    const std::string &method,
+    bool solid,
+    const std::string &password,
+    bool encryptHeaders,
+    const JniProgressBridge *progress
+) {
+    if (format.empty() || destPath.empty() || sourcePaths.empty() ||
+        sourcePaths.size() != entryNames.size()) {
+        return -1;
+    }
+
+    const std::string formatLower = ToLowerAscii(format);
+    const std::vector<FormatInfo> formats = LoadAllFormats();
+    const FormatInfo *matchedFmt = nullptr;
+    for (const auto &fmt : formats) {
+        if (fmt.lowerName == formatLower && fmt.canUpdate) {
+            matchedFmt = &fmt;
+            break;
+        }
+    }
+    if (!matchedFmt) {
+        LOGE("Unsupported or non-writable archive format: %s\n", format.c_str());
+        return -2;
+    }
+
+    std::vector<UpdateItem> items;
+    items.reserve(sourcePaths.size());
+    UInt64 initialTotalBytes = 0;
+    for (size_t i = 0; i < sourcePaths.size(); ++i) {
+        struct stat st {};
+        if (lstat(sourcePaths[i].c_str(), &st) != 0) {
+            LOGW("Failed to stat source item: %s (errno=%d)\n", sourcePaths[i].c_str(), errno);
+            return -1;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            continue;
+        }
+
+        std::string cleanEntry = entryNames[i];
+        for (char &c : cleanEntry) {
+            if (c == '\\') c = '/';
+        }
+        while (!cleanEntry.empty() && cleanEntry.front() == '/') cleanEntry.erase(cleanEntry.begin());
+        while (!cleanEntry.empty() && cleanEntry.back() == '/') cleanEntry.pop_back();
+        if (cleanEntry.empty()) continue;
+
+        UpdateItem item;
+        item.sourcePath = sourcePaths[i];
+        item.entryName = std::move(cleanEntry);
+        item.isDir = S_ISDIR(st.st_mode);
+        item.size = item.isDir ? 0ULL : static_cast<uint64_t>(st.st_size);
+        item.posixMode = static_cast<uint32_t>(st.st_mode);
+        item.mtime = UnixTimespecToFileTime(st.st_mtim);
+        item.hasMtime = true;
+
+        if (!item.isDir) {
+            initialTotalBytes += item.size;
+        }
+        items.push_back(std::move(item));
+    }
+    if (items.empty()) {
+        return -1;
+    }
+
+    size_t lastSlash = destPath.find_last_of('/');
+    if (lastSlash != std::string::npos && lastSlash > 0) {
+        std::string parentDir = destPath.substr(0, lastSlash);
+        if (!EnsureDirRecursivePlain(parentDir)) {
+            LOGE("Cannot create destination parent directory: %s\n", parentDir.c_str());
+            return -1;
+        }
+    }
+
+    CMyComPtr<IOutArchive> outArchive;
+    if (CreateObject(&matchedFmt->classId, &IID_IOutArchive,
+                     reinterpret_cast<void **>(&outArchive)) != S_OK || !outArchive) {
+        LOGE("CreateObject(IOutArchive) failed for format: %s\n", format.c_str());
+        return -2;
+    }
+
+    CMyComPtr<ISetProperties> setProps;
+    outArchive->QueryInterface(IID_ISetProperties, reinterpret_cast<void **>(&setProps));
+    if (setProps) {
+        std::vector<UString> propNameStorage;
+        std::vector<NWindows::NCOM::CPropVariant> propValues;
+        auto addProp = [&](const char *name, const NWindows::NCOM::CPropVariant &val) {
+            propNameStorage.push_back(Utf8ToUString(name));
+            propValues.push_back(val);
+        };
+
+        const int clampedLevel = std::clamp(level, 0, 9);
+        const int clampedThreads = (threads > 0) ? std::clamp(threads, 1, 32) : 0;
+        const std::string methodLower = ToLowerAscii(method);
+        const bool isCopyMethod = (methodLower == "copy");
+        const bool hasPassword = !password.empty();
+
+        if (formatLower == "7z") {
+            if (isCopyMethod || clampedLevel == 0) {
+                addProp("x", NWindows::NCOM::CPropVariant(static_cast<UInt32>(0)));
+            } else {
+                addProp("x", NWindows::NCOM::CPropVariant(static_cast<UInt32>(clampedLevel)));
+                if (!method.empty()) {
+                    NWindows::NCOM::CPropVariant mProp;
+                    mProp = Utf8ToUString(method);
+                    addProp("0", mProp);
+                }
+                addProp("s", NWindows::NCOM::CPropVariant(solid));
+            }
+            if (clampedThreads > 0) {
+                addProp("mt", NWindows::NCOM::CPropVariant(static_cast<UInt32>(clampedThreads)));
+            }
+            if (hasPassword && encryptHeaders) {
+                addProp("he", NWindows::NCOM::CPropVariant(true));
+            }
+        } else if (formatLower == "zip") {
+            addProp("cu", NWindows::NCOM::CPropVariant(true));
+            if (isCopyMethod || clampedLevel == 0) {
+                addProp("x", NWindows::NCOM::CPropVariant(static_cast<UInt32>(0)));
+                if (isCopyMethod) {
+                    NWindows::NCOM::CPropVariant mProp;
+                    mProp = Utf8ToUString("Copy");
+                    addProp("m", mProp);
+                }
+            } else {
+                addProp("x", NWindows::NCOM::CPropVariant(static_cast<UInt32>(clampedLevel)));
+                if (!method.empty()) {
+                    NWindows::NCOM::CPropVariant mProp;
+                    mProp = Utf8ToUString(method);
+                    addProp("m", mProp);
+                }
+            }
+            if (clampedThreads > 0) {
+                addProp("mt", NWindows::NCOM::CPropVariant(static_cast<UInt32>(clampedThreads)));
+            }
+            if (hasPassword) {
+                NWindows::NCOM::CPropVariant emProp;
+                emProp = Utf8ToUString("AES256");
+                addProp("em", emProp);
+            }
+        } else if (formatLower == "gzip") {
+            addProp("x", NWindows::NCOM::CPropVariant(static_cast<UInt32>(clampedLevel)));
+        } else if (formatLower == "bzip2") {
+            addProp("x", NWindows::NCOM::CPropVariant(static_cast<UInt32>(clampedLevel)));
+            if (clampedThreads > 0) {
+                addProp("mt", NWindows::NCOM::CPropVariant(static_cast<UInt32>(clampedThreads)));
+            }
+        } else if (formatLower == "xz") {
+            addProp("x", NWindows::NCOM::CPropVariant(static_cast<UInt32>(clampedLevel)));
+            if (clampedThreads > 0) {
+                addProp("mt", NWindows::NCOM::CPropVariant(static_cast<UInt32>(clampedThreads)));
+            }
+        }
+
+        if (!propValues.empty()) {
+            std::vector<const wchar_t *> propNamePtrs;
+            propNamePtrs.reserve(propNameStorage.size());
+            for (const auto &u : propNameStorage) {
+                propNamePtrs.push_back(u.Ptr());
+            }
+            HRESULT propHr = setProps->SetProperties(
+                propNamePtrs.data(),
+                propValues.data(),
+                static_cast<UInt32>(propValues.size())
+            );
+            if (propHr != S_OK) {
+                LOGW("SetProperties failed for format %s (hr=0x%08x)\n",
+                     format.c_str(), static_cast<unsigned int>(propHr));
+                return -3;
+            }
+        }
+    }
+
+    auto *outStreamSpec = new CPosixFileOutStream();
+    CMyComPtr<IOutStream> outStream(outStreamSpec);
+    if (!outStreamSpec->OpenCreateNoFollow(destPath)) {
+        LOGE("Cannot create output archive file: %s (errno=%d)\n", destPath.c_str(), errno);
+        return -1;
+    }
+
+    const UInt32 itemCount = static_cast<UInt32>(items.size());
+    auto *cbSpec = new CArchiveUpdateCallbackImpl(
+        std::move(items),
+        password,
+        progress,
+        initialTotalBytes
+    );
+    CMyComPtr<IArchiveUpdateCallback> cb(cbSpec);
+
+    HRESULT hr = outArchive->UpdateItems(outStream, itemCount, cb);
+    outStreamSpec->Close();
+    outStream.Release();
+    outArchive.Release();
+
+    if (cbSpec->IsCancelled() || hr == E_ABORT) {
+        ::unlink(destPath.c_str());
+        return -5;
+    }
+    if (hr != S_OK) {
+        LOGE("UpdateItems failed for format %s (hr=0x%08x)\n",
+             format.c_str(), static_cast<unsigned int>(hr));
+        ::unlink(destPath.c_str());
+        return -3;
+    }
+
+    cbSpec->EmitFinalProgress();
+    return 0;
 }
 
 } // namespace
@@ -1785,6 +2630,135 @@ Java_org_avium_files_data_NativeArchiveBridge_native7zExtractEntriesWithProgress
     try {
         res = Extract7zCore(path, dest, entries, progress.IsValid() ? &progress : nullptr);
     } catch (...) {
+        res = -3;
+    }
+    return static_cast<jint>(res);
+}
+
+
+JNIEXPORT jint JNICALL
+Java_org_avium_files_data_NativeArchiveBridge_native7zCreateArchive(
+    JNIEnv *env,
+    jclass,
+    jstring jFormat,
+    jstring jDestPath,
+    jobjectArray jSourcePaths,
+    jobjectArray jEntryNames,
+    jint level,
+    jint threads,
+    jstring jMethod,
+    jboolean solid,
+    jstring jPassword,
+    jboolean encryptHeaders,
+    jobject jCallback
+) {
+    std::string format = JStringToUtf8(env, jFormat);
+    std::string destPath = JStringToUtf8(env, jDestPath);
+    std::string method = JStringToUtf8(env, jMethod);
+    std::string password = JStringToUtf8(env, jPassword);
+
+    if (format.empty() || destPath.empty() || !jSourcePaths || !jEntryNames) {
+        return -1;
+    }
+
+    jsize srcLen = env->GetArrayLength(jSourcePaths);
+    jsize nameLen = env->GetArrayLength(jEntryNames);
+    if (srcLen <= 0 || srcLen != nameLen) {
+        return -1;
+    }
+
+    std::vector<std::string> sourcePaths;
+    std::vector<std::string> entryNames;
+    sourcePaths.reserve(static_cast<size_t>(srcLen));
+    entryNames.reserve(static_cast<size_t>(nameLen));
+
+    for (jsize i = 0; i < srcLen; ++i) {
+        jobject srcObj = env->GetObjectArrayElement(jSourcePaths, i);
+        jobject nameObj = env->GetObjectArrayElement(jEntryNames, i);
+        std::string sPath = srcObj ? JStringToUtf8(env, static_cast<jstring>(srcObj)) : std::string();
+        std::string eName = nameObj ? JStringToUtf8(env, static_cast<jstring>(nameObj)) : std::string();
+        if (srcObj) env->DeleteLocalRef(srcObj);
+        if (nameObj) env->DeleteLocalRef(nameObj);
+        if (sPath.empty() || eName.empty()) {
+            return -1;
+        }
+        sourcePaths.push_back(std::move(sPath));
+        entryNames.push_back(std::move(eName));
+    }
+
+    JniProgressBridge progress(env, jCallback);
+    int res = -1;
+    try {
+        res = Create7zCore(
+            format,
+            destPath,
+            sourcePaths,
+            entryNames,
+            static_cast<int>(level),
+            static_cast<int>(threads),
+            method,
+            solid == JNI_TRUE,
+            password,
+            encryptHeaders == JNI_TRUE,
+            progress.IsValid() ? &progress : nullptr
+        );
+    } catch (...) {
+        ::unlink(destPath.c_str());
+        res = -3;
+    }
+    return static_cast<jint>(res);
+}
+
+
+JNIEXPORT jint JNICALL
+Java_org_avium_files_data_NativeArchiveBridge_nativeBrotliDecompressFile(
+    JNIEnv *env,
+    jclass,
+    jstring jSrc,
+    jstring jDst,
+    jobject jCallback
+) {
+    std::string src = JStringToUtf8(env, jSrc);
+    std::string dst = JStringToUtf8(env, jDst);
+    if (src.empty() || dst.empty()) return -1;
+
+    JniProgressBridge progress(env, jCallback);
+    int res = -1;
+    try {
+        res = BrotliDecompressFileCore(src, dst, progress.IsValid() ? &progress : nullptr);
+    } catch (...) {
+        ::unlink(dst.c_str());
+        res = -3;
+    }
+    return static_cast<jint>(res);
+}
+
+JNIEXPORT jint JNICALL
+Java_org_avium_files_data_NativeArchiveBridge_nativeBrotliCompressFile(
+    JNIEnv *env,
+    jclass,
+    jstring jSrc,
+    jstring jDst,
+    jint quality,
+    jint lgwin,
+    jobject jCallback
+) {
+    std::string src = JStringToUtf8(env, jSrc);
+    std::string dst = JStringToUtf8(env, jDst);
+    if (src.empty() || dst.empty()) return -1;
+
+    JniProgressBridge progress(env, jCallback);
+    int res = -1;
+    try {
+        res = BrotliCompressFileCore(
+            src,
+            dst,
+            static_cast<int>(quality),
+            static_cast<int>(lgwin),
+            progress.IsValid() ? &progress : nullptr
+        );
+    } catch (...) {
+        ::unlink(dst.c_str());
         res = -3;
     }
     return static_cast<jint>(res);

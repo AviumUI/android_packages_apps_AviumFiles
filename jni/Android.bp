@@ -17,6 +17,9 @@ cc_library_shared {
     whole_static_libs: [
         "lib7zip_format7zf",
     ],
+    static_libs: [
+        "libavium_brotli",
+    ],
     shared_libs: [
         "liblog",
     ],

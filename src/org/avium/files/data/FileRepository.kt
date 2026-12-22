@@ -40,6 +40,7 @@ class FileRepository(private val context: Context) {
     fun isApkFile(item: FileItem): Boolean = Companion.isApkFile(item)
     fun isAudioFile(item: FileItem): Boolean = Companion.isAudioFile(item)
     fun isMountableImage(item: FileItem): Boolean = Companion.isMountableImage(item)
+    fun isOtaBlockOrBrFile(item: FileItem): Boolean = Companion.isOtaBlockOrBrFile(item)
 
     suspend fun listDirectory(
         dirPath: String,
@@ -780,6 +781,8 @@ class FileRepository(private val context: Context) {
                 "iso", "udf" -> "application/x-iso9660-image"
                 "wim", "esd", "swm" -> "application/x-ms-wim"
                 "img", "simg", "raw" -> "application/octet-stream"
+                "br" -> "application/x-brotli"
+                "dat" -> "application/octet-stream"
                 "cab" -> "application/vnd.ms-cab-compressed"
                 "cpio" -> "application/x-cpio"
 
@@ -833,6 +836,11 @@ class FileRepository(private val context: Context) {
 
         fun isMountableImage(item: FileItem): Boolean = !item.isDirectory && isMountableImage(item.name)
         fun isMountableImage(name: String): Boolean = getExtension(name) in MOUNTABLE_IMAGE_EXTENSIONS
+
+        fun isOtaBlockOrBrFile(item: FileItem): Boolean =
+            !item.isDirectory && OtaBlockImageEngine.isOtaBlockOrBrFile(item.name)
+        fun isOtaBlockOrBrFile(name: String): Boolean =
+            OtaBlockImageEngine.isOtaBlockOrBrFile(name)
 
         fun isSymlink(file: File): Boolean = try {
             val st = Os.lstat(file.path)

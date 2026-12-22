@@ -36,8 +36,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -50,6 +52,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -61,10 +64,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -82,8 +88,11 @@ import org.avium.files.data.FsRepairMode
 import org.avium.files.data.SafAccessHelper
 import org.avium.files.data.SuperImageEngine
 import org.avium.files.data.ViewMode
-import org.avium.files.ui.components.CompressDialog
+import org.avium.files.ui.components.CompressArchiveBottomSheet
+import org.avium.files.ui.components.FsRepairBottomSheet
+import org.avium.files.ui.components.MountImageQuickBottomSheet
 import org.avium.files.ui.components.ConfirmDeleteDialog
+import org.avium.files.ui.components.ConfirmDecompressOtaDialog
 import org.avium.files.ui.components.ExtractDestinationDialog
 import org.avium.files.data.FileRepository
 import org.avium.files.ui.components.BuiltInOpenMode
@@ -100,6 +109,7 @@ import org.avium.files.ui.screens.CategoriesScreen
 import org.avium.files.ui.screens.HomeScreen
 import org.avium.files.ui.screens.ToolsScreen
 import org.avium.files.ui.theme.AviumFilesTheme
+import org.avium.files.ui.theme.ExpressiveShapes
 import org.avium.files.ui.viewers.ApkInspectDialog
 import org.avium.files.ui.viewers.AudioPlayerDialog
 import org.avium.files.ui.viewers.ImageViewerDialog
@@ -392,14 +402,19 @@ private fun FilesAppRoot(
     var deleteTargets by remember { mutableStateOf<List<FileItem>?>(null) }
     var showJumpToPathDialog by remember { mutableStateOf(false) }
     var extractTargetItem by remember { mutableStateOf<FileItem?>(null) }
+    var decompressOtaTarget by remember { mutableStateOf<FileItem?>(null) }
     var apkViewerItem by remember { mutableStateOf<FileItem?>(null) }
     var audioViewerItem by remember { mutableStateOf<FileItem?>(null) }
     var imageViewerState by remember { mutableStateOf<Pair<List<FileItem>, Int>?>(null) }
     var textEditorItem by remember { mutableStateOf<FileItem?>(null) }
     var superViewerTarget by remember { mutableStateOf<SuperViewerTarget?>(null) }
+    var mountImageTarget by remember { mutableStateOf<FileItem?>(null) }
+    var quickFsRepairTarget by remember { mutableStateOf<String?>(null) }
     var openWithTarget by remember { mutableStateOf<Pair<FileItem, Boolean>?>(null) }
     var showTaskDetailSheet by remember { mutableStateOf(false) }
     var showArchiveExtractConfirm by remember { mutableStateOf(false) }
+    var showLocationPicker by remember { mutableStateOf(false) }
+    var browserSearchExpanded by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(state.progress == null) {
         if (state.progress == null) {
@@ -436,7 +451,7 @@ private fun FilesAppRoot(
     }
 
     val canHandleBack = state.selectedPaths.isNotEmpty() ||
-        (currentTab == FilesTab.FILES && state.searchQuery.isNotBlank()) ||
+        (currentTab == FilesTab.FILES && (state.searchQuery.isNotBlank() || browserSearchExpanded)) ||
         (currentTab == FilesTab.FILES && state.archiveSession != null) ||
         (currentTab == FilesTab.FILES && isInsideSubfolder(state)) ||
         currentTab != FilesTab.HOME
@@ -444,7 +459,10 @@ private fun FilesAppRoot(
     BackHandler(enabled = canHandleBack) {
         when {
             state.selectedPaths.isNotEmpty() -> viewModel.clearSelection()
-            currentTab == FilesTab.FILES && state.searchQuery.isNotBlank() -> viewModel.setSearchQuery("")
+            currentTab == FilesTab.FILES && (state.searchQuery.isNotBlank() || browserSearchExpanded) -> {
+                if (state.searchQuery.isNotBlank()) viewModel.setSearchQuery("")
+                browserSearchExpanded = false
+            }
             currentTab == FilesTab.FILES && viewModel.navigateUp() -> Unit
             currentTab != FilesTab.HOME -> {
                 viewModel.clearSelection()
@@ -467,27 +485,8 @@ private fun FilesAppRoot(
                 openWithTarget = item to true
             }
 
-            viewModel.isImgFile(item) -> {
-                coroutineScope.launch {
-                    val isSuper = item.name.lowercase().startsWith("super") || viewModel.checkIsSuperImage(item.path)
-                    if (isSuper) {
-                        superViewerTarget = SuperViewerTarget(item.path, isLiveSuper = false)
-                    } else if (state.capabilities.canMountImages) {
-                        menuItem = item
-                    } else {
-                        openWithTarget = item to false
-                    }
-                }
-            }
-
-            viewModel.isMountableDiskImage(item) -> {
-                if (state.capabilities.canMountImages) {
-                    menuItem = item
-                } else if (viewModel.isSupportedArchive(item)) {
-                    viewModel.enterArchive(item) { currentTab = FilesTab.FILES }
-                } else {
-                    openWithTarget = item to false
-                }
+            viewModel.isImgFile(item) || viewModel.isMountableDiskImage(item) -> {
+                mountImageTarget = item
             }
 
             viewModel.isApkFile(item) -> {
@@ -515,6 +514,10 @@ private fun FilesAppRoot(
 
             viewModel.isAudioFile(item) -> {
                 audioViewerItem = item
+            }
+
+            viewModel.isOtaOrBrotliFile(item) -> {
+                decompressOtaTarget = item
             }
 
             viewModel.isSupportedArchive(item) -> {
@@ -567,26 +570,93 @@ private fun FilesAppRoot(
         state.bookmarks.any { it.path == state.currentPath }
     }
 
+    val toggleBrowserViewMode: () -> Unit = {
+        val next = if (state.viewMode == ViewMode.LIST) {
+            ViewMode.GRID
+        } else {
+            ViewMode.LIST
+        }
+        viewModel.setViewMode(next)
+    }
+
+    val toggleCurrentFolderBookmark: () -> Unit = {
+        val currentPath = state.currentPath
+        if (currentPath.isNotBlank()) {
+            val label = if (currentPath == state.activeVolume?.path) {
+                state.activeVolume?.label ?: File(currentPath).name
+            } else {
+                File(currentPath).name.ifBlank { currentPath }
+            }
+            viewModel.toggleBookmark(currentPath, label)
+        }
+    }
+
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         topBar = {
+            val isBrowserNormal = currentTab == FilesTab.FILES && state.selectedPaths.isEmpty()
             TopAppBar(
                 title = {
-                    val titleText = when {
-                        state.selectedPaths.isNotEmpty() ->
-                            stringResource(R.string.selected_count, state.selectedPaths.size)
-                        currentTab == FilesTab.HOME -> stringResource(R.string.app_name)
-                        currentTab == FilesTab.FILES && state.archiveSession != null ->
-                            state.archiveSession?.archiveName ?: stringResource(R.string.nav_files)
-                        currentTab == FilesTab.FILES ->
-                            state.activeVolume?.label ?: stringResource(R.string.nav_files)
-                        currentTab == FilesTab.CATEGORIES -> stringResource(R.string.nav_categories)
-                        else -> stringResource(R.string.nav_tools)
+                    if (isBrowserNormal) {
+                        val locationLabel = state.archiveSession?.archiveName
+                            ?: state.activeVolume?.label
+                            ?: stringResource(R.string.nav_files)
+                        Surface(
+                            onClick = { showLocationPicker = true },
+                            shape = ExpressiveShapes.PillShape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(
+                                        if (state.archiveSession != null) {
+                                            R.drawable.ic_archive
+                                        } else {
+                                            R.drawable.ic_storage
+                                        },
+                                    ),
+                                    contentDescription = stringResource(R.string.location_picker_title),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = locationLabel,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_chevron_right),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .rotate(90f),
+                                )
+                            }
+                        }
+                    } else {
+                        val titleText = when {
+                            state.selectedPaths.isNotEmpty() ->
+                                stringResource(R.string.selected_count, state.selectedPaths.size)
+                            currentTab == FilesTab.HOME -> stringResource(R.string.app_name)
+                            currentTab == FilesTab.CATEGORIES -> stringResource(R.string.nav_categories)
+                            else -> stringResource(R.string.nav_tools)
+                        }
+                        Text(
+                            text = titleText,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                    Text(
-                        text = titleText,
-                        fontWeight = FontWeight.SemiBold,
-                    )
                 },
                 navigationIcon = {
                     if (state.selectedPaths.isNotEmpty()) {
@@ -606,19 +676,110 @@ private fun FilesAppRoot(
                     }
                 },
                 actions = {
-                    IconButton(
-                        onClick = {
-                            if (currentTab == FilesTab.TOOLS) {
-                                viewModel.detectCapabilitiesAndRefreshTools()
-                            } else {
-                                viewModel.refreshAll()
+                    if (isBrowserNormal) {
+                        val searchActive = browserSearchExpanded || state.searchQuery.isNotEmpty()
+                        IconButton(
+                            onClick = {
+                                if (searchActive) {
+                                    if (state.searchQuery.isNotEmpty()) {
+                                        viewModel.setSearchQuery("")
+                                    }
+                                    browserSearchExpanded = false
+                                } else {
+                                    browserSearchExpanded = true
+                                }
+                            },
+                            modifier = Modifier.size(40.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(
+                                    if (searchActive) R.drawable.ic_close else R.drawable.ic_search,
+                                ),
+                                contentDescription = stringResource(
+                                    if (searchActive) R.string.action_close else R.string.search_hint,
+                                ),
+                                tint = if (searchActive) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                        IconButton(
+                            onClick = { showSortSheet = true },
+                            modifier = Modifier.size(40.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_sort),
+                                contentDescription = stringResource(R.string.sort_by),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        IconButton(
+                            onClick = toggleBrowserViewMode,
+                            modifier = Modifier.size(40.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(
+                                    if (state.viewMode == ViewMode.LIST) {
+                                        R.drawable.ic_grid_view
+                                    } else {
+                                        R.drawable.ic_list_view
+                                    },
+                                ),
+                                contentDescription = stringResource(
+                                    if (state.viewMode == ViewMode.LIST) {
+                                        R.string.view_grid
+                                    } else {
+                                        R.string.view_list
+                                    },
+                                ),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (state.archiveSession == null) {
+                            IconButton(
+                                onClick = toggleCurrentFolderBookmark,
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(
+                                        if (isCurrentBookmarked) {
+                                            R.drawable.ic_bookmark_filled
+                                        } else {
+                                            R.drawable.ic_bookmark
+                                        },
+                                    ),
+                                    contentDescription = stringResource(
+                                        if (isCurrentBookmarked) {
+                                            R.string.action_unbookmark
+                                        } else {
+                                            R.string.action_bookmark
+                                        },
+                                    ),
+                                    tint = if (isCurrentBookmarked) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
                             }
-                        },
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_refresh),
-                            contentDescription = stringResource(R.string.action_refresh),
-                        )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = {
+                                if (currentTab == FilesTab.TOOLS) {
+                                    viewModel.detectCapabilitiesAndRefreshTools()
+                                } else {
+                                    viewModel.refreshAll()
+                                }
+                            },
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_refresh),
+                                contentDescription = stringResource(R.string.action_refresh),
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -748,25 +909,8 @@ private fun FilesAppRoot(
                             onNavigateTo = { path -> viewModel.navigateTo(path) },
                             onSearchQueryChange = { q -> viewModel.setSearchQuery(q) },
                             onOpenSortSheet = { showSortSheet = true },
-                            onToggleViewMode = {
-                                val next = if (state.viewMode == ViewMode.LIST) {
-                                    ViewMode.GRID
-                                } else {
-                                    ViewMode.LIST
-                                }
-                                viewModel.setViewMode(next)
-                            },
-                            onToggleCurrentBookmark = {
-                                val currentPath = state.currentPath
-                                if (currentPath.isNotBlank()) {
-                                    val label = if (currentPath == state.activeVolume?.path) {
-                                        state.activeVolume?.label ?: File(currentPath).name
-                                    } else {
-                                        File(currentPath).name.ifBlank { currentPath }
-                                    }
-                                    viewModel.toggleBookmark(currentPath, label)
-                                }
-                            },
+                            onToggleViewMode = toggleBrowserViewMode,
+                            onToggleCurrentBookmark = toggleCurrentFolderBookmark,
                             onOpenItem = { item, list -> handleOpenItem(item, list) },
                             onToggleSelection = { path -> viewModel.toggleSelection(path) },
                             onSelectAll = { paths -> viewModel.selectAll(paths) },
@@ -793,6 +937,12 @@ private fun FilesAppRoot(
                                 onEnsureNotificationPermission()
                                 viewModel.extractArchiveSelection(intoSubfolder = false)
                             },
+                            showLocationPicker = showLocationPicker,
+                            onShowLocationPickerChange = { showLocationPicker = it },
+                            searchExpanded = browserSearchExpanded,
+                            onSearchExpandedChange = { browserSearchExpanded = it },
+                            onRefreshLocations = { viewModel.ensureToolsLoaded(force = false) },
+                            dsuSlots = state.dsuSlots,
                         )
                     }
 
@@ -887,6 +1037,10 @@ private fun FilesAppRoot(
                             onZapAndInitGpt = { viewModel.zapAndInitGpt(it) },
                             onRunFsRepair = { target, fs, mode -> viewModel.runFsRepair(target, fs, mode) },
                             onClearFsRepairResult = { viewModel.clearFsRepairResult() },
+                            onConvertSimgToRaw = { srcPath, onConverted ->
+                                onEnsureNotificationPermission()
+                                viewModel.convertSparseImageToRaw(srcPath, onConverted)
+                            },
                             onMapDsuPartition = { slot, name, verity, ro ->
                                 viewModel.mapDsuPartition(slot, name, verity, ro)
                             },
@@ -1000,8 +1154,7 @@ private fun FilesAppRoot(
             },
             onFsRepair = {
                 menuItem = null
-                viewModel.runFsRepair(item.path, "auto", FsRepairMode.CHECK_ONLY)
-                currentTab = FilesTab.TOOLS
+                quickFsRepairTarget = item.path
             },
             onRename = {
                 menuItem = null
@@ -1033,6 +1186,9 @@ private fun FilesAppRoot(
                         intoSubfolder = false,
                         explicitInnerPaths = setOf(archiveEntryRef.second),
                     )
+                } else if (viewModel.isOtaOrBrotliFile(item)) {
+                    onEnsureNotificationPermission()
+                    viewModel.decompressOtaOrBrotli(item)
                 } else {
                     extractTargetItem = item
                 }
@@ -1108,24 +1264,37 @@ private fun FilesAppRoot(
     }
 
     compressTargetPaths?.let { paths ->
+        val singleFile = if (paths.size == 1) File(paths.first()) else null
+        val singleItem = if (paths.size == 1) {
+            val targetPath = paths.first()
+            state.entries.firstOrNull { it.path == targetPath }
+                ?: state.categoryEntries.firstOrNull { it.path == targetPath }
+                ?: state.recentFiles.firstOrNull { it.path == targetPath }
+        } else {
+            null
+        }
+        val singleSourceIsDir = singleItem?.isDirectory ?: (singleFile?.isDirectory == true)
+        val singleSourceIsFile = singleFile != null && !singleSourceIsDir
+        val singleSourceFullName = singleItem?.name ?: singleFile?.name.orEmpty()
+        val singleExt = FileRepository.getExtension(singleSourceFullName)
+        val singleSourceIsImage = singleSourceIsFile && singleExt in setOf("img", "simg", "raw")
         val defaultName = if (paths.size == 1) {
-            File(paths.first()).nameWithoutExtension.ifBlank { File(paths.first()).name }
+            val f = File(paths.first())
+            if (singleSourceIsDir) f.name else f.nameWithoutExtension.ifBlank { f.name }
         } else {
             "Archive"
         }
-        CompressDialog(
-            initialName = defaultName,
-            onConfirm = { archiveName, format ->
+        CompressArchiveBottomSheet(
+            itemCount = paths.size,
+            defaultBaseName = defaultName,
+            singleSourceIsDir = singleSourceIsDir,
+            singleSourceIsImage = singleSourceIsImage,
+            singleSourceIsFile = singleSourceIsFile,
+            singleSourceFullName = singleSourceFullName,
+            onConfirmRequest = { req ->
                 compressTargetPaths = null
                 onEnsureNotificationPermission()
-                if (format.equals("tar.gz", ignoreCase = true) ||
-                    archiveName.lowercase().endsWith(".tar.gz") ||
-                    archiveName.lowercase().endsWith(".tgz")
-                ) {
-                    viewModel.compressItemsAsTarGz(paths, archiveName)
-                } else {
-                    viewModel.compressItems(paths, archiveName)
-                }
+                viewModel.executeCompressRequest(paths, req)
             },
             onDismiss = { compressTargetPaths = null },
         )
@@ -1173,6 +1342,18 @@ private fun FilesAppRoot(
                 viewModel.extractArchive(item, singleEntryName = null, intoSubfolder = false)
             },
             onDismiss = { extractTargetItem = null },
+        )
+    }
+
+    decompressOtaTarget?.let { item ->
+        ConfirmDecompressOtaDialog(
+            item = item,
+            onConfirm = {
+                decompressOtaTarget = null
+                onEnsureNotificationPermission()
+                viewModel.decompressOtaOrBrotli(item)
+            },
+            onDismiss = { decompressOtaTarget = null },
         )
     }
 
@@ -1338,6 +1519,75 @@ private fun FilesAppRoot(
                 }
             },
             onDismiss = { superViewerTarget = null },
+        )
+    }
+
+    mountImageTarget?.let { item ->
+        val existingMount = state.activeImageMounts.firstOrNull { it.sourcePath == item.path }
+        MountImageQuickBottomSheet(
+            item = item,
+            existingMount = existingMount,
+            canMount = state.capabilities.canMountImages,
+            onMountAndBrowse = { readOnly, fsType ->
+                mountImageTarget = null
+                onEnsureNotificationPermission()
+                viewModel.mountImageFile(
+                    path = item.path,
+                    readOnly = readOnly,
+                    fsTypeHint = fsType,
+                    onSparseSuperDetected = { superPath ->
+                        superViewerTarget = SuperViewerTarget(superPath, isLiveSuper = false)
+                    },
+                ) { mnt ->
+                    viewModel.navigateTo(mnt)
+                    currentTab = FilesTab.FILES
+                }
+            },
+            onBrowseExisting = { mnt ->
+                mountImageTarget = null
+                viewModel.navigateTo(mnt)
+                currentTab = FilesTab.FILES
+            },
+            onUnmountExisting = { mnt ->
+                mountImageTarget = null
+                viewModel.unmountImage(mnt)
+            },
+            onOpenAsArchive = {
+                mountImageTarget = null
+                viewModel.enterArchive(item) { currentTab = FilesTab.FILES }
+            },
+            onInspectSuper = {
+                mountImageTarget = null
+                superViewerTarget = SuperViewerTarget(item.path, isLiveSuper = false)
+            },
+            onCheckFs = {
+                mountImageTarget = null
+                quickFsRepairTarget = item.path
+            },
+            onConvertSimgToRaw = {
+                mountImageTarget = null
+                onEnsureNotificationPermission()
+                viewModel.convertSparseImageToRaw(item.path)
+            },
+            onDismiss = { mountImageTarget = null },
+        )
+    }
+
+    quickFsRepairTarget?.let { targetPath ->
+        FsRepairBottomSheet(
+            initialTarget = targetPath,
+            externalDisks = state.externalDisks,
+            activeMounts = state.activeImageMounts,
+            devicePartitions = state.devicePartitions,
+            isRunning = state.isFsRepairRunning,
+            lastResult = state.lastFsRepairResult,
+            onRun = { target, fs, mode -> viewModel.runFsRepair(target, fs, mode) },
+            onClearResult = { viewModel.clearFsRepairResult() },
+            onConvertSimgToRaw = { srcPath, onConverted ->
+                onEnsureNotificationPermission()
+                viewModel.convertSparseImageToRaw(srcPath, onConverted)
+            },
+            onDismiss = { quickFsRepairTarget = null },
         )
     }
 }

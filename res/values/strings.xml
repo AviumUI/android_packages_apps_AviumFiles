@@ -55,7 +55,7 @@
     <string name="action_paste">Paste</string>
     <string name="action_delete">Delete</string>
     <string name="action_share">Share</string>
-    <string name="action_compress">Compress to ZIP</string>
+    <string name="action_compress">Compress</string>
     <string name="action_extract">Extract here</string>
     <string name="action_properties">Properties</string>
     <string name="action_bookmark">Add to favorites</string>
@@ -79,7 +79,7 @@
     <string name="dialog_name_hint">Name</string>
     <string name="dialog_delete_title">Delete items</string>
     <string name="dialog_delete_message">Permanently delete %1$d selected item(s)? This cannot be undone.</string>
-    <string name="dialog_compress_title">Compress to ZIP</string>
+    <string name="dialog_compress_title">Compress</string>
     <string name="dialog_extract_title">Extract archive</string>
     <string name="dialog_extract_to">Extract to %1$s</string>
     <string name="prop_title">Properties</string>
@@ -334,4 +334,81 @@
     <string name="tools_fs_status_failed">Check/repair failed (exit %1$d)</string>
     <string name="tools_fs_copy_log">Copy log</string>
     <string name="tools_fs_log_copied">Log copied to clipboard</string>
+
+    <!-- Multi-format Compression, Quick Image Mount & SIMG Conversion -->
+    <string name="compress_subtitle_items">%1$d item(s) selected</string>
+    <string name="compress_filename_preview">Output: %1$s</string>
+    <string name="compress_format_label">Archive format</string>
+    <string name="compress_level_label">Compression level</string>
+    <string name="compress_level_store">Store</string>
+    <string name="compress_level_fastest">Fastest</string>
+    <string name="compress_level_fast">Fast</string>
+    <string name="compress_level_normal">Normal</string>
+    <string name="compress_level_maximum">Maximum</string>
+    <string name="compress_level_ultra">Ultra</string>
+    <string name="compress_method_label">Compression method</string>
+    <string name="compress_threads_label">CPU threads</string>
+    <string name="compress_threads_auto">Auto (%1$d)</string>
+    <string name="compress_solid_title">Solid archive</string>
+    <string name="compress_solid_desc">Better compression ratio for multiple files</string>
+    <string name="compress_password_label">Password (optional, AES-256)</string>
+    <string name="compress_encrypt_headers_title">Encrypt file names</string>
+    <string name="compress_encrypt_headers_desc">Hide archive contents without password</string>
+    <string name="compress_confirm_btn">Compress</string>
+    <string name="mount_quick_detecting">Detecting image format…</string>
+    <string name="mount_quick_unknown_format">Raw disk image</string>
+    <string name="mount_quick_already_mounted">Mounted at %1$s</string>
+    <string name="mount_quick_browse_mounted">Browse mounted folder</string>
+    <string name="mount_quick_mount_and_browse">Mount &amp; browse</string>
+    <string name="mount_quick_ro_forced_hint">Read-only filesystem (write disabled)</string>
+    <string name="mount_quick_fs_type_label">Filesystem type</string>
+    <string name="mount_quick_simg_hint">Android Sparse (SIMG): mounts via sparse-hole temp raw image and cleans up on unmount. You can also convert it to a permanent RAW .img below.</string>
+    <string name="mount_quick_no_root_hint">Root or MountManager is required to mount disk images. You can still browse ISO/super images or convert SIMG below.</string>
+    <string name="mount_quick_more_actions">Quick actions</string>
+    <string name="mount_quick_open_archive">Open as archive</string>
+    <string name="mount_quick_inspect_super">Inspect as super.img</string>
+    <string name="mount_quick_check_fs">Check / repair FS</string>
+    <string name="mount_quick_convert_simg">Convert SIMG → RAW .img</string>
+    <string name="action_convert_simg_raw">Convert SIMG to RAW</string>
+    <string name="msg_simg_converted">Converted to %1$s</string>
+    <string name="tools_fs_simg_notice_title">Android Sparse Image (SIMG) detected</string>
+    <string name="tools_fs_simg_notice_body">Raw .img files can be checked directly, while .simg must be converted to a raw .img first.</string>
+    <string name="tools_fs_mounted_label">Mounted: %1$s</string>
+
+    <!-- OTA Block Images (.new.dat / .new.dat.br), Brotli (.br) & EROFS/EXT4 Image Packing -->
+    <string name="compress_image_ota_label">Filesystem &amp; OTA formats</string>
+    <string name="compress_format_erofs">EROFS (.img)</string>
+    <string name="compress_format_ext4">EXT4 (.img)</string>
+    <string name="compress_format_brotli">Brotli (.br)</string>
+    <string name="compress_format_new_dat">OTA (.new.dat)</string>
+    <string name="compress_format_new_dat_br">OTA (.new.dat.br)</string>
+    <string name="compress_brotli_quality_label">Brotli quality</string>
+    <string name="compress_new_dat_outputs_title">Output files</string>
+    <string name="compress_erofs_algo_label">EROFS compression</string>
+    <string name="compress_erofs_algo_none">None</string>
+    <string name="compress_erofs_cluster_label">Cluster size (pcluster)</string>
+    <string name="compress_erofs_legacy_title">Legacy compress</string>
+    <string name="compress_erofs_legacy_desc">Use legacy compressed index (-E legacy-compress) for older kernels</string>
+    <string name="compress_erofs_root_uid_title">Force root UID/GID</string>
+    <string name="compress_erofs_root_uid_desc">Set all entries to UID 0 / GID 0 (--force-uid=0)</string>
+    <string name="compress_volume_label_hint">Volume label (optional)</string>
+    <string name="compress_ext4_size_label">Image size in MB (blank = auto)</string>
+    <string name="compress_ext4_size_hint">Auto (+25% + 16 MiB)</string>
+    <string name="compress_ext4_journal_title">Enable EXT4 journal</string>
+    <string name="compress_ext4_journal_desc">Include has_journal feature for crash recovery</string>
+    <string name="compress_ext4_sparse_title">Output as Android Sparse (.simg)</string>
+    <string name="compress_ext4_sparse_desc">Convert raw EXT4 image using built-in img2simg</string>
+    <string name="compress_pack_image_btn">Pack image</string>
+    <string name="task_pack_erofs">Packing EROFS image</string>
+    <string name="task_pack_ext4">Packing EXT4 image</string>
+    <string name="task_pack_new_dat">Packing OTA image</string>
+    <string name="task_completed_pack_image">Packed %1$s</string>
+    <string name="task_completed_decompress_file">Decompressed %1$s</string>
+    <string name="msg_missing_transfer_list">Missing sibling %1$s required to unpack .new.dat</string>
+    <string name="dialog_decompress_ota_title">Decompress image / Brotli</string>
+    <string name="dialog_decompress_ota_source">Source: %1$s</string>
+    <string name="dialog_decompress_ota_output">Output: %1$s</string>
+    <string name="dialog_decompress_ota_transfer_found">Found %1$s — will reconstruct raw .img</string>
+    <string name="dialog_decompress_ota_transfer_missing_br">%1$s not found — will decompress Brotli only to .new.dat</string>
+    <string name="dialog_decompress_ota_transfer_missing_dat">Missing %1$s in the same folder. Place it next to this file to reconstruct .img.</string>
 </resources>

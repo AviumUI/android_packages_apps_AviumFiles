@@ -975,6 +975,43 @@ class RootDaemonClient(
         }
     }
 
+    suspend fun attachLoop(
+        filePath: String,
+        offsetBytes: Long = 0L,
+        sizeLimitBytes: Long = 0L,
+        readOnly: Boolean = true,
+    ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val w = PayloadWriter()
+            w.writeString(filePath)
+            w.writeLong(offsetBytes)
+            w.writeLong(sizeLimitBytes)
+            w.writeU8(if (readOnly) 1 else 0)
+            val frame = sendRpc(
+                opcode = OP_ATTACH_LOOP.toInt() and 0xFFFF,
+                payload = w.toByteArray(),
+                timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+            )
+            val r = PayloadReader(frame.payload)
+            val loopDevPath = r.readString()
+            val resolvedLowerPath = r.readString()
+            loopDevPath to resolvedLowerPath
+        }
+    }
+
+    suspend fun detachLoop(loopDevPath: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val w = PayloadWriter()
+            w.writeString(loopDevPath)
+            sendRpc(
+                opcode = OP_DETACH_LOOP.toInt() and 0xFFFF,
+                payload = w.toByteArray(),
+                timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+            )
+            Unit
+        }
+    }
+
     suspend fun exec(command: String, timeoutSec: Long = 120L): Result<RootExecResult> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -1257,6 +1294,8 @@ class RootDaemonClient(
         private const val OP_LIST_DSU = 0x0021
         private const val OP_PROBE_SUPER = 0x0022
         private const val OP_UNSPARSE_IMAGE: Short = 0x0023
+        private const val OP_ATTACH_LOOP: Short = 0x0024
+        private const val OP_DETACH_LOOP: Short = 0x0025
         private const val OP_EXEC = 0x0030
 
         const val FILE_OP_MKDIR_P = 1

@@ -23,6 +23,7 @@ import android.content.UriPermission
 import androidx.core.content.FileProvider
 import android.net.Uri
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import androidx.compose.runtime.Immutable
@@ -34,6 +35,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -49,6 +51,8 @@ import org.avium.files.data.ApkInspector
 import org.avium.files.data.ApkInstallOutcome
 import org.avium.files.data.ArchiveBrowseSession
 import org.avium.files.data.ArchiveEngine
+import org.avium.files.data.CompressOptions
+import org.avium.files.data.CompressFormat
 import org.avium.files.data.BookmarkItem
 import org.avium.files.data.BookmarkStore
 import org.avium.files.data.ClipboardOp
@@ -59,7 +63,10 @@ import org.avium.files.data.ExternalDiskInfo
 import org.avium.files.data.FileCategory
 import org.avium.files.data.FileItem
 import org.avium.files.data.FileRepository
+import org.avium.files.data.FsImagePacker
 import org.avium.files.data.FsRepairMode
+import org.avium.files.data.OtaBlockImageEngine
+import org.avium.files.ui.components.CompressRequest
 import org.avium.files.data.FsRepairResult
 import org.avium.files.data.LpPartitionInfo
 import org.avium.files.data.OperationProgress
@@ -79,6 +86,9 @@ import org.avium.files.data.ViewMode
 import org.avium.files.data.VolumeKind
 import org.avium.files.data.ZipEntryItem
 import java.io.File
+import java.io.RandomAccessFile
+import java.io.FileInputStream
+import java.io.BufferedInputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -126,6 +136,7 @@ data class FilesUiState(
     val activeImageMounts: List<ActiveImageMount> = emptyList(),
     val dsuSlots: List<DsuSlotUi> = emptyList(),
     val dsuFbePrompt: DsuFbePromptState? = null,
+    val dsuActionSeq: Long = 0L,
     val devicePartitions: List<DevicePartitionInfo> = emptyList(),
     val isFsRepairRunning: Boolean = false,
     val lastFsRepairResult: FsRepairResult? = null,
@@ -409,6 +420,7 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 prev.currentPath.isNotBlank() &&
                     prevActive?.kind != VolumeKind.ROOT_FS &&
                     prevActive?.kind != VolumeKind.MOUNTED_IMAGE &&
+                    prevActive?.kind != VolumeKind.DSU_EXTERNAL &&
                     !SafAccessHelper.isRestrictedAndroidDataPath(prev.currentPath) &&
                     File(prev.currentPath).let { it.exists() && it.isDirectory }
             }
@@ -428,6 +440,8 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
             val resolvedVolume = when {
                 prevActive?.kind == VolumeKind.ROOT_FS -> rootVolumeItem()
                 prevActive?.kind == VolumeKind.MOUNTED_IMAGE -> prevActive
+                prevActive?.kind == VolumeKind.DSU_EXTERNAL ->
+                    volumes.firstOrNull { it.path == prevActive.path } ?: prevActive
                 else -> volumes.firstOrNull { it.path == prevActive?.path }
                     ?: volumes.firstOrNull { it.isPrimary }
                     ?: volumes.firstOrNull()
@@ -436,6 +450,7 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 prev.currentPath.isNotBlank() && (
                     prevActive?.kind == VolumeKind.ROOT_FS ||
                         prevActive?.kind == VolumeKind.MOUNTED_IMAGE ||
+                        prevActive?.kind == VolumeKind.DSU_EXTERNAL ||
                         SafAccessHelper.isRestrictedAndroidDataPath(prev.currentPath) ||
                         prevPathIsDir
                     ) -> prev.currentPath
@@ -640,9 +655,60 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             null
         }
+        val matchedDsu = if (matchedStandard == null && matchedMount == null) {
+            buildList {
+                state.dsuSlots.forEach { slot ->
+                    if (slot.userdataExternalMounted && slot.userdataExternalPath.isNotBlank()) {
+                        add(
+                            StorageVolumeItem(
+                                id = "dsu_ud_${slot.slot}",
+                                label = "DSU ${slot.slot} · userdata",
+                                path = slot.userdataExternalPath,
+                                totalBytes = 0L,
+                                freeBytes = 0L,
+                                usedBytes = 0L,
+                                isPrimary = false,
+                                isRemovable = true,
+                                isExternallyManaged = true,
+                                uuid = "dsu_ud_${slot.slot}",
+                                kind = VolumeKind.DSU_EXTERNAL,
+                                fsType = "dsu",
+                            ),
+                        )
+                    }
+                    slot.partitions.forEach { part ->
+                        if (part.mountPath.isNotBlank()) {
+                            add(
+                                StorageVolumeItem(
+                                    id = "dsu_part_${slot.slot}_${part.name}",
+                                    label = "DSU ${slot.slot} · ${part.name}",
+                                    path = part.mountPath,
+                                    totalBytes = 0L,
+                                    freeBytes = 0L,
+                                    usedBytes = 0L,
+                                    isPrimary = false,
+                                    isRemovable = true,
+                                    isExternallyManaged = true,
+                                    uuid = "dsu_part_${slot.slot}_${part.name}",
+                                    kind = VolumeKind.DSU_EXTERNAL,
+                                    fsType = part.fsType.ifBlank { "dsu" },
+                                ),
+                            )
+                        }
+                    }
+                }
+            }.sortedByDescending { it.path.length }
+                .firstOrNull {
+                    val dp = it.path.trimEnd('/')
+                    cleanTarget == dp || cleanTarget.startsWith("$dp/")
+                }
+        } else {
+            null
+        }
         val targetVolume = when {
             matchedStandard != null -> matchedStandard
             matchedMount != null -> mountedImageVolumeItem(matchedMount)
+            matchedDsu != null -> matchedDsu
             else -> rootVolumeItem()
         }
 
@@ -1432,6 +1498,7 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     fun mountImageFile(
         path: String,
         readOnly: Boolean = true,
+        fsTypeHint: String = "",
         onSparseSuperDetected: ((String) -> Unit)? = null,
         onMountedNavigate: ((String) -> Unit)? = null,
     ) {
@@ -1455,6 +1522,7 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
             val result = privilegedBackend.mountImageFile(
                 filePath = path,
                 readOnly = readOnly,
+                fsTypeHint = fsTypeHint,
                 onProgress = { bytesDone, totalBytes, speedBps ->
                     val pct = if (totalBytes > 0L) ((bytesDone * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
                     updateTaskProgress(
@@ -1505,6 +1573,289 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 .onFailure { emitError(it) }
+        }
+    }
+
+    fun convertSparseImageToRaw(
+        srcPath: String,
+        onDone: (String) -> Unit = {},
+    ) {
+        val trimmed = srcPath.trim()
+        if (trimmed.isEmpty()) return
+        val srcFile = File(trimmed)
+        val parentDir = srcFile.parentFile ?: File("/storage/emulated/0")
+        val rawBase = srcFile.name.let { name ->
+            val lower = name.lowercase(Locale.ROOT)
+            when {
+                lower.endsWith(".simg") -> name.dropLast(5)
+                lower.endsWith(".img") -> name.dropLast(4)
+                else -> name
+            }
+        }.ifBlank { "image" }
+
+        var destFile = File(parentDir, "$rawBase.raw.img")
+        var suffix = 1
+        while (destFile.exists()) {
+            destFile = File(parentDir, "${rawBase}_$suffix.raw.img")
+            suffix++
+        }
+
+        val taskId = "convert_simg_${SystemClock.elapsedRealtime()}"
+        val label = appContext.getString(R.string.action_convert_simg_raw)
+        val outName = destFile.name
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch {
+            val startedMs = SystemClock.elapsedRealtime()
+            var lastEmitMs = 0L
+            beginTask(
+                taskId = taskId,
+                initialProgress = OperationProgress(
+                    label = label,
+                    current = 0,
+                    total = 100,
+                    currentFileName = outName,
+                    cancellable = true,
+                    id = taskId,
+                ),
+            )
+
+            fun emitConvertProgress(bytesDone: Long, totalBytes: Long, force: Boolean = false) {
+                val now = SystemClock.elapsedRealtime()
+                if (!force && now - lastEmitMs < 120L) return
+                lastEmitMs = now
+                val elapsedSec = ((now - startedMs).coerceAtLeast(1L)) / 1000.0
+                val speed = if (elapsedSec > 0.05) (bytesDone / elapsedSec).toLong() else 0L
+                val pct = if (totalBytes > 0L) ((bytesDone * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
+                updateTaskProgress(
+                    OperationProgress(
+                        label = label,
+                        current = pct,
+                        total = if (totalBytes > 0L) 100 else 0,
+                        currentFileName = outName,
+                        bytesProcessed = bytesDone,
+                        totalBytes = totalBytes,
+                        speedBytesPerSec = speed,
+                        etaSeconds = estimateEtaSeconds(bytesDone, totalBytes, speed),
+                        cancellable = true,
+                        id = taskId,
+                    ),
+                )
+            }
+
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val directReadable = srcFile.exists() && srcFile.isFile && srcFile.canRead()
+                    var daemonSucceeded = false
+                    if (privilegedBackend.ensureRootDaemon()) {
+                        val myUid = Process.myUid()
+                        val rpc = privilegedBackend.rootDaemonClient.unsparseImage(
+                            srcPath = trimmed,
+                            dstPath = destFile.absolutePath,
+                            chmodMode = 0x1A4,
+                            chownUid = myUid,
+                            chownGid = myUid,
+                            onProgress = { written, total ->
+                                if (!activeTaskCancelled.get()) {
+                                    emitConvertProgress(written, total)
+                                }
+                            },
+                        )
+                        if (rpc.isSuccess) {
+                            daemonSucceeded = true
+                        } else {
+                            val err = rpc.exceptionOrNull()
+                            runCatching { destFile.delete() }
+                            if (err is CancellationException || activeTaskCancelled.get()) {
+                                throw CancellationException("Cancelled")
+                            }
+                            if (!directReadable) {
+                                throw err ?: IllegalStateException("Failed to convert sparse image")
+                            }
+                        }
+                    }
+
+                    if (!daemonSucceeded) {
+                        if (!directReadable) {
+                            throw SecurityException("Cannot read sparse image: $trimmed")
+                        }
+                        unsparseSparseImageFallback(
+                            srcFile = srcFile,
+                            dstFile = destFile,
+                            isCancelled = { activeTaskCancelled.get() },
+                            onProgress = { written, total -> emitConvertProgress(written, total) },
+                        )
+                    }
+
+                    if (activeTaskCancelled.get()) {
+                        runCatching { destFile.delete() }
+                        throw CancellationException("Cancelled")
+                    }
+                    destFile
+                }
+            }
+
+            if (activeTaskCancelled.get()) {
+                withContext(Dispatchers.IO) { runCatching { destFile.delete() } }
+                finishTask(taskId, label, null)
+                return@launch
+            }
+
+            result.onSuccess { rawFile ->
+                val msg = appContext.getString(R.string.msg_simg_converted, rawFile.name)
+                finishTask(taskId, label, msg, isError = false)
+                emitMessage(msg)
+                refreshAfterMutation()
+                onDone(rawFile.absolutePath)
+            }.onFailure { err ->
+                withContext(Dispatchers.IO) { runCatching { destFile.delete() } }
+                if (err is CancellationException) {
+                    finishTask(taskId, label, null)
+                } else {
+                    val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                    finishTask(taskId, label, detail, isError = true)
+                    emitError(err)
+                }
+            }
+        }
+    }
+
+    private suspend fun unsparseSparseImageFallback(
+        srcFile: File,
+        dstFile: File,
+        isCancelled: () -> Boolean,
+        onProgress: (writtenBytes: Long, totalRawBytes: Long) -> Unit,
+    ) {
+        fun readU16LE(b: ByteArray, o: Int): Int =
+            (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
+        fun readIntLE(b: ByteArray, o: Int): Int =
+            (b[o].toInt() and 0xFF) or
+                ((b[o + 1].toInt() and 0xFF) shl 8) or
+                ((b[o + 2].toInt() and 0xFF) shl 16) or
+                ((b[o + 3].toInt() and 0xFF) shl 24)
+        fun readU32LE(b: ByteArray, o: Int): Long = readIntLE(b, o).toLong() and 0xFFFFFFFFL
+        fun readFully(input: BufferedInputStream, dst: ByteArray, len: Int) {
+            var off = 0
+            while (off < len) {
+                val n = input.read(dst, off, len - off)
+                if (n <= 0) throw IllegalStateException("Unexpected EOF in sparse image")
+                off += n
+            }
+        }
+        fun skipFully(input: BufferedInputStream, count: Long) {
+            var rem = count
+            val scratch = ByteArray(8192)
+            while (rem > 0L) {
+                val n = input.read(scratch, 0, minOf(rem, scratch.size.toLong()).toInt())
+                if (n <= 0) throw IllegalStateException("Unexpected EOF while skipping sparse bytes")
+                rem -= n
+            }
+        }
+
+        dstFile.parentFile?.mkdirs()
+        BufferedInputStream(FileInputStream(srcFile), 256 * 1024).use { input ->
+            val hdr = ByteArray(28)
+            readFully(input, hdr, 28)
+            if (readIntLE(hdr, 0) != 0xED26FF3A.toInt()) {
+                throw IllegalArgumentException("Not a valid Android sparse image")
+            }
+            val majorVersion = readU16LE(hdr, 4)
+            if (majorVersion != 1) {
+                throw IllegalArgumentException("Unsupported Android sparse major version: $majorVersion")
+            }
+            val fileHdrSz = readU16LE(hdr, 8).toLong()
+            val chunkHdrSz = readU16LE(hdr, 10).toLong()
+            val blkSz = readU32LE(hdr, 12)
+            val totalBlks = readU32LE(hdr, 16)
+            val totalChunks = readU32LE(hdr, 20)
+            if (fileHdrSz < 28L || chunkHdrSz < 12L || blkSz == 0L || (blkSz and 3L) != 0L) {
+                throw IllegalArgumentException("Malformed Android sparse header")
+            }
+            if (fileHdrSz > 28L) skipFully(input, fileHdrSz - 28L)
+
+            val totalRawBytes = totalBlks * blkSz
+            val chunkHdr = ByteArray(12)
+            val ioBuf = ByteArray(256 * 1024)
+            val fillPattern = ByteArray(4)
+
+            RandomAccessFile(dstFile, "rw").use { out ->
+                out.setLength(0L)
+                var outPos = 0L
+
+                for (chunkIdx in 0L until totalChunks) {
+                    if (isCancelled()) throw CancellationException("Cancelled")
+                    kotlin.coroutines.coroutineContext.ensureActive()
+                    readFully(input, chunkHdr, 12)
+                    if (chunkHdrSz > 12L) skipFully(input, chunkHdrSz - 12L)
+
+                    val chunkType = readU16LE(chunkHdr, 0)
+                    val chunkBlocks = readU32LE(chunkHdr, 4)
+                    val totalSz = readU32LE(chunkHdr, 8)
+                    val payloadSz = totalSz - chunkHdrSz
+                    val outBytes = chunkBlocks * blkSz
+
+                    when (chunkType) {
+                        0xCAC1 -> { // RAW
+                            var rem = outBytes
+                            while (rem > 0L) {
+                                if (isCancelled()) throw CancellationException("Cancelled")
+                                val toRead = minOf(rem, ioBuf.size.toLong()).toInt()
+                                readFully(input, ioBuf, toRead)
+                                out.write(ioBuf, 0, toRead)
+                                rem -= toRead
+                                outPos += toRead
+                                onProgress(outPos, totalRawBytes)
+                            }
+                            if (payloadSz > outBytes) skipFully(input, payloadSz - outBytes)
+                        }
+                        0xCAC2 -> { // FILL
+                            if (payloadSz < 4L) throw IllegalArgumentException("Truncated FILL chunk")
+                            readFully(input, fillPattern, 4)
+                            if (payloadSz > 4L) skipFully(input, payloadSz - 4L)
+                            val isZeroFill = fillPattern[0] == 0.toByte() &&
+                                fillPattern[1] == 0.toByte() &&
+                                fillPattern[2] == 0.toByte() &&
+                                fillPattern[3] == 0.toByte()
+                            if (isZeroFill) {
+                                outPos += outBytes
+                                out.seek(outPos)
+                                onProgress(outPos, totalRawBytes)
+                            } else {
+                                var i = 0
+                                while (i + 4 <= ioBuf.size) {
+                                    ioBuf[i] = fillPattern[0]
+                                    ioBuf[i + 1] = fillPattern[1]
+                                    ioBuf[i + 2] = fillPattern[2]
+                                    ioBuf[i + 3] = fillPattern[3]
+                                    i += 4
+                                }
+                                var rem = outBytes
+                                while (rem > 0L) {
+                                    if (isCancelled()) throw CancellationException("Cancelled")
+                                    val toWrite = minOf(rem, ioBuf.size.toLong()).toInt()
+                                    out.write(ioBuf, 0, toWrite)
+                                    rem -= toWrite
+                                    outPos += toWrite
+                                    onProgress(outPos, totalRawBytes)
+                                }
+                            }
+                        }
+                        0xCAC3 -> { // DONT_CARE
+                            if (payloadSz > 0L) skipFully(input, payloadSz)
+                            outPos += outBytes
+                            out.seek(outPos)
+                            onProgress(outPos, totalRawBytes)
+                        }
+                        0xCAC4 -> { // CRC32
+                            if (payloadSz > 0L) skipFully(input, payloadSz)
+                        }
+                        else -> throw IllegalArgumentException("Unknown sparse chunk type: 0x${chunkType.toString(16)}")
+                    }
+                }
+                if (totalRawBytes > 0L) {
+                    out.setLength(totalRawBytes)
+                }
+                onProgress(totalRawBytes, totalRawBytes)
+            }
         }
     }
 
@@ -1752,47 +2103,94 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(lastFsRepairResult = null) }
     }
 
+    private fun isDsuUserdataPartition(name: String): Boolean =
+        name.equals("userdata_gsi", ignoreCase = true) ||
+            name.lowercase(Locale.ROOT).startsWith("userdata")
+
     fun mapDsuPartition(slot: String, name: String, enableVerity: Boolean, readOnly: Boolean) {
         viewModelScope.launch {
-            privilegedBackend.mapDsuPartition(slot, name, enableVerity, readOnly)
-                .onSuccess {
-                    emitMessage(appContext.getString(R.string.msg_operation_done))
-                    refreshToolsData()
-                }
-                .onFailure { emitError(it) }
+            try {
+                privilegedBackend.mapDsuPartition(slot, name, enableVerity, readOnly)
+                    .onSuccess {
+                        emitMessage(appContext.getString(R.string.msg_operation_done))
+                        refreshToolsData()
+                        val caps = privilegedBackend.capabilities.value
+                        if (isDsuUserdataPartition(name) &&
+                            caps.mountManagerAvailable &&
+                            caps.dsuAvailable
+                        ) {
+                            mountDsuUserdataExternal(
+                                slot = slot,
+                                userId = 0,
+                                secret = "",
+                                readOnly = readOnly,
+                                fromDialog = false,
+                            )
+                        }
+                    }
+                    .onFailure { emitError(it) }
+            } finally {
+                _uiState.update { it.copy(dsuActionSeq = it.dsuActionSeq + 1L) }
+            }
         }
     }
 
     fun unmapDsuPartition(slot: String, name: String) {
         viewModelScope.launch {
-            privilegedBackend.unmapDsuPartition(slot, name)
-                .onSuccess {
-                    emitMessage(appContext.getString(R.string.msg_operation_done))
-                    refreshToolsData()
-                }
-                .onFailure { emitError(it) }
+            try {
+                privilegedBackend.unmapDsuPartition(slot, name)
+                    .onSuccess {
+                        emitMessage(appContext.getString(R.string.msg_operation_done))
+                        refreshToolsData()
+                    }
+                    .onFailure { emitError(it) }
+            } finally {
+                _uiState.update { it.copy(dsuActionSeq = it.dsuActionSeq + 1L) }
+            }
         }
     }
 
     fun mountDsuPartition(slot: String, name: String, fsType: String, readOnly: Boolean) {
+        val caps = privilegedBackend.capabilities.value
+        if (isDsuUserdataPartition(name) &&
+            caps.mountManagerAvailable &&
+            caps.dsuAvailable
+        ) {
+            mountDsuUserdataExternal(
+                slot = slot,
+                userId = 0,
+                secret = "",
+                readOnly = readOnly,
+                fromDialog = false,
+            )
+            return
+        }
         viewModelScope.launch {
-            privilegedBackend.mountDsuPartition(slot, name, fsType, readOnly)
-                .onSuccess { mnt ->
-                    emitMessage(appContext.getString(R.string.msg_image_mounted, mnt))
-                    refreshToolsData()
-                }
-                .onFailure { emitError(it) }
+            try {
+                privilegedBackend.mountDsuPartition(slot, name, fsType, readOnly)
+                    .onSuccess { mnt ->
+                        emitMessage(appContext.getString(R.string.msg_image_mounted, mnt))
+                        refreshToolsData()
+                    }
+                    .onFailure { emitError(it) }
+            } finally {
+                _uiState.update { it.copy(dsuActionSeq = it.dsuActionSeq + 1L) }
+            }
         }
     }
 
     fun unmountDsuPartition(slot: String, name: String, mountPath: String) {
         viewModelScope.launch {
-            privilegedBackend.unmountDsuPartition(slot, name, mountPath)
-                .onSuccess {
-                    emitMessage(appContext.getString(R.string.msg_operation_done))
-                    refreshToolsData()
-                }
-                .onFailure { emitError(it) }
+            try {
+                privilegedBackend.unmountDsuPartition(slot, name, mountPath)
+                    .onSuccess {
+                        emitMessage(appContext.getString(R.string.msg_operation_done))
+                        refreshToolsData()
+                    }
+                    .onFailure { emitError(it) }
+            } finally {
+                _uiState.update { it.copy(dsuActionSeq = it.dsuActionSeq + 1L) }
+            }
         }
     }
 
@@ -1804,43 +2202,51 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         fromDialog: Boolean,
     ) {
         viewModelScope.launch {
-            val res = privilegedBackend.mountDsuUserdataAsExternal(slot, userId, secret, readOnly)
-            res.onSuccess { path ->
-                _uiState.update { it.copy(dsuFbePrompt = null) }
-                emitMessage(appContext.getString(R.string.msg_image_mounted, path))
-                refreshToolsData()
-                refreshAll()
-            }.onFailure { err ->
-                val raw = err.message.orEmpty()
-                if (raw.contains("FBE_CE_LOCKED", ignoreCase = true)) {
-                    val retry = fromDialog || secret.isNotEmpty()
-                    _uiState.update {
-                        it.copy(
-                            dsuFbePrompt = DsuFbePromptState(
-                                slot = slot,
-                                userId = userId,
-                                readOnly = readOnly,
-                                errorDetail = if (retry) raw else null,
-                                isRetry = retry,
-                            ),
-                        )
+            try {
+                val res = privilegedBackend.mountDsuUserdataAsExternal(slot, userId, secret, readOnly)
+                res.onSuccess { path ->
+                    _uiState.update { it.copy(dsuFbePrompt = null) }
+                    emitMessage(appContext.getString(R.string.msg_image_mounted, path))
+                    refreshToolsData()
+                    refreshAll()
+                }.onFailure { err ->
+                    val raw = err.message.orEmpty()
+                    if (raw.contains("FBE_CE_LOCKED", ignoreCase = true)) {
+                        val retry = fromDialog || secret.isNotEmpty()
+                        _uiState.update {
+                            it.copy(
+                                dsuFbePrompt = DsuFbePromptState(
+                                    slot = slot,
+                                    userId = userId,
+                                    readOnly = readOnly,
+                                    errorDetail = if (retry) raw else null,
+                                    isRetry = retry,
+                                ),
+                            )
+                        }
+                    } else {
+                        emitError(err)
                     }
-                } else {
-                    emitError(err)
                 }
+            } finally {
+                _uiState.update { it.copy(dsuActionSeq = it.dsuActionSeq + 1L) }
             }
         }
     }
 
     fun unmountDsuUserdataExternal(slot: String) {
         viewModelScope.launch {
-            privilegedBackend.unmountDsuUserdataExternal(slot)
-                .onSuccess {
-                    emitMessage(appContext.getString(R.string.msg_operation_done))
-                    refreshToolsData()
-                    refreshAll()
-                }
-                .onFailure { emitError(it) }
+            try {
+                privilegedBackend.unmountDsuUserdataExternal(slot)
+                    .onSuccess {
+                        emitMessage(appContext.getString(R.string.msg_operation_done))
+                        refreshToolsData()
+                        refreshAll()
+                    }
+                    .onFailure { emitError(it) }
+            } finally {
+                _uiState.update { it.copy(dsuActionSeq = it.dsuActionSeq + 1L) }
+            }
         }
     }
 
@@ -2359,21 +2765,25 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun compressItems(paths: List<String>, zipName: String) {
+    fun compressItemsWithOptions(
+        paths: List<String>,
+        archiveName: String,
+        options: CompressOptions,
+    ) {
         if (paths.isEmpty()) return
-        val trimmed = zipName.trim()
+        val trimmed = archiveName.trim()
         if (trimmed.isEmpty()) return
-        val lower = trimmed.lowercase()
-        if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
-            compressItemsAsTarGz(paths, trimmed)
-            return
+        val expectedSuffix = ".${options.format.extension}"
+        val finalName = if (trimmed.lowercase(Locale.ROOT).endsWith(expectedSuffix.lowercase(Locale.ROOT))) {
+            trimmed
+        } else {
+            "$trimmed$expectedSuffix"
         }
-        val finalName = if (lower.endsWith(".zip")) trimmed else "$trimmed.zip"
         val destDir = _uiState.value.currentPath.ifBlank {
             File(paths.first()).parent ?: "/storage/emulated/0"
         }
-        val destZipFile = File(destDir, finalName)
-        val taskId = "compress_zip_${SystemClock.elapsedRealtime()}"
+        val destArchiveFile = File(destDir, finalName)
+        val taskId = "compress_${options.format.name.lowercase(Locale.ROOT)}_${SystemClock.elapsedRealtime()}"
         val label = appContext.getString(R.string.action_compress)
         activeTaskJob?.cancel()
         activeTaskJob = viewModelScope.launch {
@@ -2390,9 +2800,10 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 ),
             )
             val result = withContext(Dispatchers.IO) {
-                ArchiveEngine.compressToZip(
+                ArchiveEngine.compressWithOptions(
                     sources = paths.map { File(it) },
-                    destZip = destZipFile,
+                    destFile = destArchiveFile,
+                    options = options,
                     isCancelled = { activeTaskCancelled.get() },
                     onProgress = { progress ->
                         updateTaskProgress(progress.copy(label = label, id = taskId))
@@ -2420,22 +2831,292 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun compressItems(paths: List<String>, zipName: String) {
+        val trimmed = zipName.trim()
+        if (paths.isEmpty() || trimmed.isEmpty()) return
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
+            compressItemsAsTarGz(paths, trimmed)
+            return
+        }
+        compressItemsWithOptions(
+            paths = paths,
+            archiveName = trimmed,
+            options = CompressOptions(format = CompressFormat.ZIP),
+        )
+    }
+
     fun compressItemsAsTarGz(paths: List<String>, archiveName: String) {
-        if (paths.isEmpty()) return
         val trimmed = archiveName.trim()
-        if (trimmed.isEmpty()) return
-        val lower = trimmed.lowercase()
-        val finalName = when {
-            lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> trimmed
+        if (paths.isEmpty() || trimmed.isEmpty()) return
+        val lower = trimmed.lowercase(Locale.ROOT)
+        val normalized = when {
+            lower.endsWith(".tar.gz") -> trimmed
+            lower.endsWith(".tgz") -> trimmed.dropLast(4) + ".tar.gz"
             lower.endsWith(".tar") -> "$trimmed.gz"
             else -> "$trimmed.tar.gz"
         }
-        val destDir = _uiState.value.currentPath.ifBlank {
-            File(paths.first()).parent ?: "/storage/emulated/0"
+        compressItemsWithOptions(
+            paths = paths,
+            archiveName = normalized,
+            options = CompressOptions(format = CompressFormat.TAR_GZ),
+        )
+    }
+
+    fun executeCompressRequest(paths: List<String>, request: CompressRequest) {
+        if (paths.isEmpty()) return
+        when (request) {
+            is CompressRequest.Archive -> {
+                compressItemsWithOptions(paths, request.archiveName, request.options)
+            }
+
+            is CompressRequest.Brotli -> {
+                val srcPath = paths.firstOrNull() ?: return
+                val trimmed = request.fileName.trim()
+                if (trimmed.isEmpty()) return
+                val finalName = if (trimmed.lowercase(Locale.ROOT).endsWith(".br")) trimmed else "$trimmed.br"
+                val destDir = _uiState.value.currentPath.ifBlank {
+                    File(srcPath).parent ?: "/storage/emulated/0"
+                }
+                val destFile = File(destDir, finalName)
+                val taskId = "compress_br_${SystemClock.elapsedRealtime()}"
+                val label = appContext.getString(R.string.action_compress)
+                activeTaskJob?.cancel()
+                activeTaskJob = viewModelScope.launch {
+                    _uiState.update { it.copy(selectedPaths = emptySet()) }
+                    beginTask(
+                        taskId = taskId,
+                        initialProgress = OperationProgress(
+                            label = label,
+                            current = 0,
+                            total = 1,
+                            currentFileName = finalName,
+                            cancellable = true,
+                            id = taskId,
+                        ),
+                    )
+                    val result = withContext(Dispatchers.IO) {
+                        val readable = resolveReadablePath(srcPath)
+                        OtaBlockImageEngine.compressBrotli(
+                            srcFile = File(readable),
+                            destFile = destFile,
+                            quality = request.quality,
+                            isCancelled = { activeTaskCancelled.get() },
+                            onProgress = { progress ->
+                                updateTaskProgress(progress.copy(label = label, id = taskId))
+                            },
+                        )
+                    }
+                    if (activeTaskCancelled.get()) {
+                        finishTask(taskId, label, null)
+                        return@launch
+                    }
+                    result.onSuccess { out ->
+                        val msg = appContext.getString(R.string.task_completed_compress, out.name)
+                        finishTask(taskId, label, msg, isError = false)
+                        emitMessage(msg)
+                        refreshAfterMutation()
+                    }.onFailure { err ->
+                        if (err is CancellationException) {
+                            finishTask(taskId, label, null)
+                        } else {
+                            val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                            finishTask(taskId, label, detail, isError = true)
+                            emitError(err)
+                        }
+                    }
+                }
+            }
+
+            is CompressRequest.NewDat -> {
+                val srcPath = paths.firstOrNull() ?: return
+                val baseName = request.baseName.trim()
+                if (baseName.isEmpty()) return
+                val destDir = File(
+                    _uiState.value.currentPath.ifBlank {
+                        File(srcPath).parent ?: "/storage/emulated/0"
+                    },
+                )
+                val primaryOut = if (request.brotli) "$baseName.new.dat.br" else "$baseName.new.dat"
+                val taskId = "compress_newdat_${SystemClock.elapsedRealtime()}"
+                val label = appContext.getString(R.string.task_pack_new_dat)
+                activeTaskJob?.cancel()
+                activeTaskJob = viewModelScope.launch {
+                    _uiState.update { it.copy(selectedPaths = emptySet()) }
+                    beginTask(
+                        taskId = taskId,
+                        initialProgress = OperationProgress(
+                            label = label,
+                            current = 0,
+                            total = if (request.brotli) 2 else 1,
+                            currentFileName = primaryOut,
+                            cancellable = true,
+                            id = taskId,
+                        ),
+                    )
+                    val result = withContext(Dispatchers.IO) {
+                        val readable = resolveReadablePath(srcPath)
+                        OtaBlockImageEngine.compressImgToNewDat(
+                            srcImgFile = File(readable),
+                            destDir = destDir,
+                            outputBaseName = baseName,
+                            brotliCompress = request.brotli,
+                            brotliQuality = request.brotliQuality,
+                            isCancelled = { activeTaskCancelled.get() },
+                            onProgress = { progress ->
+                                updateTaskProgress(progress.copy(label = label, id = taskId))
+                            },
+                        )
+                    }
+                    if (activeTaskCancelled.get()) {
+                        finishTask(taskId, label, null)
+                        return@launch
+                    }
+                    result.onSuccess {
+                        val msg = appContext.getString(R.string.task_completed_compress, primaryOut)
+                        finishTask(taskId, label, msg, isError = false)
+                        emitMessage(msg)
+                        refreshAfterMutation()
+                    }.onFailure { err ->
+                        if (err is CancellationException) {
+                            finishTask(taskId, label, null)
+                        } else {
+                            val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                            finishTask(taskId, label, detail, isError = true)
+                            emitError(err)
+                        }
+                    }
+                }
+            }
+
+            is CompressRequest.Erofs -> {
+                val srcPath = paths.firstOrNull() ?: return
+                val trimmed = request.fileName.trim()
+                if (trimmed.isEmpty()) return
+                val finalName = if (trimmed.lowercase(Locale.ROOT).endsWith(".img")) trimmed else "$trimmed.img"
+                val destDir = _uiState.value.currentPath.ifBlank {
+                    File(srcPath).parent ?: "/storage/emulated/0"
+                }
+                val destFile = File(destDir, finalName)
+                val taskId = "pack_erofs_${SystemClock.elapsedRealtime()}"
+                val label = appContext.getString(R.string.task_pack_erofs)
+                activeTaskJob?.cancel()
+                activeTaskJob = viewModelScope.launch {
+                    _uiState.update { it.copy(selectedPaths = emptySet()) }
+                    beginTask(
+                        taskId = taskId,
+                        initialProgress = OperationProgress(
+                            label = label,
+                            current = 0,
+                            total = 1,
+                            currentFileName = finalName,
+                            cancellable = true,
+                            id = taskId,
+                        ),
+                    )
+                    val result = withContext(Dispatchers.IO) {
+                        FsImagePacker.packDirectoryToErofs(
+                            sourceDir = File(srcPath),
+                            destImg = destFile,
+                            options = request.options,
+                            backend = privilegedBackend,
+                            isCancelled = { activeTaskCancelled.get() },
+                            onProgress = { progress ->
+                                updateTaskProgress(progress.copy(label = label, id = taskId))
+                            },
+                        )
+                    }
+                    if (activeTaskCancelled.get()) {
+                        finishTask(taskId, label, null)
+                        return@launch
+                    }
+                    result.onSuccess { out ->
+                        val msg = appContext.getString(R.string.task_completed_pack_image, out.name)
+                        finishTask(taskId, label, msg, isError = false)
+                        emitMessage(msg)
+                        refreshAfterMutation()
+                    }.onFailure { err ->
+                        if (err is CancellationException) {
+                            finishTask(taskId, label, null)
+                        } else {
+                            val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                            finishTask(taskId, label, detail, isError = true)
+                            emitError(err)
+                        }
+                    }
+                }
+            }
+
+            is CompressRequest.Ext4 -> {
+                val srcPath = paths.firstOrNull() ?: return
+                val trimmed = request.fileName.trim()
+                if (trimmed.isEmpty()) return
+                val expectedExt = if (request.options.convertToSparse) ".simg" else ".img"
+                val finalName = if (trimmed.lowercase(Locale.ROOT).endsWith(expectedExt)) {
+                    trimmed
+                } else {
+                    "$trimmed$expectedExt"
+                }
+                val destDir = _uiState.value.currentPath.ifBlank {
+                    File(srcPath).parent ?: "/storage/emulated/0"
+                }
+                val destFile = File(destDir, finalName)
+                val taskId = "pack_ext4_${SystemClock.elapsedRealtime()}"
+                val label = appContext.getString(R.string.task_pack_ext4)
+                activeTaskJob?.cancel()
+                activeTaskJob = viewModelScope.launch {
+                    _uiState.update { it.copy(selectedPaths = emptySet()) }
+                    beginTask(
+                        taskId = taskId,
+                        initialProgress = OperationProgress(
+                            label = label,
+                            current = 0,
+                            total = if (request.options.convertToSparse) 2 else 1,
+                            currentFileName = finalName,
+                            cancellable = true,
+                            id = taskId,
+                        ),
+                    )
+                    val result = withContext(Dispatchers.IO) {
+                        FsImagePacker.packDirectoryToExt4(
+                            sourceDir = File(srcPath),
+                            destImg = destFile,
+                            options = request.options,
+                            backend = privilegedBackend,
+                            isCancelled = { activeTaskCancelled.get() },
+                            onProgress = { progress ->
+                                updateTaskProgress(progress.copy(label = label, id = taskId))
+                            },
+                        )
+                    }
+                    if (activeTaskCancelled.get()) {
+                        finishTask(taskId, label, null)
+                        return@launch
+                    }
+                    result.onSuccess { out ->
+                        val msg = appContext.getString(R.string.task_completed_pack_image, out.name)
+                        finishTask(taskId, label, msg, isError = false)
+                        emitMessage(msg)
+                        refreshAfterMutation()
+                    }.onFailure { err ->
+                        if (err is CancellationException) {
+                            finishTask(taskId, label, null)
+                        } else {
+                            val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                            finishTask(taskId, label, detail, isError = true)
+                            emitError(err)
+                        }
+                    }
+                }
+            }
         }
-        val destArchiveFile = File(destDir, finalName)
-        val taskId = "compress_targz_${SystemClock.elapsedRealtime()}"
-        val label = appContext.getString(R.string.action_compress)
+    }
+
+    fun decompressOtaOrBrotli(item: FileItem) {
+        val parentDirPath = File(item.path).parent ?: _uiState.value.currentPath
+        if (parentDirPath.isBlank()) return
+        val taskId = "decompress_ota_${SystemClock.elapsedRealtime()}"
+        val label = appContext.getString(R.string.action_extract)
         activeTaskJob?.cancel()
         activeTaskJob = viewModelScope.launch {
             _uiState.update { it.copy(selectedPaths = emptySet()) }
@@ -2444,28 +3125,96 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 initialProgress = OperationProgress(
                     label = label,
                     current = 0,
-                    total = paths.size,
-                    currentFileName = finalName,
+                    total = if (OtaBlockImageEngine.isNewDatBrFile(item.name)) 2 else 1,
+                    currentFileName = item.name,
                     cancellable = true,
                     id = taskId,
                 ),
             )
-            val result = withContext(Dispatchers.IO) {
-                ArchiveEngine.compressToTarGz(
-                    sources = paths.map { File(it) },
-                    destTarGz = destArchiveFile,
-                    isCancelled = { activeTaskCancelled.get() },
-                    onProgress = { progress ->
-                        updateTaskProgress(progress.copy(label = label, id = taskId))
-                    },
-                )
+            val result: Result<File> = withContext(Dispatchers.IO) {
+                val readablePath = resolveReadablePath(item.path)
+                val srcFile = File(readablePath)
+                val destDir = if (SafAccessHelper.isRestrictedAndroidDataPath(parentDirPath) &&
+                    !File(parentDirPath).canWrite()
+                ) {
+                    File(
+                        PrivilegedBackend.defaultDumpDirectory().parentFile ?: File("/storage/emulated/0/Download"),
+                        "AviumExtracted",
+                    ).apply { mkdirs() }
+                } else {
+                    File(parentDirPath).apply { mkdirs() }
+                }
+                val originalFile = File(item.path)
+                val siblingRaw = OtaBlockImageEngine.findSiblingTransferList(originalFile)
+                    ?: OtaBlockImageEngine.findSiblingTransferList(srcFile)
+                val siblingTransferList = siblingRaw?.let { File(resolveReadablePath(it.absolutePath)) }
+
+                when {
+                    OtaBlockImageEngine.isNewDatBrFile(item.name) -> {
+                        OtaBlockImageEngine.decompressNewDatBr(
+                            brFile = srcFile,
+                            destDir = destDir,
+                            transferListOverride = siblingTransferList,
+                            isCancelled = { activeTaskCancelled.get() },
+                            onProgress = { progress ->
+                                updateTaskProgress(progress.copy(label = label, id = taskId))
+                            },
+                        )
+                    }
+
+                    OtaBlockImageEngine.isNewDatFile(item.name) -> {
+                        val prefix = if (item.name.length > ".new.dat".length) {
+                            item.name.dropLast(".new.dat".length)
+                        } else {
+                            item.name
+                        }.ifBlank { "output" }
+                        if (siblingTransferList == null) {
+                            Result.failure(
+                                IllegalStateException(
+                                    appContext.getString(
+                                        R.string.msg_missing_transfer_list,
+                                        "$prefix.transfer.list",
+                                    ),
+                                ),
+                            )
+                        } else {
+                            val destImg = File(destDir, "$prefix.img")
+                            OtaBlockImageEngine.decompressNewDat(
+                                datFile = srcFile,
+                                transferListFile = siblingTransferList,
+                                destImgFile = destImg,
+                                isCancelled = { activeTaskCancelled.get() },
+                                onProgress = { progress ->
+                                    updateTaskProgress(progress.copy(label = label, id = taskId))
+                                },
+                            )
+                        }
+                    }
+
+                    else -> {
+                        val strippedName = if (item.name.lowercase(Locale.ROOT).endsWith(".br") && item.name.length > 3) {
+                            item.name.dropLast(3)
+                        } else {
+                            "${item.name}.out"
+                        }
+                        val destFile = File(destDir, strippedName)
+                        OtaBlockImageEngine.decompressBrotli(
+                            srcFile = srcFile,
+                            destFile = destFile,
+                            isCancelled = { activeTaskCancelled.get() },
+                            onProgress = { progress ->
+                                updateTaskProgress(progress.copy(label = label, id = taskId))
+                            },
+                        )
+                    }
+                }
             }
             if (activeTaskCancelled.get()) {
                 finishTask(taskId, label, null)
                 return@launch
             }
-            result.onSuccess {
-                val msg = appContext.getString(R.string.task_completed_compress, finalName)
+            result.onSuccess { outFile ->
+                val msg = appContext.getString(R.string.task_completed_decompress_file, outFile.name)
                 finishTask(taskId, label, msg, isError = false)
                 emitMessage(msg)
                 refreshAfterMutation()
@@ -2636,10 +3385,14 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     fun isTextEditable(item: FileItem): Boolean = FileRepository.isTextEditable(item)
     fun isZipArchive(item: FileItem): Boolean = FileRepository.isZipArchive(item)
     fun isSupportedArchive(item: FileItem): Boolean = FileRepository.isSupportedArchive(item)
+    fun isOtaOrBrotliFile(item: FileItem): Boolean = FileRepository.isOtaBlockOrBrFile(item)
     fun isApkFile(item: FileItem): Boolean = FileRepository.isApkFile(item)
 
     fun isMountableDiskImage(item: FileItem): Boolean =
-        FileRepository.isMountableImage(item)
+        !item.isDirectory && (
+            FileRepository.isMountableImage(item) ||
+                item.extension.lowercase(Locale.ROOT) in setOf("img", "simg", "iso", "raw")
+            )
 
     fun isImgFile(item: FileItem): Boolean =
         !item.isDirectory && item.extension.lowercase(Locale.ROOT) in setOf("img", "simg")
@@ -2648,7 +3401,7 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         if (item.isDirectory) return false
         if (isImageFile(item) || isVideoFile(item) || isAudioFile(item) ||
             isTextEditable(item) || isSupportedArchive(item) || isApkFile(item) ||
-            isImgFile(item) || isMountableDiskImage(item)
+            isImgFile(item) || isMountableDiskImage(item) || isOtaOrBrotliFile(item)
         ) {
             return false
         }

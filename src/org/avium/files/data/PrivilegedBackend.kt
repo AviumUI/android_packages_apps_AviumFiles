@@ -120,6 +120,7 @@ data class DevicePartitionInfo(
     val sizeBytes: Long,
     val isMapper: Boolean,
     val fsType: String = "",
+    val mountPoint: String = "",
 )
 
 data class ActiveImageMount(
@@ -1160,6 +1161,7 @@ class PrivilegedBackend(private val context: Context) {
                                 sizeBytes = if (p.sizeBytes > 0L) p.sizeBytes else existing?.sizeBytes ?: 0L,
                                 isMapper = isMapper,
                                 fsType = p.fsType.ifBlank { existing?.fsType.orEmpty() },
+                                mountPoint = p.mountPoint.ifBlank { existing?.mountPoint.orEmpty() },
                             )
                         }
                     } else if (rpc.exceptionOrNull() is CancellationException) {
@@ -1213,6 +1215,10 @@ class PrivilegedBackend(private val context: Context) {
                     scan_dir /dev/block/by-name p
                     scan_dir /dev/block/mapper m
                 """.trimIndent()
+                val procMountMap = HashMap<String, ProcMountEntry>()
+                for (m in readProcMountEntries()) {
+                    procMountMap.putIfAbsent(m.device, m)
+                }
                 val res = runRoot(script, timeoutSec = 20L)
                 for (line in res.stdout.lineSequence()) {
                     val parts = line.split('|')
@@ -1230,15 +1236,39 @@ class PrivilegedBackend(private val context: Context) {
                     if (name == "control") continue
                     val key = "${parts[0]}:$name"
                     val existing = resultMap[key]
+                    val pm = procMountMap[realPath] ?: procMountMap[devPath]
                     resultMap[key] = DevicePartitionInfo(
                         name = name,
                         devPath = devPath,
                         realPath = realPath,
                         sizeBytes = if (size > 0L) size else existing?.sizeBytes ?: 0L,
                         isMapper = isMapper,
-                        fsType = existing?.fsType.orEmpty(),
+                        fsType = pm?.fsType?.takeIf { it.isNotBlank() } ?: existing?.fsType.orEmpty(),
+                        mountPoint = pm?.mountPoint?.takeIf { it.isNotBlank() } ?: existing?.mountPoint.orEmpty(),
                     )
                 }
+                }
+            } else if (resultMap.isNotEmpty()) {
+                // Best-effort /proc/mounts enrichment for MountManager-only mode
+                val procMounts = runCatching { File("/proc/mounts").readLines() }.getOrDefault(emptyList())
+                val mountByDev = HashMap<String, Pair<String, String>>()
+                for (line in procMounts) {
+                    val cols = line.split(' ')
+                    if (cols.size >= 3) {
+                        mountByDev.putIfAbsent(cols[0], cols[1].replace("\\040", " ") to cols[2])
+                    }
+                }
+                if (mountByDev.isNotEmpty()) {
+                    for ((k, info) in resultMap.entries.toList()) {
+                        if (info.mountPoint.isNotBlank()) continue
+                        val hit = mountByDev[info.realPath] ?: mountByDev[info.devPath]
+                        if (hit != null) {
+                            resultMap[k] = info.copy(
+                                mountPoint = hit.first,
+                                fsType = info.fsType.ifBlank { hit.second },
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1444,18 +1474,26 @@ class PrivilegedBackend(private val context: Context) {
             val isIso = lowerName.endsWith(".iso") ||
                 effectiveFsTypeHint.equals("iso9660", true) ||
                 effectiveFsTypeHint.equals("udf", true)
+            // Never mount temporary unsparsed/extracted images RW (edits would be silently lost on unmount)
+            val effectiveReadOnly = if (createdUnsparseTempFile != null || effectiveTempFile != null) {
+                true
+            } else {
+                readOnly
+            }
 
             try {
                 if (!isIso && caps.mountManagerAvailable && caps.blockdAvailable) {
-                    val blockdAttempt = mountViaBlockD(
-                        file = mountFile,
-                        displayName = displayName,
-                        offsetBytes = 0L,
-                        sizeLimitBytes = 0L,
-                        readOnly = readOnly,
-                        fsTypeHint = effectiveFsTypeHint,
-                        tempExtractedFile = effectiveTempFile,
-                    )
+                    val blockdAttempt = runCatching {
+                        mountViaBlockD(
+                            file = mountFile,
+                            displayName = displayName,
+                            offsetBytes = 0L,
+                            sizeLimitBytes = 0L,
+                            readOnly = effectiveReadOnly,
+                            fsTypeHint = effectiveFsTypeHint,
+                            tempExtractedFile = effectiveTempFile,
+                        ).getOrThrow()
+                    }
                     if (blockdAttempt.isSuccess) {
                         val mounted = blockdAttempt.getOrThrow()
                         if (createdUnsparseTempFile != null && mounted.sourcePath != filePath) {
@@ -1482,7 +1520,7 @@ class PrivilegedBackend(private val context: Context) {
                     displayName = displayName,
                     offsetBytes = 0L,
                     sizeLimitBytes = 0L,
-                    readOnly = readOnly,
+                    readOnly = effectiveReadOnly,
                     fsTypeHint = effectiveFsTypeHint,
                     isIso = isIso,
                     tempExtractedFile = effectiveTempFile,
@@ -1557,19 +1595,19 @@ class PrivilegedBackend(private val context: Context) {
             val loopDev = if (backingIsBlockDevice) {
                 backingPath
             } else {
-                val loRes = runRoot("losetup -f --show -r ${shellQuote(backingPath)}", timeoutSec = 20L)
-                val dev = loRes.stdout.trim().lineSequence().firstOrNull()?.trim().orEmpty()
-                if (!loRes.isSuccess || !dev.startsWith("/dev/")) {
-                    throw IllegalStateException("losetup failed: ${loRes.combinedOutput}")
-                }
-                dev
+                attachRootLoop(
+                    filePath = backingPath,
+                    offsetBytes = 0L,
+                    sizeLimitBytes = 0L,
+                    readOnly = true,
+                )
             }
 
             val finalTable = dmTableLines.joinToString("\n") { it.replace("__DEV__", loopDev) }
             val createCmd = "printf '%s\\n' ${shellQuote(finalTable)} | dmsetup create ${shellQuote(dmName)} --readonly"
             val dmRes = runRoot(createCmd, timeoutSec = 20L)
             if (!dmRes.isSuccess) {
-                if (!backingIsBlockDevice) runRoot("losetup -d ${shellQuote(loopDev)}", timeoutSec = 10L)
+                if (!backingIsBlockDevice) detachRootLoop(loopDev)
                 throw IllegalStateException("dmsetup create failed: ${dmRes.combinedOutput}")
             }
 
@@ -1583,7 +1621,7 @@ class PrivilegedBackend(private val context: Context) {
             )
             if (mountAttempt.isFailure) {
                 runRoot("dmsetup remove ${shellQuote(dmName)} 2>/dev/null; true", timeoutSec = 10L)
-                if (!backingIsBlockDevice) runRoot("losetup -d ${shellQuote(loopDev)} 2>/dev/null; true", timeoutSec = 10L)
+                if (!backingIsBlockDevice) detachRootLoop(loopDev)
                 throw mountAttempt.exceptionOrNull()!!
             }
 
@@ -1697,6 +1735,187 @@ class PrivilegedBackend(private val context: Context) {
         entry
     }
 
+    private fun lowerStoragePathCandidates(path: String): List<String> {
+        if (path.isBlank()) return emptyList()
+        if (path == "/sdcard") return listOf("/data/media/0")
+        if (path.startsWith("/sdcard/")) return listOf("/data/media/0" + path.substring(7))
+        if (path == "/storage/self/primary") return listOf("/data/media/0")
+        if (path.startsWith("/storage/self/primary/")) {
+            return listOf("/data/media/0" + path.substring("/storage/self/primary".length))
+        }
+        if (path.startsWith("/storage/emulated/")) {
+            val rest = path.substring("/storage/emulated/".length)
+            val slash = rest.indexOf('/')
+            val userId = if (slash < 0) rest else rest.substring(0, slash)
+            if (userId.isNotEmpty() && userId.all { it in '0'..'9' }) {
+                val tail = if (slash < 0) "" else rest.substring(slash)
+                return listOf("/data/media/$userId$tail")
+            }
+        }
+        if (path.startsWith("/storage/")) {
+            val rest = path.substring("/storage/".length)
+            val slash = rest.indexOf('/')
+            val vol = if (slash < 0) rest else rest.substring(0, slash)
+            if (vol.isNotEmpty() && vol != "emulated" && vol != "self") {
+                val tail = if (slash < 0) "" else rest.substring(slash)
+                return listOf(
+                    "/mnt/media_rw/$vol$tail",
+                    "/mnt/pass_through/0/$vol$tail",
+                )
+            }
+        }
+        return emptyList()
+    }
+
+    suspend fun resolveLowerStoragePath(path: String): String {
+        if (!_capabilities.value.hasRoot) return path
+        val candidates = lowerStoragePathCandidates(path)
+        if (candidates.isEmpty()) return path
+        if (ensureRootDaemon()) {
+            for (cand in candidates) {
+                val st = rootDaemonClient.stat(cand).getOrNull()
+                if (st != null && st.exists) return cand
+            }
+            return path
+        }
+        for (cand in candidates) {
+            if (runRoot("[ -e ${shellQuote(cand)} ]", timeoutSec = 5L).isSuccess) {
+                return cand
+            }
+        }
+        return path
+    }
+
+    private suspend fun attachRootLoop(
+        filePath: String,
+        offsetBytes: Long = 0L,
+        sizeLimitBytes: Long = 0L,
+        readOnly: Boolean = true,
+    ): String {
+        var daemonErr: String? = null
+        if (ensureRootDaemon()) {
+            val rpc = rootDaemonClient.attachLoop(
+                filePath = filePath,
+                offsetBytes = offsetBytes,
+                sizeLimitBytes = sizeLimitBytes,
+                readOnly = readOnly,
+            )
+            val ok = rpc.getOrNull()
+            if (ok != null && ok.first.startsWith("/dev/")) {
+                return ok.first
+            }
+            val err = rpc.exceptionOrNull()
+            if (err is CancellationException) throw err
+            daemonErr = err?.message
+        }
+
+        val resolvedPath = resolveLowerStoragePath(filePath)
+        val roFlag = if (readOnly) " -r" else ""
+        val offFlag = if (offsetBytes > 0L) " -o $offsetBytes" else ""
+        val sizeLimitLong = if (sizeLimitBytes > 0L) " --sizelimit $sizeLimitBytes" else ""
+        val sizeLimitShort = if (sizeLimitBytes > 0L) " -S $sizeLimitBytes" else ""
+
+        val script = """
+            real_path=${shellQuote(resolvedPath)}
+            case "${'$'}real_path" in
+              /sdcard)
+                [ -e "/data/media/0" ] && real_path="/data/media/0"
+                ;;
+              /sdcard/*)
+                cand="/data/media/0/${'$'}{real_path#/sdcard/}"
+                [ -e "${'$'}cand" ] && real_path="${'$'}cand"
+                ;;
+              /storage/self/primary)
+                [ -e "/data/media/0" ] && real_path="/data/media/0"
+                ;;
+              /storage/self/primary/*)
+                cand="/data/media/0/${'$'}{real_path#/storage/self/primary/}"
+                [ -e "${'$'}cand" ] && real_path="${'$'}cand"
+                ;;
+              /storage/emulated/*)
+                rest="${'$'}{real_path#/storage/emulated/}"
+                uid="${'$'}{rest%%/*}"
+                if [ "${'$'}rest" = "${'$'}uid" ]; then
+                  cand="/data/media/${'$'}uid"
+                else
+                  cand="/data/media/${'$'}uid/${'$'}{rest#*/}"
+                fi
+                [ -e "${'$'}cand" ] && real_path="${'$'}cand"
+                ;;
+              /storage/*)
+                rest="${'$'}{real_path#/storage/}"
+                vol="${'$'}{rest%%/*}"
+                if [ -n "${'$'}vol" ] && [ "${'$'}vol" != "emulated" ] && [ "${'$'}vol" != "self" ]; then
+                  if [ "${'$'}rest" = "${'$'}vol" ]; then
+                    tail=""
+                  else
+                    tail="/${'$'}{rest#*/}"
+                  fi
+                  if [ -e "/mnt/media_rw/${'$'}vol${'$'}tail" ]; then
+                    real_path="/mnt/media_rw/${'$'}vol${'$'}tail"
+                  elif [ -e "/mnt/pass_through/0/${'$'}vol${'$'}tail" ]; then
+                    real_path="/mnt/pass_through/0/${'$'}vol${'$'}tail"
+                  fi
+                fi
+                ;;
+            esac
+            out=$(losetup -f --show$roFlag$offFlag$sizeLimitLong "${'$'}real_path" 2>&1)
+            rc=${'$'}?
+            if [ ${'$'}rc -eq 0 ]; then
+              printf '%s\n' "${'$'}out"
+              exit 0
+            fi
+            if [ -n ${shellQuote(sizeLimitShort)} ]; then
+              out2=$(losetup -f --show$roFlag$offFlag$sizeLimitShort "${'$'}real_path" 2>&1)
+              if [ ${'$'}? -eq 0 ]; then
+                printf '%s\n' "${'$'}out2"
+                exit 0
+              fi
+            fi
+            dev=$(losetup -f 2>/dev/null | head -n 1 | tr -d '\r\n' || true)
+            if [ -n "${'$'}dev" ]; then
+              if losetup$roFlag$offFlag$sizeLimitLong "${'$'}dev" "${'$'}real_path" >/dev/null 2>&1; then
+                printf '%s\n' "${'$'}dev"
+                exit 0
+              fi
+              if [ -n ${shellQuote(sizeLimitShort)} ] && losetup$roFlag$offFlag$sizeLimitShort "${'$'}dev" "${'$'}real_path" >/dev/null 2>&1; then
+                printf '%s\n' "${'$'}dev"
+                exit 0
+              fi
+            fi
+            printf '%s\n' "${'$'}out" >&2
+            exit 1
+        """.trimIndent()
+
+        val loRes = runRoot(script, timeoutSec = 20L)
+        val loopDev = loRes.stdout.trim().lineSequence().firstOrNull()?.trim().orEmpty()
+        if (!loRes.isSuccess || !loopDev.startsWith("/dev/")) {
+            val detail = buildString {
+                append("losetup failed for ")
+                append(filePath)
+                if (!daemonErr.isNullOrBlank()) {
+                    append(" [rootd: ").append(daemonErr).append(']')
+                }
+                val shellOut = loRes.combinedOutput.trim()
+                if (shellOut.isNotBlank()) {
+                    append(": ").append(shellOut)
+                }
+            }
+            throw IllegalStateException(detail)
+        }
+        return loopDev
+    }
+
+    private suspend fun detachRootLoop(loopDev: String) {
+        if (loopDev.isBlank() || !loopDev.startsWith("/dev/")) return
+        if (ensureRootDaemon()) {
+            val rpc = rootDaemonClient.detachLoop(loopDev)
+            if (rpc.isSuccess) return
+            if (rpc.exceptionOrNull() is CancellationException) throw rpc.exceptionOrNull()!!
+        }
+        runRoot("losetup -d ${shellQuote(loopDev)} 2>/dev/null || true", timeoutSec = 10L)
+    }
+
     private suspend fun mountViaRootLoop(
         filePath: String,
         displayName: String,
@@ -1711,25 +1930,17 @@ class PrivilegedBackend(private val context: Context) {
         val id = UUID.randomUUID().toString().take(8)
         val mountPoint = "$MOUNT_BASE_DIR/${safeName}_$id"
 
-        val loArgs = buildString {
-            append("losetup -f --show")
-            if (readOnly) append(" -r")
-            if (offsetBytes > 0L) append(" -o $offsetBytes")
-            if (sizeLimitBytes > 0L) append(" --sizelimit $sizeLimitBytes")
-            append(' ').append(shellQuote(filePath))
-        }
-        val loRes = runRoot(loArgs, timeoutSec = 20L)
-        val loopDev = loRes.stdout.trim().lineSequence().firstOrNull()?.trim().orEmpty()
-        if (!loRes.isSuccess || !loopDev.startsWith("/dev/")) {
-            throw IllegalStateException("losetup failed: ${loRes.combinedOutput}")
-        }
+        val loopDev = attachRootLoop(
+            filePath = filePath,
+            offsetBytes = offsetBytes,
+            sizeLimitBytes = sizeLimitBytes,
+            readOnly = readOnly,
+        )
 
         val mountRes = mountBlockDeviceAt(loopDev, mountPoint, readOnly, fsTypeHint, isIso)
         if (mountRes.isFailure) {
-            runRoot(
-                "losetup -d ${shellQuote(loopDev)} 2>/dev/null; rmdir ${shellQuote(mountPoint)} 2>/dev/null; true",
-                timeoutSec = 10L,
-            )
+            detachRootLoop(loopDev)
+            runRoot("rmdir ${shellQuote(mountPoint)} 2>/dev/null || true", timeoutSec = 5L)
             throw mountRes.exceptionOrNull()!!
         }
 
@@ -1772,12 +1983,28 @@ class PrivilegedBackend(private val context: Context) {
         val candSpace = candidates.joinToString(" ")
         val roFlag = if (readOnly) "ro" else "rw"
 
-        // Single batched root script: mkdir + blkid + ext4 ro,noload + f2fs ro,norecovery + candidate fallbacks
+        val isExplicitHint = cleanHint.isNotEmpty()
+        val isIsoFlag = if (isIso) "1" else "0"
+        val explicitHintFlag = if (isExplicitHint) "1" else "0"
+
+        // Single batched root script: verified mkdir + /proc/filesystems ISO check + umask=0000 for FAT/exFAT/NTFS + strict hint handling
         val script = """
-            mkdir -p $qBase $qMnt && chmod 0755 $qBase
             DEV=$qDev
             MNT=$qMnt
+            if ! mkdir -p $qBase "${'$'}MNT" 2>&1; then
+              printf '__AVIUM_MOUNT_ERR__:Failed to create mount point %s\n' "${'$'}MNT"
+              exit 1
+            fi
+            chmod 0755 $qBase 2>/dev/null || true
+            if [ "$isIsoFlag" = "1" ]; then
+              if ! grep -Eq '(^|[[:space:]])(iso9660|udf)$' /proc/filesystems 2>/dev/null; then
+                printf '__AVIUM_MOUNT_ERR__:Kernel does not support iso9660/udf mount; use '\''Open as Archive'\'' to browse ISO directly\n'
+                rmdir "${'$'}MNT" 2>/dev/null || true
+                exit 1
+              fi
+            fi
             DET=${shellQuote(cleanHint)}
+            EXPLICIT=$explicitHintFlag
             if [ -z "${'$'}DET" ]; then
               DET=$(blkid -s TYPE -o value "${'$'}DEV" 2>/dev/null | head -n 1 | tr 'A-Z' 'a-z' | tr -d ' \t\r\n' || true)
             fi
@@ -1791,8 +2018,15 @@ class PrivilegedBackend(private val context: Context) {
                 erofs|iso9660|udf|squashfs) opts="ro" ;;
               esac
               if [ "${'$'}fs" = "ntfs" ] || [ "${'$'}fs" = "ntfs3" ]; then
-                out=$(mount -t ntfs3 -o "${'$'}opts" "${'$'}DEV" "${'$'}MNT" 2>&1 || mount -t ntfs -o "${'$'}opts" "${'$'}DEV" "${'$'}MNT" 2>&1 || mount.ntfs -o "${'$'}opts" "${'$'}DEV" "${'$'}MNT" 2>&1)
+                out=$(mount -t ntfs3 -o "${'$'}opts,umask=0000" "${'$'}DEV" "${'$'}MNT" 2>&1 || mount -t ntfs3 -o "${'$'}opts" "${'$'}DEV" "${'$'}MNT" 2>&1 || mount -t ntfs -o "${'$'}opts,umask=0000" "${'$'}DEV" "${'$'}MNT" 2>&1 || mount -t ntfs -o "${'$'}opts" "${'$'}DEV" "${'$'}MNT" 2>&1 || mount.ntfs -o "${'$'}opts,umask=0000" "${'$'}DEV" "${'$'}MNT" 2>&1 || mount.ntfs -o "${'$'}opts" "${'$'}DEV" "${'$'}MNT" 2>&1)
                 rc=${'$'}?
+              elif [ "${'$'}fs" = "vfat" ] || [ "${'$'}fs" = "exfat" ] || [ "${'$'}fs" = "msdos" ]; then
+                out=$(mount -t "${'$'}fs" -o "${'$'}opts,umask=0000" "${'$'}DEV" "${'$'}MNT" 2>&1)
+                rc=${'$'}?
+                if [ ${'$'}rc -ne 0 ]; then
+                  out=$(mount -t "${'$'}fs" -o "${'$'}opts" "${'$'}DEV" "${'$'}MNT" 2>&1)
+                  rc=${'$'}?
+                fi
               elif [ "${'$'}opts" = "ro" ] && { [ "${'$'}fs" = "ext4" ] || [ "${'$'}fs" = "ext3" ]; }; then
                 out=$(mount -t "${'$'}fs" -o ro,noload "${'$'}DEV" "${'$'}MNT" 2>&1)
                 rc=${'$'}?
@@ -1827,6 +2061,12 @@ class PrivilegedBackend(private val context: Context) {
               fi
               return 1
             }
+            if [ "${'$'}EXPLICIT" = "1" ]; then
+              try_fs "${'$'}DET" "${'$'}ROFLAG" && exit 0
+              printf '__AVIUM_MOUNT_ERR__:%s\n' "${'$'}FIRST_ERR"
+              rmdir "${'$'}MNT" 2>/dev/null || true
+              exit 1
+            fi
             if [ -n "${'$'}DET" ]; then
               try_fs "${'$'}DET" "${'$'}ROFLAG" && exit 0
             fi
@@ -1840,9 +2080,9 @@ class PrivilegedBackend(private val context: Context) {
               exit 0
             fi
             printf '__AVIUM_MOUNT_ERR__:%s\n' "${'$'}{FIRST_ERR:-${'$'}out}"
+            rmdir "${'$'}MNT" 2>/dev/null || true
             exit 1
         """.trimIndent()
-
         val res = runRoot(script, timeoutSec = 30L)
         for (line in res.stdout.lineSequence()) {
             if (line.startsWith("__AVIUM_MOUNT_OK__:")) {
@@ -2304,6 +2544,13 @@ class PrivilegedBackend(private val context: Context) {
                 mount.assetId?.let { aid ->
                     runCatching { svc.deleteAsset(aid) }
                 }
+            } else if (mount.backend == "MountManager-DSU-Userdata") {
+                val svc = ensureMountManager() ?: throw IllegalStateException("MountManagerService unavailable")
+                val spec = mount.sourcePath.removePrefix("dsu://")
+                val slot = spec.substringBefore('/', "")
+                if (slot.isNotBlank()) {
+                    runCatching { svc.unmountDsuUserdataExternal(slot) }
+                }
             } else if (mount.backend == "MountManager-DSU") {
                 val svc = ensureMountManager() ?: throw IllegalStateException("MountManagerService unavailable")
                 val spec = mount.sourcePath.removePrefix("dsu://")
@@ -2319,13 +2566,13 @@ class PrivilegedBackend(private val context: Context) {
                     if (!mount.dmName.isNullOrBlank()) {
                         append("dmsetup remove ${shellQuote(mount.dmName)} 2>/dev/null || true; ")
                     }
-                    if (mount.loopDev.startsWith("/dev/")) {
-                        append("losetup -d ${shellQuote(mount.loopDev)} 2>/dev/null || true; ")
-                    }
                     append("rmdir $qMnt 2>/dev/null || true")
                 }
                 runRoot(cmds, timeoutSec = 20L)
-                if (mount.backend == "Root-DSU") {
+                if (mount.loopDev.startsWith("/dev/")) {
+                    detachRootLoop(mount.loopDev)
+                }
+                if (mount.backend == "Root-DSU" || mount.backend == "Root-DSU-Userdata") {
                     rootDsuMountMap.entries.removeIf { it.value == mount.mountPoint }
                     if (mount.loopDev.startsWith("/dev/")) {
                         rootDsuLoopMap.entries.removeIf { it.value == mount.loopDev }
@@ -2350,8 +2597,35 @@ class PrivilegedBackend(private val context: Context) {
     // 4. DSU Partition Management
     // =========================================================================
 
+    private data class ProcMountEntry(
+        val device: String,
+        val mountPoint: String,
+        val fsType: String,
+        val readOnly: Boolean,
+    )
+
     private fun dsuKey(slot: String, partitionName: String): String =
         "${slot.ifBlank { "gsi" }}/$partitionName"
+
+    private fun isUserdataPartitionName(name: String): Boolean {
+        val lower = name.trim().lowercase(Locale.ROOT)
+        return lower == "userdata" || lower == "userdata_gsi" || lower.startsWith("userdata_")
+    }
+
+    private fun normalizeLoopDevVariants(devPath: String): List<String> {
+        if (devPath.isBlank()) return emptyList()
+        return when {
+            devPath.startsWith("/dev/block/loop") -> {
+                val base = devPath.substringAfterLast('/')
+                listOf(devPath, "/dev/$base")
+            }
+            devPath.startsWith("/dev/loop") -> {
+                val base = devPath.substringAfterLast('/')
+                listOf(devPath, "/dev/block/$base")
+            }
+            else -> listOf(devPath)
+        }
+    }
 
     private suspend fun isBlockDevPresentRoot(devPath: String): Boolean {
         if (devPath.isBlank() || !devPath.startsWith("/dev/")) return false
@@ -2363,6 +2637,16 @@ class PrivilegedBackend(private val context: Context) {
         return res.isSuccess
     }
 
+    private suspend fun isDsuDeviceAttachedRoot(devPath: String): Boolean {
+        if (!isBlockDevPresentRoot(devPath)) return false
+        val base = devPath.substringAfterLast('/')
+        if (base.startsWith("loop")) {
+            val backing = readSmallRootText("/sys/block/$base/loop/backing_file")
+            return backing.isNotBlank()
+        }
+        return true
+    }
+
     private suspend fun readSmallRootText(path: String): String {
         if (ensureRootDaemon()) {
             val res = rootDaemonClient.readFile(path, 0L, 256).getOrNull()
@@ -2371,7 +2655,7 @@ class PrivilegedBackend(private val context: Context) {
         return runRoot("cat ${shellQuote(path)} 2>/dev/null || true", timeoutSec = 5L).stdout.trim()
     }
 
-    private suspend fun readProcMountsMap(): Map<String, String> {
+    private suspend fun readProcMountEntries(): List<ProcMountEntry> {
         val text = if (ensureRootDaemon()) {
             rootDaemonClient.readFile("/proc/mounts", 0L, 256 * 1024).getOrNull()
                 ?.let { String(it.data, Charsets.UTF_8) }
@@ -2379,17 +2663,121 @@ class PrivilegedBackend(private val context: Context) {
         } else {
             runRoot("cat /proc/mounts 2>/dev/null || true", timeoutSec = 5L).stdout
         }
-        val map = HashMap<String, String>()
+        val entries = ArrayList<ProcMountEntry>(64)
         for (line in text.lineSequence()) {
-            val sp1 = line.indexOf(' ')
-            if (sp1 <= 0) continue
-            val sp2 = line.indexOf(' ', sp1 + 1)
-            if (sp2 <= sp1 + 1) continue
-            val dev = line.substring(0, sp1)
-            val mnt = line.substring(sp1 + 1, sp2)
-            map.putIfAbsent(dev, mnt)
+            val parts = line.split(' ')
+            if (parts.size < 4) continue
+            val dev = parts[0]
+            val mnt = parts[1].replace("\\040", " ")
+            val fs = parts[2]
+            val opts = parts[3].split(',')
+            val ro = opts.any { it == "ro" }
+            if (dev.isNotBlank() && mnt.isNotBlank()) {
+                entries.add(ProcMountEntry(device = dev, mountPoint = mnt, fsType = fs, readOnly = ro))
+            }
+        }
+        return entries
+    }
+
+    private suspend fun scanAttachedLoopBackingsRoot(): Map<String, String> {
+        val map = HashMap<String, String>()
+        if (ensureRootDaemon()) {
+            val entries = rootDaemonClient.listDir("/sys/block", includeHidden = false).getOrNull()
+            if (entries != null) {
+                for (e in entries) {
+                    if (!e.name.startsWith("loop")) continue
+                    val backing = readSmallRootText("/sys/block/${e.name}/loop/backing_file")
+                    if (backing.isBlank()) continue
+                    val devBlock = "/dev/block/${e.name}"
+                    val devPlain = "/dev/${e.name}"
+                    val dev = when {
+                        rootDaemonClient.stat(devBlock).getOrNull()?.let { it.exists && it.isBlockDev } == true -> devBlock
+                        rootDaemonClient.stat(devPlain).getOrNull()?.let { it.exists && it.isBlockDev } == true -> devPlain
+                        else -> devBlock
+                    }
+                    map.putIfAbsent(backing, dev)
+                }
+                return map
+            }
+        }
+        val script = """
+            for bf in /sys/block/loop*/loop/backing_file; do
+              [ -r "${'$'}bf" ] || continue
+              b=$(cat "${'$'}bf" 2>/dev/null | head -n 1 | tr -d '\r\n' || true)
+              [ -n "${'$'}b" ] || continue
+              rest="${'$'}{bf#/sys/block/}"
+              lname="${'$'}{rest%%/*}"
+              if [ -b "/dev/block/${'$'}lname" ]; then
+                printf '%s|%s\n' "${'$'}b" "/dev/block/${'$'}lname"
+              else
+                printf '%s|%s\n' "${'$'}b" "/dev/${'$'}lname"
+              fi
+            done
+        """.trimIndent()
+        val res = runRoot(script, timeoutSec = 8L)
+        for (line in res.stdout.lineSequence()) {
+            val sep = line.lastIndexOf('|')
+            if (sep <= 0 || sep >= line.length - 1) continue
+            val backing = line.substring(0, sep).trim()
+            val dev = line.substring(sep + 1).trim()
+            if (backing.isNotBlank() && dev.startsWith("/dev/")) {
+                map.putIfAbsent(backing, dev)
+            }
         }
         return map
+    }
+
+    private suspend fun probeBlockSizeRoot(devPath: String): Long {
+        if (devPath.isBlank()) return 0L
+        val base = devPath.substringAfterLast('/')
+        if (base.isNotBlank()) {
+            val sectors = readSmallRootText("/sys/class/block/$base/size").toLongOrNull() ?: 0L
+            if (sectors > 0L) return sectors * 512L
+        }
+        val out = runRoot("blockdev --getsize64 ${shellQuote(devPath)} 2>/dev/null || echo 0", timeoutSec = 5L)
+            .stdout.trim().lineSequence().firstOrNull()?.trim().orEmpty()
+        return out.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+    }
+
+    private suspend fun probeBlockFsTypeRoot(devPath: String): String {
+        if (devPath.isBlank()) return ""
+        val header = readHeaderBytes(devPath, directlyReadable = false, maxBytes = 65_536)
+        if (header != null && header.isNotEmpty()) {
+            val fromMagic = detectFsFromMagicBytes(header)
+            if (fromMagic.isNotBlank()) return fromMagic
+        }
+        return runRoot("blkid -s TYPE -o value ${shellQuote(devPath)} 2>/dev/null | head -n 1 || true", timeoutSec = 8L)
+            .stdout.trim().lineSequence().firstOrNull().orEmpty().trim().lowercase(Locale.ROOT)
+    }
+
+    private fun syncDsuActiveMountIfMissing(
+        id: String,
+        sourcePath: String,
+        displayName: String,
+        mountPoint: String,
+        loopDev: String,
+        fsType: String,
+        readOnly: Boolean,
+        backend: String,
+        tempExtractedFile: String? = null,
+    ) {
+        if (mountPoint.isBlank()) return
+        val current = _activeMounts.value
+        if (current.any { it.mountPoint == mountPoint || it.id == id }) return
+        registerActiveMount(
+            ActiveImageMount(
+                id = id,
+                sourcePath = sourcePath,
+                displayName = displayName,
+                mountPoint = mountPoint,
+                loopDev = loopDev,
+                dmName = null,
+                fsType = fsType.ifBlank { "auto" },
+                readOnly = readOnly,
+                backend = backend,
+                tempExtractedFile = tempExtractedFile,
+            ),
+        )
     }
 
     suspend fun listDsuSlots(): Result<List<DsuSlotUi>> = withContext(Dispatchers.IO) {
@@ -2400,28 +2788,58 @@ class PrivilegedBackend(private val context: Context) {
                     val svc = ensureMountManager() ?: return@runCatching null
                     val slots = svc.listDsuSlots()?.toList().orEmpty()
                     slots.map { s ->
+                        val slotName = s.slot.orEmpty()
+                        val parts = s.partitions?.map { p ->
+                            val partName = p.name.orEmpty()
+                            val partMnt = p.mountPath.orEmpty()
+                            if (partMnt.isNotBlank()) {
+                                syncDsuActiveMountIfMissing(
+                                    id = "dsu_${sanitizeMountName(slotName)}_${sanitizeMountName(partName)}",
+                                    sourcePath = "dsu://$slotName/$partName",
+                                    displayName = "DSU $slotName 路 $partName",
+                                    mountPoint = partMnt,
+                                    loopDev = p.blockDevice.orEmpty(),
+                                    fsType = p.fsType.orEmpty().ifBlank { "auto" },
+                                    readOnly = p.readOnly,
+                                    backend = "MountManager-DSU",
+                                )
+                            }
+                            DsuPartitionUi(
+                                slot = p.slot.orEmpty().ifBlank { slotName },
+                                name = partName,
+                                mapped = p.mapped,
+                                blockDevice = p.blockDevice.orEmpty(),
+                                verityDevice = p.verityDevice.orEmpty(),
+                                mountPath = partMnt,
+                                fsType = p.fsType.orEmpty(),
+                                sizeBytes = p.sizeBytes,
+                                readOnly = p.readOnly,
+                                hasAvbHashtree = p.hasAvbHashtree,
+                                inUseByRunningDsu = p.inUseByRunningDsu,
+                            )
+                        }.orEmpty()
+                        val extMounted = s.userdataExternalMounted
+                        val extPath = s.userdataExternalPath.orEmpty()
+                        if (extMounted && extPath.isNotBlank()) {
+                            syncDsuActiveMountIfMissing(
+                                id = "dsu_userdata_${sanitizeMountName(slotName)}",
+                                sourcePath = "dsu://$slotName/userdata_gsi",
+                                displayName = "DSU $slotName 路 userdata",
+                                mountPoint = extPath,
+                                loopDev = "",
+                                fsType = "fbe",
+                                readOnly = true,
+                                backend = "MountManager-DSU-Userdata",
+                            )
+                        }
                         DsuSlotUi(
-                            slot = s.slot.orEmpty(),
+                            slot = slotName,
                             active = s.active,
                             running = s.running,
                             enabled = s.enabled,
-                            partitions = s.partitions?.map { p ->
-                                DsuPartitionUi(
-                                    slot = p.slot.orEmpty(),
-                                    name = p.name.orEmpty(),
-                                    mapped = p.mapped,
-                                    blockDevice = p.blockDevice.orEmpty(),
-                                    verityDevice = p.verityDevice.orEmpty(),
-                                    mountPath = p.mountPath.orEmpty(),
-                                    fsType = p.fsType.orEmpty(),
-                                    sizeBytes = p.sizeBytes,
-                                    readOnly = p.readOnly,
-                                    hasAvbHashtree = p.hasAvbHashtree,
-                                    inUseByRunningDsu = p.inUseByRunningDsu,
-                                )
-                            }.orEmpty(),
-                            userdataExternalMounted = s.userdataExternalMounted,
-                            userdataExternalPath = s.userdataExternalPath.orEmpty(),
+                            partitions = parts,
+                            userdataExternalMounted = extMounted,
+                            userdataExternalPath = extPath,
                             isRootFallback = false,
                         )
                     }
@@ -2435,6 +2853,42 @@ class PrivilegedBackend(private val context: Context) {
             }
 
             if (caps.hasRoot) {
+                val procMounts = readProcMountEntries()
+                val mountByDev = HashMap<String, ProcMountEntry>(procMounts.size * 2)
+                val mountByPoint = HashMap<String, ProcMountEntry>(procMounts.size)
+                for (m in procMounts) {
+                    mountByPoint.putIfAbsent(m.mountPoint, m)
+                    for (variant in normalizeLoopDevVariants(m.device)) {
+                        mountByDev.putIfAbsent(variant, m)
+                    }
+                }
+                val loopByBacking = scanAttachedLoopBackingsRoot()
+
+                suspend fun resolveMountedEntry(
+                    slot: String,
+                    partName: String,
+                    devCandidates: List<String>,
+                    hintMountPath: String,
+                ): ProcMountEntry? {
+                    if (hintMountPath.isNotBlank()) {
+                        mountByPoint[hintMountPath]?.let { return it }
+                    }
+                    for (dev in devCandidates) {
+                        for (v in normalizeLoopDevVariants(dev)) {
+                            mountByDev[v]?.let { return it }
+                        }
+                    }
+                    val slotMnt = "$MOUNT_BASE_DIR/dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partName)}"
+                    mountByPoint[slotMnt]?.let { return it }
+                    val legacyMnt = "$MOUNT_BASE_DIR/dsu_${sanitizeMountName(partName)}"
+                    mountByPoint[legacyMnt]?.let { return it }
+                    val tracked = rootDsuMountMap[dsuKey(slot, partName)].orEmpty()
+                    if (tracked.isNotBlank()) {
+                        mountByPoint[tracked]?.let { return it }
+                    }
+                    return null
+                }
+
                 // Path A: Persistent root daemon fast discovery
                 if (ensureRootDaemon()) {
                     val rpc = rootDaemonClient.listDsu()
@@ -2442,7 +2896,6 @@ class PrivilegedBackend(private val context: Context) {
                     if (daemonDsu != null && daemonDsu.isNotEmpty()) {
                         val activeSlot = readSmallRootText("/metadata/gsi/dsu/active")
                         val bootedSlot = readSmallRootText("/metadata/gsi/dsu/booted")
-                        val mountByDev = readProcMountsMap()
                         val bySlot = LinkedHashMap<String, LinkedHashMap<String, DsuPartitionUi>>()
 
                         for (d in daemonDsu) {
@@ -2466,9 +2919,39 @@ class PrivilegedBackend(private val context: Context) {
                             if (isBlockDev) {
                                 val devPath = d.devicePath.ifBlank { "/dev/block/mapper/$partName" }
                                 val realDev = d.realPath.ifBlank { devPath }
-                                val mnt = d.mountPoint
-                                    .ifBlank { mountByDev[realDev] ?: mountByDev[devPath] ?: rootDsuMountMap[key].orEmpty() }
-                                if (mnt.isNotBlank()) rootDsuMountMap[key] = mnt
+                                val mountEntry = resolveMountedEntry(
+                                    slot = slot,
+                                    partName = partName,
+                                    devCandidates = listOf(realDev, devPath),
+                                    hintMountPath = d.mountPoint,
+                                )
+                                val mnt = mountEntry?.mountPoint.orEmpty()
+                                if (mnt.isNotBlank()) {
+                                    rootDsuMountMap[key] = mnt
+                                } else {
+                                    rootDsuMountMap.remove(key)
+                                }
+                                val resolvedSize = when {
+                                    d.sizeBytes > 0L -> d.sizeBytes
+                                    existing != null && existing.sizeBytes > 0L -> existing.sizeBytes
+                                    else -> probeBlockSizeRoot(realDev)
+                                }
+                                val resolvedFs = (mountEntry?.fsType?.takeIf { it.isNotBlank() }
+                                    ?: d.fsType.ifBlank { existing?.fsType.orEmpty() })
+                                    .ifBlank { probeBlockFsTypeRoot(realDev) }
+                                val isRo = mountEntry?.readOnly ?: d.readOnly
+                                if (mnt.isNotBlank() && mnt != "/") {
+                                    syncDsuActiveMountIfMissing(
+                                        id = "dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partName)}",
+                                        sourcePath = devPath,
+                                        displayName = "DSU $slot 路 $partName",
+                                        mountPoint = mnt,
+                                        loopDev = if (devPath.contains("loop")) devPath else "",
+                                        fsType = resolvedFs,
+                                        readOnly = isRo,
+                                        backend = "Root-DSU",
+                                    )
+                                }
                                 slotMap[partName] = DsuPartitionUi(
                                     slot = slot,
                                     name = partName,
@@ -2476,9 +2959,9 @@ class PrivilegedBackend(private val context: Context) {
                                     blockDevice = devPath,
                                     verityDevice = "",
                                     mountPath = mnt,
-                                    fsType = d.fsType.ifBlank { existing?.fsType.orEmpty() },
-                                    sizeBytes = if (d.sizeBytes > 0L) d.sizeBytes else existing?.sizeBytes ?: 0L,
-                                    readOnly = d.readOnly,
+                                    fsType = resolvedFs,
+                                    sizeBytes = resolvedSize,
+                                    readOnly = isRo,
                                     hasAvbHashtree = false,
                                     inUseByRunningDsu = slot.isNotBlank() && slot == bootedSlot && mnt == "/",
                                 )
@@ -2488,33 +2971,73 @@ class PrivilegedBackend(private val context: Context) {
                                 if (backingPath.isNotBlank()) {
                                     rootDsuBackingMap[key] = backingPath
                                 }
-                                // Keep mapped block device entry if already discovered for this partition
                                 if (existing != null && existing.mapped) continue
 
-                                val trackedLoop = rootDsuLoopMap[key]?.takeIf { isBlockDevPresentRoot(it) }
-                                if (trackedLoop == null) {
+                                val trackedFromMap = rootDsuLoopMap[key]?.takeIf { isDsuDeviceAttachedRoot(it) }
+                                val trackedFromSys = trackedFromMap
+                                    ?: loopByBacking[backingPath]
+                                    ?: loopByBacking[d.realPath]
+                                    ?: rootDsuTempRawMap[key]?.let { loopByBacking[it] }
+                                val trackedLoop = trackedFromSys?.takeIf { isDsuDeviceAttachedRoot(it) }
+                                if (trackedLoop != null) {
+                                    rootDsuLoopMap[key] = trackedLoop
+                                } else {
                                     rootDsuLoopMap.remove(key)
                                 }
-                                val mnt = if (trackedLoop != null) {
-                                    mountByDev[trackedLoop] ?: rootDsuMountMap[key].orEmpty()
-                                } else {
-                                    d.mountPoint
+
+                                val mountEntry = resolveMountedEntry(
+                                    slot = slot,
+                                    partName = partName,
+                                    devCandidates = listOfNotNull(trackedLoop),
+                                    hintMountPath = d.mountPoint,
+                                )
+                                val mnt = mountEntry?.mountPoint.orEmpty()
+                                val effectiveLoop = trackedLoop
+                                    ?: mountEntry?.device?.takeIf { it.startsWith("/dev/") && isDsuDeviceAttachedRoot(it) }
+                                if (effectiveLoop != null) {
+                                    rootDsuLoopMap[key] = effectiveLoop
                                 }
                                 if (mnt.isNotBlank()) {
                                     rootDsuMountMap[key] = mnt
                                 } else {
                                     rootDsuMountMap.remove(key)
                                 }
+
+                                var resolvedSize = d.sizeBytes.coerceAtLeast(0L)
+                                if (effectiveLoop != null && (resolvedSize <= 0L || rootDsuTempRawMap.containsKey(key))) {
+                                    val probedSz = probeBlockSizeRoot(effectiveLoop)
+                                    if (probedSz > 0L) resolvedSize = probedSz
+                                }
+                                var resolvedFs = mountEntry?.fsType?.takeIf { it.isNotBlank() }
+                                    ?: d.fsType
+                                if (effectiveLoop != null && resolvedFs.isBlank()) {
+                                    resolvedFs = probeBlockFsTypeRoot(effectiveLoop)
+                                }
+                                val isRo = mountEntry?.readOnly ?: d.readOnly
+                                if (mnt.isNotBlank()) {
+                                    syncDsuActiveMountIfMissing(
+                                        id = "dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partName)}",
+                                        sourcePath = backingPath.ifBlank { effectiveLoop.orEmpty() },
+                                        displayName = "DSU $slot 路 $partName",
+                                        mountPoint = mnt,
+                                        loopDev = effectiveLoop?.takeIf { it.contains("loop") }.orEmpty(),
+                                        fsType = resolvedFs,
+                                        readOnly = isRo,
+                                        backend = "Root-DSU",
+                                        tempExtractedFile = rootDsuTempRawMap[key],
+                                    )
+                                }
+
                                 slotMap[partName] = DsuPartitionUi(
                                     slot = slot,
                                     name = partName,
-                                    mapped = trackedLoop != null,
-                                    blockDevice = trackedLoop.orEmpty(),
+                                    mapped = effectiveLoop != null,
+                                    blockDevice = effectiveLoop.orEmpty(),
                                     verityDevice = "",
                                     mountPath = mnt,
-                                    fsType = d.fsType,
-                                    sizeBytes = d.sizeBytes.coerceAtLeast(0L),
-                                    readOnly = d.readOnly,
+                                    fsType = resolvedFs,
+                                    sizeBytes = resolvedSize,
+                                    readOnly = isRo,
                                     hasAvbHashtree = false,
                                     inUseByRunningDsu = false,
                                 )
@@ -2524,14 +3047,17 @@ class PrivilegedBackend(private val context: Context) {
                         if (bySlot.isNotEmpty()) {
                             return@runCatching bySlot.entries.map { (slotName, partMap) ->
                                 val parts = partMap.values.sortedBy { it.name.lowercase(Locale.ROOT) }
+                                val mountedUserdata = parts.firstOrNull {
+                                    isUserdataPartitionName(it.name) && it.mountPath.isNotBlank()
+                                }
                                 DsuSlotUi(
                                     slot = slotName,
                                     active = slotName == activeSlot || (activeSlot.isBlank() && bySlot.size == 1),
                                     running = slotName.isNotBlank() && slotName == bootedSlot,
                                     enabled = true,
                                     partitions = parts,
-                                    userdataExternalMounted = false,
-                                    userdataExternalPath = "",
+                                    userdataExternalMounted = mountedUserdata != null,
+                                    userdataExternalPath = mountedUserdata?.mountPath.orEmpty(),
                                     isRootFallback = true,
                                 )
                             }
@@ -2582,8 +3108,6 @@ class PrivilegedBackend(private val context: Context) {
                         printf 'S|%s\n' "${'$'}{mdir##*/}"
                       done
                     fi
-                    echo '__AVIUM_MOUNTS__'
-                    cat /proc/mounts 2>/dev/null || true
                 """.trimIndent()
                 val res = runRoot(script, timeoutSec = 15L)
 
@@ -2591,24 +3115,8 @@ class PrivilegedBackend(private val context: Context) {
                 var bootedSlot = ""
                 val mappedRows = ArrayList<Array<String>>()
                 val fileRows = ArrayList<Array<String>>()
-                val mountByDev = HashMap<String, String>()
-                var inMounts = false
 
                 for (line in res.stdout.lineSequence()) {
-                    if (line == "__AVIUM_MOUNTS__") {
-                        inMounts = true
-                        continue
-                    }
-                    if (inMounts) {
-                        val sp1 = line.indexOf(' ')
-                        if (sp1 <= 0) continue
-                        val sp2 = line.indexOf(' ', sp1 + 1)
-                        if (sp2 <= sp1 + 1) continue
-                        val dev = line.substring(0, sp1)
-                        val mnt = line.substring(sp1 + 1, sp2)
-                        mountByDev.putIfAbsent(dev, mnt)
-                        continue
-                    }
                     when {
                         line.startsWith("META|") -> {
                             val cols = line.split('|')
@@ -2649,8 +3157,33 @@ class PrivilegedBackend(private val context: Context) {
                     val size = parseRawSize(row[3])
                     val fs = row[4].trim()
                     val key = dsuKey(defaultSlot, name)
-                    val mnt = mountByDev[realDev] ?: mountByDev[blockDev] ?: rootDsuMountMap[key].orEmpty()
-                    if (mnt.isNotBlank()) rootDsuMountMap[key] = mnt
+                    val mountEntry = resolveMountedEntry(
+                        slot = defaultSlot,
+                        partName = name,
+                        devCandidates = listOf(realDev, blockDev),
+                        hintMountPath = "",
+                    )
+                    val mnt = mountEntry?.mountPoint.orEmpty()
+                    if (mnt.isNotBlank()) {
+                        rootDsuMountMap[key] = mnt
+                    } else {
+                        rootDsuMountMap.remove(key)
+                    }
+                    val resolvedFs = (mountEntry?.fsType?.takeIf { it.isNotBlank() } ?: fs)
+                        .ifBlank { probeBlockFsTypeRoot(realDev) }
+                    val isRo = mountEntry?.readOnly ?: true
+                    if (mnt.isNotBlank() && mnt != "/") {
+                        syncDsuActiveMountIfMissing(
+                            id = "dsu_${sanitizeMountName(defaultSlot)}_${sanitizeMountName(name)}",
+                            sourcePath = blockDev,
+                            displayName = "DSU $defaultSlot 路 $name",
+                            mountPoint = mnt,
+                            loopDev = if (blockDev.contains("loop")) blockDev else "",
+                            fsType = resolvedFs,
+                            readOnly = isRo,
+                            backend = "Root-DSU",
+                        )
+                    }
                     val slotMap = bySlot.getOrPut(defaultSlot) { LinkedHashMap() }
                     slotMap[name] = DsuPartitionUi(
                         slot = defaultSlot,
@@ -2659,9 +3192,9 @@ class PrivilegedBackend(private val context: Context) {
                         blockDevice = blockDev,
                         verityDevice = "",
                         mountPath = mnt,
-                        fsType = fs,
-                        sizeBytes = size,
-                        readOnly = true,
+                        fsType = resolvedFs,
+                        sizeBytes = if (size > 0L) size else probeBlockSizeRoot(realDev),
+                        readOnly = isRo,
                         hasAvbHashtree = false,
                         inUseByRunningDsu = defaultSlot == bootedSlot && mnt == "/",
                     )
@@ -2669,9 +3202,14 @@ class PrivilegedBackend(private val context: Context) {
 
                 for (row in fileRows) {
                     val slot = row[0].ifBlank { "dsu" }
-                    val partName = row[1]
+                    val rawName = row[1]
+                    val partName = if (rawName.endsWith(".img") && rawName.length > 4) {
+                        rawName.removeSuffix(".img")
+                    } else {
+                        rawName
+                    }
                     val backingPath = row[2]
-                    val size = parseRawSize(row[3])
+                    var size = parseRawSize(row[3])
                     if (partName.isBlank()) continue
                     val key = dsuKey(slot, partName)
                     rootDsuBackingMap[key] = backingPath
@@ -2679,44 +3217,81 @@ class PrivilegedBackend(private val context: Context) {
                     val existing = slotMap[partName]
                     if (existing != null && existing.mapped) continue
 
-                    val trackedLoop = rootDsuLoopMap[key]?.takeIf { isBlockDevPresentRoot(it) }
-                    if (trackedLoop == null) {
+                    val trackedFromMap = rootDsuLoopMap[key]?.takeIf { isDsuDeviceAttachedRoot(it) }
+                    val trackedFromSys = trackedFromMap
+                        ?: loopByBacking[backingPath]
+                        ?: rootDsuTempRawMap[key]?.let { loopByBacking[it] }
+                    val trackedLoop = trackedFromSys?.takeIf { isDsuDeviceAttachedRoot(it) }
+                    if (trackedLoop != null) {
+                        rootDsuLoopMap[key] = trackedLoop
+                    } else {
                         rootDsuLoopMap.remove(key)
                     }
-                    val mnt = if (trackedLoop != null) {
-                        mountByDev[trackedLoop] ?: rootDsuMountMap[key].orEmpty()
-                    } else {
-                        ""
+                    val mountEntry = resolveMountedEntry(
+                        slot = slot,
+                        partName = partName,
+                        devCandidates = listOfNotNull(trackedLoop),
+                        hintMountPath = "",
+                    )
+                    val mnt = mountEntry?.mountPoint.orEmpty()
+                    val effectiveLoop = trackedLoop
+                        ?: mountEntry?.device?.takeIf { it.startsWith("/dev/") && isDsuDeviceAttachedRoot(it) }
+                    if (effectiveLoop != null) {
+                        rootDsuLoopMap[key] = effectiveLoop
                     }
                     if (mnt.isNotBlank()) {
                         rootDsuMountMap[key] = mnt
                     } else {
                         rootDsuMountMap.remove(key)
                     }
+                    if (effectiveLoop != null && (size <= 0L || rootDsuTempRawMap.containsKey(key))) {
+                        val probedSz = probeBlockSizeRoot(effectiveLoop)
+                        if (probedSz > 0L) size = probedSz
+                    }
+                    val resolvedFs = mountEntry?.fsType?.takeIf { it.isNotBlank() }
+                        ?: if (effectiveLoop != null) probeBlockFsTypeRoot(effectiveLoop) else ""
+                    val isRo = mountEntry?.readOnly ?: true
+                    if (mnt.isNotBlank()) {
+                        syncDsuActiveMountIfMissing(
+                            id = "dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partName)}",
+                            sourcePath = backingPath,
+                            displayName = "DSU $slot 路 $partName",
+                            mountPoint = mnt,
+                            loopDev = effectiveLoop?.takeIf { it.contains("loop") }.orEmpty(),
+                            fsType = resolvedFs,
+                            readOnly = isRo,
+                            backend = "Root-DSU",
+                            tempExtractedFile = rootDsuTempRawMap[key],
+                        )
+                    }
                     slotMap[partName] = DsuPartitionUi(
                         slot = slot,
                         name = partName,
-                        mapped = trackedLoop != null,
-                        blockDevice = trackedLoop.orEmpty(),
+                        mapped = effectiveLoop != null,
+                        blockDevice = effectiveLoop.orEmpty(),
                         verityDevice = "",
                         mountPath = mnt,
-                        fsType = "",
+                        fsType = resolvedFs,
                         sizeBytes = size,
-                        readOnly = true,
+                        readOnly = isRo,
                         hasAvbHashtree = false,
                         inUseByRunningDsu = false,
                     )
                 }
 
                 return@runCatching bySlot.entries.map { (slotName, partMap) ->
+                    val parts = partMap.values.sortedBy { it.name.lowercase(Locale.ROOT) }
+                    val mountedUserdata = parts.firstOrNull {
+                        isUserdataPartitionName(it.name) && it.mountPath.isNotBlank()
+                    }
                     DsuSlotUi(
                         slot = slotName,
                         active = slotName == activeSlot || (activeSlot.isBlank() && bySlot.size == 1),
                         running = slotName.isNotBlank() && slotName == bootedSlot,
                         enabled = true,
-                        partitions = partMap.values.sortedBy { it.name.lowercase(Locale.ROOT) },
-                        userdataExternalMounted = false,
-                        userdataExternalPath = "",
+                        partitions = parts,
+                        userdataExternalMounted = mountedUserdata != null,
+                        userdataExternalPath = mountedUserdata?.mountPath.orEmpty(),
                         isRootFallback = true,
                     )
                 }
@@ -2769,7 +3344,7 @@ class PrivilegedBackend(private val context: Context) {
     ): String {
         val key = dsuKey(slot, partitionName)
         rootDsuLoopMap[key]?.let { existing ->
-            if (isBlockDevPresentRoot(existing)) return existing
+            if (isDsuDeviceAttachedRoot(existing)) return existing
             rootDsuLoopMap.remove(key)
         }
 
@@ -2841,13 +3416,17 @@ class PrivilegedBackend(private val context: Context) {
             }
         }
 
-        // 4. Attach loop device
-        val roFlag = if (readOnly) " -r" else ""
-        val loRes = runRoot("losetup -f --show$roFlag ${shellQuote(loopSource)}", timeoutSec = 20L)
-        val loopDev = loRes.stdout.trim().lineSequence().firstOrNull()?.trim().orEmpty()
-        if (!loRes.isSuccess || !loopDev.startsWith("/dev/")) {
+        // 4. Attach loop device via native rootd ioctl (with lower-FS + losetup fallback)
+        val loopDev = try {
+            attachRootLoop(
+                filePath = loopSource,
+                offsetBytes = 0L,
+                sizeLimitBytes = 0L,
+                readOnly = readOnly,
+            )
+        } catch (t: Throwable) {
             createdRawTemp?.let { deleteTempFileBestEffort(it.absolutePath) }
-            throw IllegalStateException("losetup failed for DSU $slot/$partitionName: ${loRes.combinedOutput}")
+            throw t
         }
 
         rootDsuLoopMap[key] = loopDev
@@ -2859,10 +3438,13 @@ class PrivilegedBackend(private val context: Context) {
 
     private fun removeDsuFromActiveMounts(slot: String, partitionName: String, mountPath: String) {
         val id = "dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partitionName)}"
+        val userdataId = "dsu_userdata_${sanitizeMountName(slot)}"
+        val isUserdata = isUserdataPartitionName(partitionName)
         val legacyMnt = "$MOUNT_BASE_DIR/dsu_${sanitizeMountName(partitionName)}"
         val slotMnt = "$MOUNT_BASE_DIR/dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partitionName)}"
         _activeMounts.value = _activeMounts.value.filterNot { m ->
             m.id == id ||
+                (isUserdata && m.id == userdataId) ||
                 (mountPath.isNotBlank() && m.mountPoint == mountPath) ||
                 m.mountPoint == slotMnt ||
                 m.mountPoint == legacyMnt
@@ -2931,12 +3513,12 @@ class PrivilegedBackend(private val context: Context) {
                             val qm = shellQuote(m)
                             append("(umount $qm 2>/dev/null || umount -f $qm 2>/dev/null || umount -l $qm 2>/dev/null || true); rmdir $qm 2>/dev/null || true; ")
                         }
-                        if (!loopDev.isNullOrBlank() && loopDev.contains("loop")) {
-                            append("losetup -d ${shellQuote(loopDev)} 2>/dev/null || true; ")
-                        }
                         append("true")
                     }
                     runRoot(cmds, timeoutSec = 20L)
+                    if (!loopDev.isNullOrBlank() && loopDev.contains("loop")) {
+                        detachRootLoop(loopDev)
+                    }
                     rootDsuTempRawMap.remove(key)?.let { tmp ->
                         deleteTempFileBestEffort(tmp)
                     }
@@ -2983,7 +3565,7 @@ class PrivilegedBackend(private val context: Context) {
                                 ActiveImageMount(
                                     id = "dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partitionName)}",
                                     sourcePath = "dsu://$slot/$partitionName",
-                                    displayName = "DSU $slot/$partitionName",
+                                    displayName = "DSU $slot 路 $partitionName",
                                     mountPoint = mntPath,
                                     loopDev = "",
                                     dmName = null,
@@ -3004,19 +3586,39 @@ class PrivilegedBackend(private val context: Context) {
                 val key = dsuKey(slot, partitionName)
                 val dev = mapDsuPartitionRoot(slot, partitionName, readOnly)
                 val mnt = "$MOUNT_BASE_DIR/dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partitionName)}"
-                val mountedFs = mountBlockDeviceAt(
+                val mountAttempt = mountBlockDeviceAt(
                     blockDev = dev,
                     mountPoint = mnt,
                     readOnly = readOnly,
                     fsTypeHint = fsType,
                     isIso = false,
-                ).getOrThrow()
+                )
+                if (mountAttempt.isFailure) {
+                    val err = mountAttempt.exceptionOrNull()!!
+                    if (isUserdataPartitionName(partitionName)) {
+                        val probedFs = probeBlockFsTypeRoot(dev)
+                        val msg = (err.message ?: err.toString()).lowercase(Locale.ROOT)
+                        val looksEncrypted = (probedFs != "ext4" && probedFs != "f2fs") ||
+                            msg.contains("invalid argument") ||
+                            msg.contains("einval") ||
+                            msg.contains("wrong fs") ||
+                            msg.contains("bad superblock") ||
+                            msg.contains("mount failed")
+                        if (looksEncrypted) {
+                            throw IllegalStateException(
+                                "DSU userdata_gsi is FBE/metadata encrypted; open AviumMountManager or use system-signed AviumFiles to decrypt & mount as external storage",
+                            )
+                        }
+                    }
+                    throw err
+                }
+                val mountedFs = mountAttempt.getOrThrow()
                 rootDsuMountMap[key] = mnt
                 registerActiveMount(
                     ActiveImageMount(
                         id = "dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partitionName)}",
                         sourcePath = rootDsuBackingMap[key] ?: dev,
-                        displayName = "DSU $slot/$partitionName",
+                        displayName = "DSU $slot 路 $partitionName",
                         mountPoint = mnt,
                         loopDev = if (dev.contains("loop")) dev else "",
                         dmName = null,
@@ -3080,15 +3682,101 @@ class PrivilegedBackend(private val context: Context) {
         readOnly: Boolean = true,
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val svc = ensureMountManager() ?: throw IllegalStateException("MountManagerService unavailable")
-            svc.mountDsuUserdataAsExternal(slot, userId, secret, readOnly).orEmpty()
+            val svc = ensureMountManager()
+            if (svc != null) {
+                val path = svc.mountDsuUserdataAsExternal(slot, userId, secret, readOnly).orEmpty()
+                if (path.isNotBlank()) {
+                    registerActiveMount(
+                        ActiveImageMount(
+                            id = "dsu_userdata_${sanitizeMountName(slot)}",
+                            sourcePath = "dsu://$slot/userdata_gsi",
+                            displayName = "DSU $slot 路 userdata",
+                            mountPoint = path,
+                            loopDev = "",
+                            dmName = null,
+                            fsType = "fbe",
+                            readOnly = readOnly,
+                            backend = "MountManager-DSU-Userdata",
+                        ),
+                    )
+                }
+                return@runCatching path
+            }
+
+            // Standalone / Root fallback: if userdata_gsi is unencrypted ext4/f2fs, mount directly!
+            val caps = _capabilities.value
+            if (caps.hasRoot) {
+                val partName = when {
+                    findDsuBackingImageRoot(slot, "userdata_gsi") != null -> "userdata_gsi"
+                    isBlockDevPresentRoot("/dev/block/mapper/userdata_gsi") -> "userdata_gsi"
+                    findDsuBackingImageRoot(slot, "userdata") != null -> "userdata"
+                    else -> null
+                }
+                if (partName != null) {
+                    val dev = runCatching { mapDsuPartitionRoot(slot, partName, readOnly) }.getOrNull()
+                    if (!dev.isNullOrBlank()) {
+                        val probedFs = probeBlockFsTypeRoot(dev)
+                        if (probedFs == "ext4" || probedFs == "f2fs") {
+                            val mnt = "$MOUNT_BASE_DIR/dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partName)}"
+                            val directMount = mountBlockDeviceAt(
+                                blockDev = dev,
+                                mountPoint = mnt,
+                                readOnly = readOnly,
+                                fsTypeHint = probedFs,
+                                isIso = false,
+                            )
+                            if (directMount.isSuccess) {
+                                val mountedFs = directMount.getOrThrow()
+                                val key = dsuKey(slot, partName)
+                                rootDsuMountMap[key] = mnt
+                                registerActiveMount(
+                                    ActiveImageMount(
+                                        id = "dsu_userdata_${sanitizeMountName(slot)}",
+                                        sourcePath = rootDsuBackingMap[key] ?: dev,
+                                        displayName = "DSU $slot 路 userdata",
+                                        mountPoint = mnt,
+                                        loopDev = if (dev.contains("loop")) dev else "",
+                                        dmName = null,
+                                        fsType = mountedFs,
+                                        readOnly = readOnly,
+                                        backend = "Root-DSU-Userdata",
+                                        tempExtractedFile = rootDsuTempRawMap[key],
+                                    ),
+                                )
+                                return@runCatching mnt
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!isMountManagerInstalled()) {
+                throw IllegalStateException(
+                    "AviumMountManager ($MM_PACKAGE) is not installed; decrypting FBE/metadata-encrypted DSU userdata requires AviumMountManager",
+                )
+            }
+            throw IllegalStateException(
+                "Cannot bind AviumMountManager ($MM_PACKAGE) 鈥?standalone APK lacks platform signature; open AviumMountManager or use system-signed AviumFiles to decrypt & mount encrypted DSU userdata",
+            )
         }
     }
 
     suspend fun unmountDsuUserdataExternal(slot: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val svc = ensureMountManager() ?: throw IllegalStateException("MountManagerService unavailable")
-            svc.unmountDsuUserdataExternal(slot)
+            val userdataId = "dsu_userdata_${sanitizeMountName(slot)}"
+            val svc = ensureMountManager()
+            if (svc != null) {
+                svc.unmountDsuUserdataExternal(slot)
+                _activeMounts.value = _activeMounts.value.filterNot { it.id == userdataId }
+                return@runCatching
+            }
+            if (_capabilities.value.hasRoot) {
+                runCatching { unmountDsuPartition(slot, "userdata_gsi") }
+                runCatching { unmountDsuPartition(slot, "userdata") }
+                _activeMounts.value = _activeMounts.value.filterNot { it.id == userdataId }
+                return@runCatching
+            }
+            throw IllegalStateException("MountManagerService unavailable")
         }
     }
 
@@ -3396,7 +4084,7 @@ class PrivilegedBackend(private val context: Context) {
             }
 
             var loopDev: String? = null
-            val workDev = if (isBlockDev) {
+            val workTarget = if (isBlockDev) {
                 val mountCheck = runRoot(
                     "real=$(readlink -f ${shellQuote(cleanTarget)} 2>/dev/null || echo ${shellQuote(cleanTarget)}); " +
                         "grep -E \"^(${'$'}real|${cleanTarget}) \" /proc/mounts 2>/dev/null || true",
@@ -3415,20 +4103,14 @@ class PrivilegedBackend(private val context: Context) {
                 }
                 cleanTarget
             } else {
-                val roFlag = if (mode == FsRepairMode.CHECK_ONLY) "-r" else ""
-                val loRes = runRoot("losetup -f --show $roFlag ${shellQuote(cleanTarget)}", timeoutSec = 20L)
-                val dev = loRes.stdout.trim().lineSequence().firstOrNull()?.trim().orEmpty()
-                if (!loRes.isSuccess || !dev.startsWith("/dev/")) {
-                    throw IllegalStateException("Failed to attach loop device: ${loRes.combinedOutput}")
-                }
-                loopDev = dev
-                dev
+                // Check raw .img directly (resolved to lower-FS path to bypass FUSE) without losetup
+                resolveLowerStoragePath(cleanTarget)
             }
 
             try {
-                val qDev = shellQuote(workDev)
+                val qInitial = shellQuote(workTarget)
                 var resolvedFs = if (fsType.isBlank() || fsType.equals("auto", true)) {
-                    runRoot("blkid -s TYPE -o value $qDev 2>/dev/null || true", timeoutSec = 10L)
+                    runRoot("blkid -s TYPE -o value $qInitial 2>/dev/null || true", timeoutSec = 10L)
                         .stdout.trim().lineSequence().firstOrNull().orEmpty().trim().lowercase(Locale.ROOT)
                 } else {
                     fsType.lowercase(Locale.ROOT)
@@ -3438,7 +4120,7 @@ class PrivilegedBackend(private val context: Context) {
                     val targetFile = File(cleanTarget)
                     val directRead = !isBlockDev && targetFile.exists() && targetFile.isFile && targetFile.canRead()
                     val headerBytes = readHeaderBytes(
-                        filePath = if (directRead) cleanTarget else workDev,
+                        filePath = if (directRead) cleanTarget else workTarget,
                         directlyReadable = directRead,
                         maxBytes = 4096,
                     )
@@ -3450,109 +4132,130 @@ class PrivilegedBackend(private val context: Context) {
                     throw IllegalStateException("Unable to detect filesystem type on $cleanTarget; please select FS type manually")
                 }
 
-                val fsckScript = when (resolvedFs) {
-                    "ext4", "ext3", "ext2" -> {
-                        val flags = when (mode) {
-                            FsRepairMode.CHECK_ONLY -> "-n -f"
-                            FsRepairMode.AUTO_REPAIR -> "-p -f"
-                            FsRepairMode.DEEP_REPAIR -> "-y -f"
+                fun buildFsckScript(fs: String, target: String): String {
+                    val qDev = shellQuote(target)
+                    return when (fs) {
+                        "ext4", "ext3", "ext2" -> {
+                            val flags = when (mode) {
+                                FsRepairMode.CHECK_ONLY -> "-n -f"
+                                FsRepairMode.AUTO_REPAIR -> "-p -f"
+                                FsRepairMode.DEEP_REPAIR -> "-y -f"
+                            }
+                            """
+                                if command -v e2fsck >/dev/null 2>&1; then
+                                  e2fsck $flags $qDev 2>&1
+                                elif command -v fsck.ext4 >/dev/null 2>&1; then
+                                  fsck.ext4 $flags $qDev 2>&1
+                                else
+                                  echo '__AVIUM_MISSING_TOOL__'
+                                  exit 127
+                                fi
+                            """.trimIndent()
                         }
-                        """
-                            if command -v e2fsck >/dev/null 2>&1; then
-                              e2fsck $flags $qDev 2>&1
-                            elif command -v fsck.ext4 >/dev/null 2>&1; then
-                              fsck.ext4 $flags $qDev 2>&1
-                            else
-                              echo '__AVIUM_MISSING_TOOL__'
-                              exit 127
-                            fi
-                        """.trimIndent()
-                    }
-                    "f2fs" -> {
-                        val flags = when (mode) {
-                            FsRepairMode.CHECK_ONLY -> "--dry-run"
-                            FsRepairMode.AUTO_REPAIR -> "-p"
-                            FsRepairMode.DEEP_REPAIR -> "-f -a"
+                        "f2fs" -> {
+                            val flags = when (mode) {
+                                FsRepairMode.CHECK_ONLY -> "--dry-run"
+                                FsRepairMode.AUTO_REPAIR -> "-p"
+                                FsRepairMode.DEEP_REPAIR -> "-f -a"
+                            }
+                            """
+                                if command -v fsck.f2fs >/dev/null 2>&1; then
+                                  fsck.f2fs $flags $qDev 2>&1
+                                else
+                                  echo '__AVIUM_MISSING_TOOL__'
+                                  exit 127
+                                fi
+                            """.trimIndent()
                         }
-                        """
-                            if command -v fsck.f2fs >/dev/null 2>&1; then
-                              fsck.f2fs $flags $qDev 2>&1
-                            else
-                              echo '__AVIUM_MISSING_TOOL__'
-                              exit 127
-                            fi
-                        """.trimIndent()
-                    }
-                    "exfat" -> {
-                        val flags = when (mode) {
-                            FsRepairMode.CHECK_ONLY -> "-n"
-                            FsRepairMode.AUTO_REPAIR -> "-p"
-                            FsRepairMode.DEEP_REPAIR -> "-y"
+                        "exfat" -> {
+                            val flags = when (mode) {
+                                FsRepairMode.CHECK_ONLY -> "-n"
+                                FsRepairMode.AUTO_REPAIR -> "-p"
+                                FsRepairMode.DEEP_REPAIR -> "-y"
+                            }
+                            """
+                                if command -v fsck.exfat >/dev/null 2>&1; then
+                                  fsck.exfat $flags $qDev 2>&1
+                                elif command -v exfatfsck >/dev/null 2>&1; then
+                                  exfatfsck $flags $qDev 2>&1
+                                else
+                                  echo '__AVIUM_MISSING_TOOL__'
+                                  exit 127
+                                fi
+                            """.trimIndent()
                         }
-                        """
-                            if command -v fsck.exfat >/dev/null 2>&1; then
-                              fsck.exfat $flags $qDev 2>&1
-                            elif command -v exfatfsck >/dev/null 2>&1; then
-                              exfatfsck $flags $qDev 2>&1
-                            else
-                              echo '__AVIUM_MISSING_TOOL__'
-                              exit 127
-                            fi
-                        """.trimIndent()
-                    }
-                    "vfat", "fat", "fat32", "fat16", "msdos" -> {
-                        val flags = when (mode) {
-                            FsRepairMode.CHECK_ONLY -> "-n"
-                            FsRepairMode.AUTO_REPAIR -> "-p"
-                            FsRepairMode.DEEP_REPAIR -> "-y"
+                        "vfat", "fat", "fat32", "fat16", "msdos" -> {
+                            val flags = when (mode) {
+                                FsRepairMode.CHECK_ONLY -> "-n"
+                                FsRepairMode.AUTO_REPAIR -> "-p"
+                                FsRepairMode.DEEP_REPAIR -> "-y"
+                            }
+                            """
+                                if command -v fsck_msdos >/dev/null 2>&1; then
+                                  fsck_msdos $flags $qDev 2>&1
+                                elif command -v fsck.vfat >/dev/null 2>&1; then
+                                  fsck.vfat $flags $qDev 2>&1
+                                elif command -v dosfsck >/dev/null 2>&1; then
+                                  dosfsck $flags $qDev 2>&1
+                                else
+                                  echo '__AVIUM_MISSING_TOOL__'
+                                  exit 127
+                                fi
+                            """.trimIndent()
                         }
-                        """
-                            if command -v fsck_msdos >/dev/null 2>&1; then
-                              fsck_msdos $flags $qDev 2>&1
-                            elif command -v fsck.vfat >/dev/null 2>&1; then
-                              fsck.vfat $flags $qDev 2>&1
-                            elif command -v dosfsck >/dev/null 2>&1; then
-                              dosfsck $flags $qDev 2>&1
+                        "ntfs", "ntfs3" -> when (mode) {
+                            FsRepairMode.CHECK_ONLY -> """
+                                if command -v fsck.ntfs >/dev/null 2>&1; then
+                                  fsck.ntfs -n $qDev 2>&1
+                                elif command -v ntfsfix >/dev/null 2>&1; then
+                                  ntfsfix -n $qDev 2>&1
+                                else
+                                  echo '__AVIUM_MISSING_TOOL__'
+                                  exit 127
+                                fi
+                            """.trimIndent()
+                            FsRepairMode.AUTO_REPAIR, FsRepairMode.DEEP_REPAIR -> """
+                                if command -v fsck.ntfs >/dev/null 2>&1; then
+                                  fsck.ntfs -d $qDev 2>&1
+                                elif command -v ntfsfix >/dev/null 2>&1; then
+                                  ntfsfix $qDev 2>&1
+                                else
+                                  echo '__AVIUM_MISSING_TOOL__'
+                                  exit 127
+                                fi
+                            """.trimIndent()
+                        }
+                        "erofs" -> """
+                            if command -v fsck.erofs >/dev/null 2>&1; then
+                              fsck.erofs $qDev 2>&1
                             else
                               echo '__AVIUM_MISSING_TOOL__'
                               exit 127
                             fi
                         """.trimIndent()
+                        else -> throw IllegalArgumentException("Unsupported filesystem for check/repair: $fs")
                     }
-                    "ntfs", "ntfs3" -> when (mode) {
-                        FsRepairMode.CHECK_ONLY -> """
-                            if command -v fsck.ntfs >/dev/null 2>&1; then
-                              fsck.ntfs -n $qDev 2>&1
-                            elif command -v ntfsfix >/dev/null 2>&1; then
-                              ntfsfix -n $qDev 2>&1
-                            else
-                              echo '__AVIUM_MISSING_TOOL__'
-                              exit 127
-                            fi
-                        """.trimIndent()
-                        FsRepairMode.AUTO_REPAIR, FsRepairMode.DEEP_REPAIR -> """
-                            if command -v fsck.ntfs >/dev/null 2>&1; then
-                              fsck.ntfs -d $qDev 2>&1
-                            elif command -v ntfsfix >/dev/null 2>&1; then
-                              ntfsfix $qDev 2>&1
-                            else
-                              echo '__AVIUM_MISSING_TOOL__'
-                              exit 127
-                            fi
-                        """.trimIndent()
-                    }
-                    "erofs" -> """
-                        if command -v fsck.erofs >/dev/null 2>&1; then
-                          fsck.erofs $qDev 2>&1
-                        else
-                          echo '__AVIUM_MISSING_TOOL__'
-                          exit 127
-                        fi
-                    """.trimIndent()
-                    else -> throw IllegalArgumentException("Unsupported filesystem for check/repair: $resolvedFs")
                 }
 
-                val res = runRoot(fsckScript, timeoutSec = 300L)
+                var res = runRoot(buildFsckScript(resolvedFs, workTarget), timeoutSec = 300L)
+                if (!isBlockDev && res.exitCode != 0 && !(res.exitCode == 127 && res.stdout.contains("__AVIUM_MISSING_TOOL__"))) {
+                    val outLower = res.combinedOutput.lowercase(Locale.ROOT)
+                    val needsBlockDev = outLower.contains("not a block special") ||
+                        outLower.contains("not a block device") ||
+                        outLower.contains("block special device") ||
+                        outLower.contains("is not a block") ||
+                        outLower.contains("enotblk")
+                    if (needsBlockDev) {
+                        val dev = attachRootLoop(
+                            filePath = workTarget,
+                            offsetBytes = 0L,
+                            sizeLimitBytes = 0L,
+                            readOnly = (mode == FsRepairMode.CHECK_ONLY),
+                        )
+                        loopDev = dev
+                        res = runRoot(buildFsckScript(resolvedFs, dev), timeoutSec = 300L)
+                    }
+                }
                 if (res.exitCode == 127 && res.stdout.contains("__AVIUM_MISSING_TOOL__")) {
                     return@runCatching FsRepairResult(
                         exitCode = 127,
@@ -3571,7 +4274,7 @@ class PrivilegedBackend(private val context: Context) {
                 )
             } finally {
                 loopDev?.let { dev ->
-                    runRoot("losetup -d ${shellQuote(dev)} 2>/dev/null || true", timeoutSec = 10L)
+                    detachRootLoop(dev)
                 }
             }
         }
@@ -3711,7 +4414,7 @@ class PrivilegedBackend(private val context: Context) {
         private const val MM_SERVICE_CLASS = "org.avium.mountmanager.MountManagerService"
         private const val FILE_PROVIDER_AUTHORITY = "org.avium.files.fileprovider"
         private const val BLOCKD_BIN_PATH = "/system_ext/bin/avium_blockd"
-        const val MOUNT_BASE_DIR = "/mnt/avium_files"
+        const val MOUNT_BASE_DIR = "/data/local/tmp/avium_mounts"
 
         private const val SPARSE_HEADER_MAGIC = 0xED26FF3A.toInt()
         private const val SPARSE_CHUNK_RAW = 0xCAC1

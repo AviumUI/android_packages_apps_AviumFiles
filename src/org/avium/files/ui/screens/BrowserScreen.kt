@@ -42,17 +42,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -94,15 +90,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.navigationBarsPadding
 import org.avium.files.R
 import org.avium.files.data.ArchiveBrowseSession
+import org.avium.files.data.DsuSlotUi
 import org.avium.files.data.FileItem
 import org.avium.files.data.SafAccessHelper
-import org.avium.files.data.SortField
 import org.avium.files.data.StorageVolumeItem
 import org.avium.files.data.ViewMode
 import org.avium.files.data.VolumeKind
 import org.avium.files.ui.FilesUiState
 import org.avium.files.ui.components.ClipboardBanner
-import org.avium.files.ui.components.CompactVolumeChip
 import org.avium.files.ui.components.ExpressiveBreadcrumbBar
 import org.avium.files.ui.components.ExpressiveLoadingView
 import org.avium.files.ui.components.FileGridCard
@@ -150,12 +145,23 @@ fun BrowserScreen(
     onExitArchiveTo: (String?) -> Unit = {},
     onExtractArchiveAll: () -> Unit = {},
     onExtractArchiveSelected: () -> Unit = {},
+    showLocationPicker: Boolean = false,
+    onShowLocationPickerChange: ((Boolean) -> Unit)? = null,
+    searchExpanded: Boolean = false,
+    onSearchExpandedChange: ((Boolean) -> Unit)? = null,
+    onRefreshLocations: () -> Unit = {},
+    dsuSlots: List<DsuSlotUi> = state.dsuSlots,
     modifier: Modifier = Modifier,
 ) {
-    var searchExpanded by rememberSaveable { mutableStateOf(false) }
+    var localSearchExpanded by rememberSaveable { mutableStateOf(false) }
     var fabExpanded by remember { mutableStateOf(false) }
-    var showVolumePicker by remember { mutableStateOf(false) }
+    var localShowLocationPicker by remember { mutableStateOf(false) }
     var showSafAppPicker by remember { mutableStateOf(false) }
+
+    val effectiveSearchExpanded = if (onSearchExpandedChange != null) searchExpanded else localSearchExpanded
+    val setSearchExpanded: (Boolean) -> Unit = onSearchExpandedChange ?: { localSearchExpanded = it }
+    val effectiveShowLocationPicker = if (onShowLocationPickerChange != null) showLocationPicker else localShowLocationPicker
+    val setShowLocationPicker: (Boolean) -> Unit = onShowLocationPickerChange ?: { localShowLocationPicker = it }
 
     val displayedItems = if (state.searchQuery.isNotBlank()) state.searchResults else state.entries
     val selectionMode = state.selectedPaths.isNotEmpty()
@@ -242,78 +248,66 @@ fun BrowserScreen(
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Dedicated "Choose Location" button + quick volume chips
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                item(key = "__choose_location_btn__", contentType = "location_btn") {
-                    Surface(
-                        onClick = { showVolumePicker = true },
-                        shape = ExpressiveShapes.PillShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_storage),
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                text = stringResource(R.string.location_picker_button),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                maxLines = 1,
-                            )
-                            Icon(
-                                painter = painterResource(R.drawable.ic_chevron_right),
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
-                }
-                if (state.volumes.size > 1) {
-                    items(
-                        items = state.volumes,
-                        key = { it.id },
-                        contentType = { "volume_chip" },
-                    ) { vol ->
-                        CompactVolumeChip(
-                            volume = vol,
-                            selected = !inArchive && vol.id == state.activeVolume?.id,
-                            onClick = { onSelectVolume(vol) },
-                        )
-                    }
-                }
-            }
-
-            // Expressive Breadcrumb Bar (seamlessly combines real folders + archive path)
+            // Slim Expressive Breadcrumb Bar (seamlessly combines real folders + archive path)
             ExpressiveBreadcrumbBar(
                 volumeLabel = state.activeVolume?.label ?: stringResource(R.string.internal_storage),
                 volumeRoot = state.activeVolume?.path ?: "/storage/emulated/0",
                 currentPath = state.currentPath,
                 onNavigate = onNavigateTo,
-                onVolumePicker = { showVolumePicker = true },
+                onVolumePicker = { setShowLocationPicker(true) },
                 onJumpToPath = onRequestJumpToPath,
                 archiveSession = archiveSession,
                 onNavigateArchiveInner = onNavigateArchiveInner,
                 onExitArchiveTo = { targetPath -> onExitArchiveTo(targetPath) },
+                showStorageChip = false,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
             )
 
-            // Compact tonal Archive Strip when browsing inside an archive
+            // Collapsible inline compact search field (0dp when closed)
+            AnimatedVisibility(
+                visible = effectiveSearchExpanded || state.searchQuery.isNotEmpty(),
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                OutlinedTextField(
+                    value = state.searchQuery,
+                    onValueChange = onSearchQueryChange,
+                    placeholder = { Text(stringResource(R.string.search_hint)) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(22.dp),
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_search),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    trailingIcon = {
+                        IconButton(
+                            onClick = {
+                                if (state.searchQuery.isNotEmpty()) {
+                                    onSearchQueryChange("")
+                                } else {
+                                    setSearchExpanded(false)
+                                }
+                            },
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_close),
+                                contentDescription = stringResource(R.string.action_clear),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                )
+            }
+
+            // Compact tonal Archive Strip when browsing inside an archive (0dp otherwise)
             AnimatedVisibility(
                 visible = archiveSession != null,
                 enter = expandVertically() + fadeIn(),
@@ -328,158 +322,18 @@ fun BrowserScreen(
                         onExit = { onExitArchiveTo(null) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                            .padding(horizontal = 12.dp, vertical = 2.dp),
                     )
                 }
             }
 
-            // Search + Sort + View + Bookmark toolbar row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                AssistChip(
-                    onClick = {
-                        if (searchExpanded && state.searchQuery.isNotEmpty()) {
-                            onSearchQueryChange("")
-                        }
-                        searchExpanded = !searchExpanded
-                    },
-                    label = {
-                        Text(
-                            text = if (searchExpanded || state.searchQuery.isNotEmpty()) {
-                                stringResource(R.string.action_close)
-                            } else {
-                                stringResource(R.string.search_hint).substringBefore(" ")
-                            },
-                            maxLines = 1,
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            painter = painterResource(
-                                if (searchExpanded || state.searchQuery.isNotEmpty()) {
-                                    R.drawable.ic_close
-                                } else {
-                                    R.drawable.ic_search
-                                },
-                            ),
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    },
-                    shape = CircleShape,
-                )
-
-                AssistChip(
-                    onClick = onOpenSortSheet,
-                    label = {
-                        Text(
-                            text = stringResource(sortFieldLabelRes(state.sortField)),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_sort),
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    },
-                    shape = CircleShape,
-                )
-
-                Spacer(modifier = Modifier.weight(1f))
-
-                if (!inArchive) {
-                    IconButton(onClick = onToggleCurrentBookmark) {
-                        Icon(
-                            painter = painterResource(
-                                if (isCurrentFolderBookmarked) {
-                                    R.drawable.ic_bookmark_filled
-                                } else {
-                                    R.drawable.ic_bookmark
-                                },
-                            ),
-                            contentDescription = stringResource(
-                                if (isCurrentFolderBookmarked) {
-                                    R.string.action_unbookmark
-                                } else {
-                                    R.string.action_bookmark
-                                },
-                            ),
-                            tint = if (isCurrentFolderBookmarked) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                    }
-                }
-
-                IconButton(onClick = onToggleViewMode) {
-                    Icon(
-                        painter = painterResource(
-                            if (state.viewMode == ViewMode.LIST) {
-                                R.drawable.ic_grid_view
-                            } else {
-                                R.drawable.ic_list_view
-                            },
-                        ),
-                        contentDescription = stringResource(
-                            if (state.viewMode == ViewMode.LIST) {
-                                R.string.view_grid
-                            } else {
-                                R.string.view_list
-                            },
-                        ),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            // Collapsible inline search field
+            // Subtle non-blocking streaming / loading progress bar (0dp when idle)
             AnimatedVisibility(
-                visible = searchExpanded || state.searchQuery.isNotEmpty(),
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
+                visible = state.isStreamingMore ||
+                    ((state.isLoading || state.isRefreshingSubtle) && displayedItems.isNotEmpty()),
+                enter = fadeIn(),
+                exit = fadeOut(),
             ) {
-                OutlinedTextField(
-                    value = state.searchQuery,
-                    onValueChange = onSearchQueryChange,
-                    placeholder = { Text(stringResource(R.string.search_hint)) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(24.dp),
-                    leadingIcon = {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_search),
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    },
-                    trailingIcon = {
-                        if (state.searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { onSearchQueryChange("") }) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_close),
-                                    contentDescription = stringResource(R.string.action_clear),
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                )
-            }
-
-            // Subtle non-blocking streaming / background refresh progress bar
-            if (state.isStreamingMore || (state.isRefreshingSubtle && displayedItems.isNotEmpty())) {
                 LinearProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -538,10 +392,10 @@ fun BrowserScreen(
                                         state = listState,
                                         modifier = Modifier.fillMaxSize(),
                                         contentPadding = PaddingValues(
-                                            start = 16.dp,
-                                            end = 16.dp,
-                                            top = 6.dp,
-                                            bottom = 128.dp,
+                                            start = 12.dp,
+                                            end = 12.dp,
+                                            top = 2.dp,
+                                            bottom = 96.dp,
                                         ),
                                         verticalArrangement = Arrangement.spacedBy(2.dp),
                                     ) {
@@ -576,13 +430,13 @@ fun BrowserScreen(
                                         columns = GridCells.Adaptive(minSize = 148.dp),
                                         modifier = Modifier.fillMaxSize(),
                                         contentPadding = PaddingValues(
-                                            start = 16.dp,
-                                            end = 16.dp,
-                                            top = 6.dp,
-                                            bottom = 128.dp,
+                                            start = 12.dp,
+                                            end = 12.dp,
+                                            top = 4.dp,
+                                            bottom = 96.dp,
                                         ),
-                                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         items(
                                             items = displayedItems,
@@ -762,23 +616,25 @@ fun BrowserScreen(
         }
     }
 
-    // Rich Location Picker Modal Sheet (Storage + Quick Places + Bookmarks + Custom Path)
-    if (showVolumePicker) {
+    // Rich Location Picker Modal Sheet (Storage + DSU Mounts + Quick Places + Bookmarks + Custom Path)
+    if (effectiveShowLocationPicker) {
         LocationPickerBottomSheet(
             state = state,
+            dsuSlots = dsuSlots,
+            onRefreshLocations = onRefreshLocations,
             onSelectVolume = { vol ->
-                showVolumePicker = false
+                setShowLocationPicker(false)
                 onSelectVolume(vol)
             },
             onNavigatePath = { target ->
-                showVolumePicker = false
+                setShowLocationPicker(false)
                 onNavigateTo(target)
             },
             onJumpToCustomPath = {
-                showVolumePicker = false
+                setShowLocationPicker(false)
                 onRequestJumpToPath()
             },
-            onDismiss = { showVolumePicker = false },
+            onDismiss = { setShowLocationPicker(false) },
         )
     }
 
@@ -1216,14 +1072,6 @@ private fun BrowserEmptyState(
     }
 }
 
-private fun sortFieldLabelRes(field: SortField): Int = when (field) {
-    SortField.NAME -> R.string.sort_name
-    SortField.DATE -> R.string.sort_date
-    SortField.SIZE -> R.string.sort_size
-    SortField.TYPE -> R.string.sort_type
-}
-
-
 @Composable
 private fun ArchiveContextStrip(
     session: ArchiveBrowseSession,
@@ -1384,6 +1232,8 @@ private data class QuickPlaceEntry(
 @Composable
 private fun LocationPickerBottomSheet(
     state: FilesUiState,
+    dsuSlots: List<DsuSlotUi>,
+    onRefreshLocations: () -> Unit,
     onSelectVolume: (StorageVolumeItem) -> Unit,
     onNavigatePath: (String) -> Unit,
     onJumpToCustomPath: () -> Unit,
@@ -1392,26 +1242,85 @@ private fun LocationPickerBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val rootLabel = stringResource(R.string.root_filesystem)
 
-    val storageVolumes = remember(state.volumes, state.activeImageMounts) {
+    LaunchedEffect(Unit) {
+        if (dsuSlots.isEmpty() && state.capabilities.canManageDsu) {
+            onRefreshLocations()
+        }
+    }
+
+    val storageVolumes = remember(state.volumes, state.activeImageMounts, dsuSlots) {
         buildList {
-            addAll(state.volumes)
+            val seenPaths = HashSet<String>()
+            state.volumes.forEach { vol ->
+                add(vol)
+                seenPaths.add(vol.path.trimEnd('/'))
+            }
             state.activeImageMounts.forEach { m ->
-                add(
-                    StorageVolumeItem(
-                        id = "img_${m.id}",
-                        label = m.displayName,
-                        path = m.mountPoint,
-                        totalBytes = 0L,
-                        freeBytes = 0L,
-                        usedBytes = 0L,
-                        isPrimary = false,
-                        isRemovable = true,
-                        isExternallyManaged = true,
-                        uuid = m.id,
-                        kind = VolumeKind.MOUNTED_IMAGE,
-                        fsType = m.fsType,
-                    ),
-                )
+                val cleanMount = m.mountPoint.trimEnd('/')
+                if (cleanMount.isNotBlank() && seenPaths.add(cleanMount)) {
+                    add(
+                        StorageVolumeItem(
+                            id = "img_${m.id}",
+                            label = m.displayName,
+                            path = m.mountPoint,
+                            totalBytes = 0L,
+                            freeBytes = 0L,
+                            usedBytes = 0L,
+                            isPrimary = false,
+                            isRemovable = true,
+                            isExternallyManaged = true,
+                            uuid = m.id,
+                            kind = VolumeKind.MOUNTED_IMAGE,
+                            fsType = m.fsType,
+                        ),
+                    )
+                }
+            }
+            dsuSlots.forEach { slot ->
+                if (slot.userdataExternalMounted && slot.userdataExternalPath.isNotBlank()) {
+                    val cleanUd = slot.userdataExternalPath.trimEnd('/')
+                    if (seenPaths.add(cleanUd)) {
+                        add(
+                            StorageVolumeItem(
+                                id = "dsu_ud_${slot.slot}",
+                                label = "DSU ${slot.slot} · userdata",
+                                path = slot.userdataExternalPath,
+                                totalBytes = 0L,
+                                freeBytes = 0L,
+                                usedBytes = 0L,
+                                isPrimary = false,
+                                isRemovable = true,
+                                isExternallyManaged = true,
+                                uuid = "dsu_ud_${slot.slot}",
+                                kind = VolumeKind.DSU_EXTERNAL,
+                                fsType = "dsu",
+                            ),
+                        )
+                    }
+                }
+                slot.partitions.forEach { part ->
+                    if (part.mountPath.isNotBlank()) {
+                        val cleanPart = part.mountPath.trimEnd('/')
+                        if (seenPaths.add(cleanPart)) {
+                            add(
+                                StorageVolumeItem(
+                                    id = "dsu_part_${slot.slot}_${part.name}",
+                                    label = "DSU ${slot.slot} · ${part.name}",
+                                    path = part.mountPath,
+                                    totalBytes = 0L,
+                                    freeBytes = 0L,
+                                    usedBytes = 0L,
+                                    isPrimary = false,
+                                    isRemovable = true,
+                                    isExternallyManaged = true,
+                                    uuid = "dsu_part_${slot.slot}_${part.name}",
+                                    kind = VolumeKind.DSU_EXTERNAL,
+                                    fsType = part.fsType.ifBlank { "dsu" },
+                                ),
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1468,7 +1377,10 @@ private fun LocationPickerBottomSheet(
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     storageVolumes.forEachIndexed { idx, vol ->
-                        val selected = state.archiveSession == null && vol.id == state.activeVolume?.id
+                        val selected = state.archiveSession == null && (
+                            vol.id == state.activeVolume?.id ||
+                                state.activeVolume?.path?.trimEnd('/') == vol.path.trimEnd('/')
+                            )
                         val shape = groupedItemShape(idx, storageVolumes.size)
                         Surface(
                             modifier = Modifier
@@ -1494,8 +1406,9 @@ private fun LocationPickerBottomSheet(
                                         when {
                                             vol.kind == VolumeKind.ROOT_FS -> R.drawable.ic_terminal
                                             vol.kind == VolumeKind.MOUNTED_IMAGE -> R.drawable.ic_disc
+                                            vol.kind == VolumeKind.DSU_EXTERNAL -> R.drawable.ic_shield
                                             vol.isPrimary -> R.drawable.ic_storage
-                                            vol.kind == VolumeKind.DSU_EXTERNAL || vol.kind == VolumeKind.USB -> R.drawable.ic_usb
+                                            vol.kind == VolumeKind.USB -> R.drawable.ic_usb
                                             vol.isRemovable -> R.drawable.ic_sd_storage
                                             else -> R.drawable.ic_storage
                                         },

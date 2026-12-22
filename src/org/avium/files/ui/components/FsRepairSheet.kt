@@ -58,6 +58,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,6 +88,7 @@ import org.avium.files.ui.theme.ExpressiveShapes
 import org.avium.files.ui.theme.formatBytes
 import org.avium.files.ui.theme.groupedItemShape
 import java.io.File
+import java.io.FileInputStream
 import java.util.Locale
 
 enum class FsRepairVerdict {
@@ -170,17 +172,93 @@ private data class QuickTargetOption(
     val fsType: String,
     val sizeLabel: String,
     @DrawableRes val iconRes: Int,
+    val isMounted: Boolean = false,
 )
 
 private val SUPPORTED_FS_TYPES = listOf("auto", "ext4", "f2fs", "exfat", "vfat", "ntfs", "erofs")
 
-private val PRIORITY_PARTITION_NAMES = listOf(
+private val EXCLUDED_PARTITION_BASES = setOf(
+    "boot",
+    "init_boot",
+    "vendor_boot",
+    "recovery",
+    "dtbo",
+    "vbmeta",
+    "misc",
+    "super",
+    "frp",
+    "fsc",
+    "fsg",
+    "modem",
+    "dsp",
+    "abl",
+    "xbl",
+    "tz",
+    "hyp",
+    "keymaster",
+    "devcfg",
+    "rpm",
+    "aop",
+    "qupfw",
+    "uefisecapp",
+    "storsec",
+    "imagefv",
+    "featenabler",
+    "shrm",
+    "cpucp",
+    "logfs",
+    "spunvm",
+    "ssd",
+    "keystore",
+    "ddr",
+    "cdt",
+    "splash",
+    "logo",
+    "param",
+    "secdata",
+    "devinfo",
+    "dip",
+    "mdtp",
+    "rawdump",
     "userdata",
     "metadata",
-    "cache",
     "persist",
-    "misc",
 )
+
+private val EXCLUDED_SYSTEM_MOUNTS = setOf(
+    "/",
+    "/system",
+    "/vendor",
+    "/product",
+    "/system_ext",
+    "/odm",
+    "/data",
+    "/metadata",
+    "/mnt/vendor/persist",
+    "/apex",
+)
+
+private val EXTERNAL_BLOCK_DEV_REGEX = Regex("^/dev/block/(sd[a-z][0-9]+|mmcblk[1-9]p[0-9]+)$")
+
+private fun isSparseImagePathOrMagic(path: String): Boolean {
+    val clean = path.trim()
+    if (clean.isEmpty()) return false
+    if (clean.lowercase(Locale.ROOT).endsWith(".simg")) return true
+    if (clean.startsWith("/dev/")) return false
+    val file = File(clean)
+    if (!file.exists() || !file.isFile || !file.canRead() || file.length() < 28L) return false
+    return runCatching {
+        FileInputStream(file).use { fis ->
+            val hdr = ByteArray(4)
+            if (fis.read(hdr) != 4) return@use false
+            val magic = (hdr[0].toInt() and 0xFF) or
+                ((hdr[1].toInt() and 0xFF) shl 8) or
+                ((hdr[2].toInt() and 0xFF) shl 16) or
+                ((hdr[3].toInt() and 0xFF) shl 24)
+            magic == 0xED26FF3A.toInt()
+        }
+    }.getOrDefault(false)
+}
 
 private fun normalizeSupportedFsType(raw: String?): String {
     val cleaned = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -212,6 +290,7 @@ fun FsRepairBottomSheet(
     lastResult: FsRepairResult?,
     onRun: (target: String, fsType: String, mode: FsRepairMode) -> Unit,
     onClearResult: () -> Unit,
+    onConvertSimgToRaw: ((srcPath: String, onConverted: (String) -> Unit) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -222,6 +301,16 @@ fun FsRepairBottomSheet(
     var fsType by remember { mutableStateOf("auto") }
     var mode by remember { mutableStateOf(FsRepairMode.CHECK_ONLY) }
     var isResolvingPickedFile by remember { mutableStateOf(false) }
+    var isSparseTarget by remember { mutableStateOf(false) }
+
+    LaunchedEffect(target) {
+        val current = target.trim()
+        isSparseTarget = if (current.isEmpty()) {
+            false
+        } else {
+            withContext(Dispatchers.IO) { isSparseImagePathOrMagic(current) }
+        }
+    }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -285,16 +374,23 @@ fun FsRepairBottomSheet(
 
     val mountTargets = remember(activeMounts) {
         activeMounts.mapNotNull { mount ->
+            if (mount.backend.equals("Live-System", ignoreCase = true)) return@mapNotNull null
             val path = mount.sourcePath.ifBlank { mount.loopDev }.trim()
             if (path.isEmpty()) return@mapNotNull null
+            val subtitle = if (mount.mountPoint.isNotBlank()) {
+                context.getString(R.string.tools_fs_mounted_label, mount.mountPoint)
+            } else {
+                mount.loopDev.ifBlank { path }
+            }
             QuickTargetOption(
                 key = "mnt:${mount.id}:$path",
                 path = path,
                 title = mount.displayName.ifBlank { path.substringAfterLast('/') },
-                subtitle = mount.loopDev.ifBlank { path },
+                subtitle = subtitle,
                 fsType = mount.fsType,
                 sizeLabel = if (mount.readOnly) "RO" else "RW",
                 iconRes = R.drawable.ic_disc,
+                isMounted = true,
             )
         }
     }
@@ -304,29 +400,49 @@ fun FsRepairBottomSheet(
         devicePartitions
             .asSequence()
             .filter { p ->
-                val resolvedPath = p.devPath.ifBlank { p.realPath }
+                val resolvedPath = p.devPath.ifBlank { p.realPath }.trim()
                 if (resolvedPath.isBlank()) return@filter false
                 val baseName = p.name.lowercase(Locale.ROOT).removeSuffix("_a").removeSuffix("_b")
-                baseName in PRIORITY_PARTITION_NAMES || p.fsType.isNotBlank()
+                if (baseName in EXCLUDED_PARTITION_BASES ||
+                    baseName.startsWith("vbmeta_") ||
+                    baseName.startsWith("xbl_")
+                ) {
+                    return@filter false
+                }
+                val mnt = p.mountPoint.trim()
+                if (mnt in EXCLUDED_SYSTEM_MOUNTS || mnt.startsWith("/apex/")) {
+                    return@filter false
+                }
+                val hasCheckableFs = normalizeSupportedFsType(p.fsType) != "auto"
+                val isUnmountedExternalOrCacheOrDsu = mnt.isEmpty() && (
+                    baseName == "cache" ||
+                        baseName.contains("_gsi") ||
+                        EXTERNAL_BLOCK_DEV_REGEX.matches(resolvedPath)
+                    )
+                hasCheckableFs || isUnmountedExternalOrCacheOrDsu
             }
             .sortedWith(
-                compareBy<DevicePartitionInfo> { p ->
-                    val baseName = p.name.lowercase(Locale.ROOT).removeSuffix("_a").removeSuffix("_b")
-                    val idx = PRIORITY_PARTITION_NAMES.indexOf(baseName)
-                    if (idx >= 0) idx else PRIORITY_PARTITION_NAMES.size
-                }.thenByDescending { it.sizeBytes },
+                compareBy<DevicePartitionInfo> { it.mountPoint.isNotBlank() }
+                    .thenByDescending { it.sizeBytes },
             )
             .mapNotNull { p ->
-                val resolvedPath = p.devPath.ifBlank { p.realPath }
+                val resolvedPath = p.devPath.ifBlank { p.realPath }.trim()
                 if (!seenPaths.add(resolvedPath)) return@mapNotNull null
+                val mnt = p.mountPoint.trim()
+                val subtitle = if (mnt.isNotEmpty()) {
+                    context.getString(R.string.tools_fs_mounted_label, mnt)
+                } else {
+                    resolvedPath.substringAfterLast('/')
+                }
                 QuickTargetOption(
                     key = "part:$resolvedPath",
                     path = resolvedPath,
                     title = p.name,
-                    subtitle = resolvedPath.substringAfterLast('/'),
+                    subtitle = subtitle,
                     fsType = p.fsType,
                     sizeLabel = if (p.sizeBytes > 0L) formatBytes(p.sizeBytes) else "",
                     iconRes = R.drawable.ic_storage,
+                    isMounted = mnt.isNotEmpty(),
                 )
             }
             .take(12)
@@ -436,6 +552,68 @@ fun FsRepairBottomSheet(
                             style = MaterialTheme.typography.labelLarge,
                         )
                     }
+
+                    if (isSparseTarget && onConvertSimgToRaw != null) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_info),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.tools_fs_simg_notice_title),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                                Text(
+                                    text = stringResource(R.string.tools_fs_simg_notice_body),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                Button(
+                                    onClick = {
+                                        onConvertSimgToRaw(target.trim()) { newRawPath ->
+                                            target = newRawPath
+                                            fsType = "auto"
+                                        }
+                                    },
+                                    enabled = !isRunning,
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.tertiary,
+                                        contentColor = MaterialTheme.colorScheme.onTertiary,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_save),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = stringResource(R.string.mount_quick_convert_simg),
+                                        style = MaterialTheme.typography.labelLarge,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Grouped Quick-Pick Targets
@@ -463,6 +641,7 @@ fun FsRepairBottomSheet(
                         onSelect = { opt ->
                             target = opt.path
                             fsType = normalizeSupportedFsType(opt.fsType)
+                            if (opt.isMounted) mode = FsRepairMode.CHECK_ONLY
                         },
                     )
                 }
@@ -477,6 +656,7 @@ fun FsRepairBottomSheet(
                         onSelect = { opt ->
                             target = opt.path
                             fsType = normalizeSupportedFsType(opt.fsType)
+                            if (opt.isMounted) mode = FsRepairMode.CHECK_ONLY
                         },
                     )
                 }

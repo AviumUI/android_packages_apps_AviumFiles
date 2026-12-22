@@ -70,4 +70,35 @@ object NativeArchiveBridge {
         entryNames: Array<String>?,
         callback: NativeProgressCallback?,
     ): Int
+
+    @JvmStatic
+    external fun native7zCreateArchive(
+        format: String,
+        destPath: String,
+        sourcePaths: Array<String>,
+        entryNames: Array<String>,
+        level: Int,
+        threads: Int,
+        method: String?,
+        solid: Boolean,
+        password: String?,
+        encryptHeaders: Boolean,
+        callback: NativeProgressCallback?,
+    ): Int
+
+    @JvmStatic
+    external fun nativeBrotliDecompressFile(
+        srcPath: String,
+        dstPath: String,
+        callback: NativeProgressCallback?,
+    ): Int
+
+    @JvmStatic
+    external fun nativeBrotliCompressFile(
+        srcPath: String,
+        dstPath: String,
+        quality: Int,
+        lgwin: Int,
+        callback: NativeProgressCallback?,
+    ): Int
 }

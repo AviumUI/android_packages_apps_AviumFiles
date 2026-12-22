@@ -30,7 +30,9 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/fs.h>
+#include <linux/loop.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
@@ -39,6 +41,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -1608,6 +1611,82 @@ int skip_fd_bytes(int fd, uint64_t count, std::vector<uint8_t>& scratch) {
     return 0;
 }
 
+bool is_all_digits(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+std::string resolve_lower_fs_path(const std::string& path) {
+    if (path.empty()) return path;
+
+    auto exists_candidate = [](const std::string& cand) -> bool {
+        struct stat st{};
+        return ::stat(cand.c_str(), &st) == 0;
+    };
+
+    // 1. /sdcard or /sdcard/... -> /data/media/0[/...]
+    if (path == "/sdcard") {
+        std::string cand = "/data/media/0";
+        if (exists_candidate(cand)) return cand;
+    } else if (path.compare(0, 8, "/sdcard/") == 0) {
+        std::string cand = "/data/media/0" + path.substr(7);
+        if (exists_candidate(cand)) return cand;
+    }
+
+    // 2. /storage/self/primary or /storage/self/primary/... -> /data/media/0[/...]
+    constexpr const char* kSelfPrimary = "/storage/self/primary";
+    constexpr size_t kSelfPrimaryLen = 21;
+    if (path == kSelfPrimary) {
+        std::string cand = "/data/media/0";
+        if (exists_candidate(cand)) return cand;
+    } else if (path.size() > kSelfPrimaryLen &&
+               path.compare(0, kSelfPrimaryLen, kSelfPrimary) == 0 &&
+               path[kSelfPrimaryLen] == '/') {
+        std::string cand = "/data/media/0" + path.substr(kSelfPrimaryLen);
+        if (exists_candidate(cand)) return cand;
+    }
+
+    // 3. /storage/emulated/<digits>[/...] -> /data/media/<digits>[/...]
+    constexpr const char* kEmulatedPrefix = "/storage/emulated/";
+    constexpr size_t kEmulatedPrefixLen = 18;
+    if (path.size() > kEmulatedPrefixLen &&
+        path.compare(0, kEmulatedPrefixLen, kEmulatedPrefix) == 0) {
+        size_t slash = path.find('/', kEmulatedPrefixLen);
+        std::string user_id = (slash == std::string::npos)
+            ? path.substr(kEmulatedPrefixLen)
+            : path.substr(kEmulatedPrefixLen, slash - kEmulatedPrefixLen);
+        if (is_all_digits(user_id)) {
+            std::string tail = (slash == std::string::npos) ? std::string() : path.substr(slash);
+            std::string cand = "/data/media/" + user_id + tail;
+            if (exists_candidate(cand)) return cand;
+        }
+    }
+
+    // 4. /storage/<uuid>[/...] (uuid != "emulated" && uuid != "self")
+    //    -> /mnt/media_rw/<uuid>[/...] (fallback: /mnt/pass_through/0/<uuid>[/...])
+    constexpr const char* kStoragePrefix = "/storage/";
+    constexpr size_t kStoragePrefixLen = 9;
+    if (path.size() > kStoragePrefixLen &&
+        path.compare(0, kStoragePrefixLen, kStoragePrefix) == 0) {
+        size_t slash = path.find('/', kStoragePrefixLen);
+        std::string vol = (slash == std::string::npos)
+            ? path.substr(kStoragePrefixLen)
+            : path.substr(kStoragePrefixLen, slash - kStoragePrefixLen);
+        if (!vol.empty() && vol != "emulated" && vol != "self") {
+            std::string tail = (slash == std::string::npos) ? std::string() : path.substr(slash);
+            std::string cand1 = "/mnt/media_rw/" + vol + tail;
+            if (exists_candidate(cand1)) return cand1;
+            std::string cand2 = "/mnt/pass_through/0/" + vol + tail;
+            if (exists_candidate(cand2)) return cand2;
+        }
+    }
+
+    return path;
+}
+
 void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
                            const std::vector<uint8_t>& payload,
                            const std::shared_ptr<JobCancelState>& cancel) {
@@ -1624,7 +1703,11 @@ void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req
         return;
     }
 
-    int sfd = ::open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
+    std::string resolved_src = resolve_lower_fs_path(src_path);
+    int sfd = ::open(resolved_src.c_str(), O_RDONLY | O_CLOEXEC);
+    if (sfd < 0 && resolved_src != src_path) {
+        sfd = ::open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
+    }
     if (sfd < 0) {
         int e = errno;
         conn->send_error(req_id, OP_UNSPARSE_IMAGE, e, std::strerror(e));
@@ -1934,6 +2017,175 @@ bool make_cloexec_pipe(int fds[2]) {
     return false;
 }
 
+void handle_attach_loop(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
+                        const std::vector<uint8_t>& payload) {
+    BinReader r(payload);
+    std::string file_path;
+    uint64_t offset_bytes = 0;
+    uint64_t size_limit_bytes = 0;
+    uint8_t read_only = 1;
+    if (!r.read_str(file_path) || !r.read_u64(offset_bytes) ||
+        !r.read_u64(size_limit_bytes) || !r.read_u8(read_only) ||
+        file_path.empty()) {
+        conn->send_error(req_id, OP_ATTACH_LOOP, EINVAL, "Malformed OP_ATTACH_LOOP request");
+        return;
+    }
+
+    std::string lower = resolve_lower_fs_path(file_path);
+
+    auto open_backing = [&](const std::string& p) -> int {
+        int fd = ::open(p.c_str(), (read_only != 0 ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+        if (fd < 0 && read_only != 0 && (errno == EROFS || errno == EACCES)) {
+            fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        }
+        return fd;
+    };
+
+    int backing_fd = open_backing(lower);
+    if (backing_fd < 0 && lower != file_path) {
+        int alt_fd = open_backing(file_path);
+        if (alt_fd >= 0) {
+            backing_fd = alt_fd;
+            lower = file_path;
+        }
+    }
+    if (backing_fd < 0) {
+        int e = errno;
+        conn->send_error(req_id, OP_ATTACH_LOOP, e,
+                         std::string("Failed to open backing image ") + lower + ": " + std::strerror(e));
+        return;
+    }
+
+    int ctl_fd = ::open("/dev/loop-control", O_RDWR | O_CLOEXEC);
+    if (ctl_fd < 0) {
+        int e = errno;
+        ::close(backing_fd);
+        conn->send_error(req_id, OP_ATTACH_LOOP, e,
+                         std::string("Failed to open /dev/loop-control: ") + std::strerror(e));
+        return;
+    }
+
+    int last_err = EBUSY;
+    std::string attached_dev;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        int idx = ::ioctl(ctl_fd, LOOP_CTL_GET_FREE);
+        if (idx < 0) {
+            last_err = errno;
+            break;
+        }
+
+        std::string dev_block = "/dev/block/loop" + std::to_string(idx);
+        std::string dev_plain = "/dev/loop" + std::to_string(idx);
+        std::string loop_dev;
+
+        struct stat st{};
+        if (::stat(dev_block.c_str(), &st) == 0 && S_ISBLK(st.st_mode)) {
+            loop_dev = dev_block;
+        } else if (::stat(dev_plain.c_str(), &st) == 0 && S_ISBLK(st.st_mode)) {
+            loop_dev = dev_plain;
+        } else {
+            dev_t dev_num = makedev(7, static_cast<unsigned int>(idx));
+            if (::mknod(dev_block.c_str(), S_IFBLK | 0600, dev_num) == 0 || errno == EEXIST) {
+                loop_dev = dev_block;
+            } else if (::mknod(dev_plain.c_str(), S_IFBLK | 0600, dev_num) == 0 || errno == EEXIST) {
+                loop_dev = dev_plain;
+            } else {
+                last_err = errno;
+                break;
+            }
+        }
+
+        int loop_fd = ::open(loop_dev.c_str(), O_RDWR | O_CLOEXEC);
+        if (loop_fd < 0 && read_only != 0 && (errno == EROFS || errno == EACCES)) {
+            loop_fd = ::open(loop_dev.c_str(), O_RDONLY | O_CLOEXEC);
+        }
+        if (loop_fd < 0) {
+            last_err = errno;
+            if (last_err == EBUSY) continue;
+            break;
+        }
+
+        if (::ioctl(loop_fd, LOOP_SET_FD, backing_fd) < 0) {
+            last_err = errno;
+            ::close(loop_fd);
+            if (last_err == EBUSY) continue;
+            break;
+        }
+
+        struct loop_info64 info{};
+        info.lo_offset = offset_bytes;
+        info.lo_sizelimit = size_limit_bytes;
+        // Do NOT set LO_FLAGS_AUTOCLEAR because rootd closes loop_fd on return;
+        // AUTOCLEAR would immediately detach the loop device upon close().
+        info.lo_flags = (read_only != 0) ? LO_FLAGS_READ_ONLY : 0u;
+        size_t copy_len = std::min(lower.size(), static_cast<size_t>(LO_NAME_SIZE - 1));
+        std::memcpy(info.lo_file_name, lower.data(), copy_len);
+        info.lo_file_name[copy_len] = '\0';
+
+        if (::ioctl(loop_fd, LOOP_SET_STATUS64, &info) < 0) {
+            int e = errno;
+            ::ioctl(loop_fd, LOOP_CLR_FD, 0);
+            ::close(loop_fd);
+            ::close(ctl_fd);
+            ::close(backing_fd);
+            conn->send_error(req_id, OP_ATTACH_LOOP, e,
+                             std::string("LOOP_SET_STATUS64 failed on ") + loop_dev + ": " + std::strerror(e));
+            return;
+        }
+
+        ::close(loop_fd);
+        attached_dev = std::move(loop_dev);
+        break;
+    }
+
+    ::close(ctl_fd);
+    ::close(backing_fd);
+
+    if (attached_dev.empty()) {
+        conn->send_error(req_id, OP_ATTACH_LOOP, last_err,
+                         std::string("Failed to attach loop device for ") + lower + ": " + std::strerror(last_err));
+        return;
+    }
+
+    BinWriter w(16 + attached_dev.size() + lower.size());
+    w.write_str(attached_dev);
+    w.write_str(lower);
+    conn->send_frame(req_id, OP_ATTACH_LOOP, FLAG_FINAL, w.bytes());
+}
+
+void handle_detach_loop(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
+                        const std::vector<uint8_t>& payload) {
+    BinReader r(payload);
+    std::string loop_dev;
+    if (!r.read_str(loop_dev) || loop_dev.empty()) {
+        conn->send_error(req_id, OP_DETACH_LOOP, EINVAL, "Malformed OP_DETACH_LOOP request");
+        return;
+    }
+
+    int fd = ::open(loop_dev.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        int e = errno;
+        if (e == ENOENT || e == ENXIO) {
+            conn->send_frame(req_id, OP_DETACH_LOOP, FLAG_FINAL, nullptr, 0);
+            return;
+        }
+        conn->send_error(req_id, OP_DETACH_LOOP, e,
+                         std::string("Failed to open loop device ") + loop_dev + ": " + std::strerror(e));
+        return;
+    }
+
+    int rc = ::ioctl(fd, LOOP_CLR_FD, 0);
+    int e = errno;
+    ::close(fd);
+    if (rc < 0 && e != ENXIO) {
+        conn->send_error(req_id, OP_DETACH_LOOP, e,
+                         std::string("LOOP_CLR_FD failed on ") + loop_dev + ": " + std::strerror(e));
+        return;
+    }
+
+    conn->send_frame(req_id, OP_DETACH_LOOP, FLAG_FINAL, nullptr, 0);
+}
+
 void handle_exec(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
                  const std::vector<uint8_t>& payload,
                  const std::shared_ptr<JobCancelState>& cancel) {
@@ -2154,6 +2406,12 @@ void dispatch_worker_request(const std::shared_ptr<ClientConn>& conn,
             break;
         case OP_UNSPARSE_IMAGE:
             handle_unsparse_image(conn, req_id, payload, cancel);
+            break;
+        case OP_ATTACH_LOOP:
+            handle_attach_loop(conn, req_id, payload);
+            break;
+        case OP_DETACH_LOOP:
+            handle_detach_loop(conn, req_id, payload);
             break;
         case OP_EXEC:
             handle_exec(conn, req_id, payload, cancel);
@@ -2628,6 +2886,16 @@ int main(int argc, char** argv) {
     if (!g_foreground) {
         if (!daemonize_process()) {
             return 1;
+        }
+    }
+
+    // Best-effort join global init mount namespace (like `su --mount-master`)
+    // so mounts performed by rootd are visible across processes.
+    {
+        int mntns = ::open("/proc/1/ns/mnt", O_RDONLY | O_CLOEXEC);
+        if (mntns >= 0) {
+            ::setns(mntns, CLONE_NEWNS);
+            ::close(mntns);
         }
     }
 

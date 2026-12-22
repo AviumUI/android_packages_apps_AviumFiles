@@ -172,7 +172,7 @@ fun FileListRow(
         MaterialTheme.colorScheme.surfaceContainerLow
     }
     val (toneBg, toneFg) = fileToneColors(item)
-    val thumbPx = with(LocalDensity.current) { 52.dp.roundToPx() }
+    val thumbPx = with(LocalDensity.current) { 44.dp.roundToPx() }
     val thumb = rememberItemThumbnail(item, thumbPx)
     val contentAlpha = if (item.isHidden) 0.65f else 1f
     val subtitleText = itemSubtitle(item)
@@ -194,14 +194,14 @@ fun FileListRow(
                     onClick = onClick,
                     onLongClick = onLongClick,
                 )
-                .padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 11.dp)
+                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
                 .alpha(contentAlpha),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // Leading squircle thumbnail / icon + animated selection badge
             Box(
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(40.dp)
                     .clip(ExpressiveShapes.ThumbShape)
                     .background(toneBg),
                 contentAlignment = Alignment.Center,
@@ -213,7 +213,7 @@ fun FileListRow(
                         contentScale = if (isApkItem(item)) ContentScale.Fit else ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxSize()
-                            .let { if (isApkItem(item)) it.padding(6.dp) else it },
+                            .let { if (isApkItem(item)) it.padding(5.dp) else it },
                     )
                     if (isVideoItem(item)) {
                         Box(
@@ -238,7 +238,7 @@ fun FileListRow(
                         painter = painterResource(fileIconRes(item)),
                         contentDescription = null,
                         tint = toneFg,
-                        modifier = Modifier.size(24.dp),
+                        modifier = Modifier.size(22.dp),
                     )
                 }
 
@@ -260,14 +260,14 @@ fun FileListRow(
                                 painter = painterResource(R.drawable.ic_check),
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.size(24.dp),
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                     }
                 }
             }
 
-            Spacer(Modifier.width(14.dp))
+            Spacer(Modifier.width(12.dp))
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -279,7 +279,7 @@ fun FileListRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.height(2.dp))
+                Spacer(Modifier.height(1.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -337,7 +337,10 @@ fun FileListRow(
                     }
                 }
             } else {
-                IconButton(onClick = onMoreClick) {
+                IconButton(
+                    onClick = onMoreClick,
+                    modifier = Modifier.size(40.dp),
+                ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_more_vert),
                         contentDescription = null,

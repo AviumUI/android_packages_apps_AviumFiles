@@ -326,6 +326,25 @@ target_compile_options(7zip_format7zf PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wno-overloaded-virtual>
 )
 
+file(GLOB BROTLI_SRCS
+    ../third_party/brotli/c/common/*.c
+    ../third_party/brotli/c/dec/*.c
+    ../third_party/brotli/c/enc/*.c
+)
+
+add_library(avium_brotli STATIC ${BROTLI_SRCS})
+
+target_include_directories(avium_brotli PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/brotli/c/include
+)
+
+target_compile_options(avium_brotli PRIVATE
+    -O2
+    -Wno-error
+    -Wno-unused-parameter
+    -Wno-sign-compare
+)
+
 add_library(aviumfiles_archive SHARED
     archive_jni.cpp
 )
@@ -345,6 +364,7 @@ target_link_libraries(aviumfiles_archive
         -Wl,--whole-archive
         7zip_format7zf
         -Wl,--no-whole-archive
+        avium_brotli
         ${log-lib}
 )
 
