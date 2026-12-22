@@ -268,4 +268,70 @@
     <string name="tools_root_daemon_stop">Stop Daemon</string>
     <string name="msg_root_daemon_restarted">Root daemon restarted (PID %1$d)</string>
     <string name="msg_root_daemon_stopped">Root daemon stopped</string>
+
+    <!-- Live Task Progress, Seamless Archive Browsing, Open With & Location Picker -->
+    <string name="task_speed_format">%1$s/s</string>
+    <string name="task_eta_seconds">~%1$ds left</string>
+    <string name="task_eta_minutes">~%1$dm %2$ds left</string>
+    <string name="task_cancelled">Operation cancelled</string>
+    <string name="task_completed_extract">Extracted %1$d item(s)</string>
+    <string name="task_completed_compress">Created %1$s</string>
+    <string name="task_notif_channel_name">File operations</string>
+    <string name="task_notif_done_channel_name">Completed operations</string>
+    <string name="task_minimize">Minimize</string>
+    <string name="task_details_title">Task progress</string>
+    <string name="task_items_progress">%1$d / %2$d items</string>
+    <string name="archive_bar_info">%1$s · %2$d items · %3$s</string>
+    <string name="archive_extract_selected">Extract (%1$d)</string>
+    <string name="archive_exit">Exit archive</string>
+    <string name="archive_preview_loading">Preparing file preview…</string>
+    <string name="msg_unsparsing_image">Unsparsing Android sparse image…</string>
+    <string name="msg_simg_opened_as_super">Detected Android super image — opened in super.img viewer</string>
+
+    <!-- Open With Sheet -->
+    <string name="open_with_title">Open with</string>
+    <string name="open_with_unknown_hint">Unknown file type — choose a built-in viewer or an installed app.</string>
+    <string name="open_with_builtin_section">Built-in viewers</string>
+    <string name="open_with_apps_section">Apps on this device</string>
+    <string name="open_with_loading_apps">Loading installed apps…</string>
+    <string name="open_with_no_external_apps">No compatible external apps found</string>
+    <string name="open_with_system_chooser">System chooser…</string>
+    <string name="open_with_mode_text">Text viewer &amp; editor</string>
+    <string name="open_with_mode_text_desc">View or edit as plain text</string>
+    <string name="open_with_mode_archive">Archive browser</string>
+    <string name="open_with_mode_archive_desc">Browse contents as a folder</string>
+    <string name="open_with_mode_image">Image viewer</string>
+    <string name="open_with_mode_image_desc">Preview as an image</string>
+    <string name="open_with_mode_audio">Audio player</string>
+    <string name="open_with_mode_audio_desc">Play with built-in audio player</string>
+    <string name="open_with_mode_apk">APK inspector</string>
+    <string name="open_with_mode_apk_desc">Inspect package info or install</string>
+    <string name="open_with_mode_super">super.img inspector</string>
+    <string name="open_with_mode_super_desc">Browse Android dynamic partitions</string>
+    <string name="open_with_mode_mount">Mount disk image</string>
+    <string name="open_with_mode_mount_desc">Mount .img / .simg / .iso to browse</string>
+
+    <!-- Location Picker -->
+    <string name="location_picker_button">Location</string>
+    <string name="location_picker_title">Choose location</string>
+    <string name="location_section_storage">Storage &amp; mounted images</string>
+    <string name="location_section_quick">Quick places &amp; system</string>
+    <string name="location_section_bookmarks">Favorites</string>
+    <string name="location_custom_path">Go to custom path…</string>
+
+    <!-- FS Repair Sheet -->
+    <string name="tools_fs_pick_image">Pick image file</string>
+    <string name="tools_fs_quick_external">External disks</string>
+    <string name="tools_fs_quick_mounts">Mounted images</string>
+    <string name="tools_fs_quick_partitions">Device partitions</string>
+    <string name="tools_fs_mode_check_desc">Read-only scan, no changes written</string>
+    <string name="tools_fs_mode_auto_desc">Safely auto-fix common filesystem errors</string>
+    <string name="tools_fs_mode_deep_desc">Force fix all errors; unmount target first</string>
+    <string name="tools_fs_status_healthy">Filesystem is healthy (no errors)</string>
+    <string name="tools_fs_status_repaired">Filesystem errors found and repaired</string>
+    <string name="tools_fs_status_errors_found">Errors detected (read-only check; try Auto Repair)</string>
+    <string name="tools_fs_status_tool_missing">Check tool not installed on this device</string>
+    <string name="tools_fs_status_failed">Check/repair failed (exit %1$d)</string>
+    <string name="tools_fs_copy_log">Copy log</string>
+    <string name="tools_fs_log_copied">Log copied to clipboard</string>
 </resources>

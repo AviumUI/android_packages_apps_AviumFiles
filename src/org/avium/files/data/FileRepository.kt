@@ -39,6 +39,7 @@ class FileRepository(private val context: Context) {
     fun isSplitApkBundle(item: FileItem): Boolean = Companion.isSplitApkBundle(item)
     fun isApkFile(item: FileItem): Boolean = Companion.isApkFile(item)
     fun isAudioFile(item: FileItem): Boolean = Companion.isAudioFile(item)
+    fun isMountableImage(item: FileItem): Boolean = Companion.isMountableImage(item)
 
     suspend fun listDirectory(
         dirPath: String,
@@ -644,6 +645,7 @@ class FileRepository(private val context: Context) {
         private val APK_PACKAGE_EXTENSIONS = setOf("apk")
         private val SPLIT_APK_EXTENSIONS = setOf("apks", "xapk", "apkm")
         private val APK_EXTENSIONS = APK_PACKAGE_EXTENSIONS + SPLIT_APK_EXTENSIONS
+        private val MOUNTABLE_IMAGE_EXTENSIONS = setOf("img", "simg", "iso", "raw")
 
         fun hasAllFilesAccess(context: Context): Boolean {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -777,7 +779,7 @@ class FileRepository(private val context: Context) {
                 "zst", "tzst" -> "application/zstd"
                 "iso", "udf" -> "application/x-iso9660-image"
                 "wim", "esd", "swm" -> "application/x-ms-wim"
-                "img" -> "application/octet-stream"
+                "img", "simg", "raw" -> "application/octet-stream"
                 "cab" -> "application/vnd.ms-cab-compressed"
                 "cpio" -> "application/x-cpio"
 
@@ -828,6 +830,9 @@ class FileRepository(private val context: Context) {
 
         fun isApkFile(item: FileItem): Boolean = isApkPackage(item) || isSplitApkBundle(item)
         fun isApkFile(name: String): Boolean = getExtension(name) in APK_EXTENSIONS
+
+        fun isMountableImage(item: FileItem): Boolean = !item.isDirectory && isMountableImage(item.name)
+        fun isMountableImage(name: String): Boolean = getExtension(name) in MOUNTABLE_IMAGE_EXTENSIONS
 
         fun isSymlink(file: File): Boolean = try {
             val st = Os.lstat(file.path)

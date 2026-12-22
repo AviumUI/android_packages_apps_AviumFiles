@@ -268,4 +268,70 @@
     <string name="tools_root_daemon_stop">停止常駐程式</string>
     <string name="msg_root_daemon_restarted">Root 常駐程式已重啟（PID %1$d）</string>
     <string name="msg_root_daemon_stopped">Root 常駐程式已停止</string>
+
+    <!-- 即時任務進度、無縫壓縮檔瀏覽、開啟方式與位置選擇 -->
+    <string name="task_speed_format">%1$s/s</string>
+    <string name="task_eta_seconds">剩餘約 %1$d 秒</string>
+    <string name="task_eta_minutes">剩餘約 %1$d 分 %2$d 秒</string>
+    <string name="task_cancelled">操作已取消</string>
+    <string name="task_completed_extract">已解壓縮 %1$d 個項目</string>
+    <string name="task_completed_compress">已建立 %1$s</string>
+    <string name="task_notif_channel_name">檔案操作進度</string>
+    <string name="task_notif_done_channel_name">操作完成通知</string>
+    <string name="task_minimize">最小化</string>
+    <string name="task_details_title">任務進度</string>
+    <string name="task_items_progress">%1$d / %2$d 項</string>
+    <string name="archive_bar_info">%1$s · %2$d 項 · %3$s</string>
+    <string name="archive_extract_selected">解壓縮所選（%1$d）</string>
+    <string name="archive_exit">離開壓縮檔</string>
+    <string name="archive_preview_loading">正在準備檔案預覽…</string>
+    <string name="msg_unsparsing_image">正在解包 Android Sparse 映像檔…</string>
+    <string name="msg_simg_opened_as_super">偵測到 Android super 映像檔，已於 super.img 檢視器開啟</string>
+
+    <!-- 開啟方式 -->
+    <string name="open_with_title">開啟方式</string>
+    <string name="open_with_unknown_hint">未知檔案類型，請先選擇內置檢視器或手機上的應用程式。</string>
+    <string name="open_with_builtin_section">內置檢視器</string>
+    <string name="open_with_apps_section">手機上的應用程式</string>
+    <string name="open_with_loading_apps">正在載入已安裝應用程式…</string>
+    <string name="open_with_no_external_apps">找不到相容的外部應用程式</string>
+    <string name="open_with_system_chooser">使用系統選擇器…</string>
+    <string name="open_with_mode_text">文字檢視與編輯器</string>
+    <string name="open_with_mode_text_desc">以純文字檢視或編輯</string>
+    <string name="open_with_mode_archive">壓縮檔瀏覽器</string>
+    <string name="open_with_mode_archive_desc">以資料夾形式瀏覽內容</string>
+    <string name="open_with_mode_image">圖片檢視器</string>
+    <string name="open_with_mode_image_desc">以圖片形式預覽</string>
+    <string name="open_with_mode_audio">音訊播放器</string>
+    <string name="open_with_mode_audio_desc">使用內置播放器播放</string>
+    <string name="open_with_mode_apk">APK 安裝包檢視器</string>
+    <string name="open_with_mode_apk_desc">檢視套件資訊或安裝應用程式</string>
+    <string name="open_with_mode_super">super.img 分區檢視器</string>
+    <string name="open_with_mode_super_desc">檢視 Android 動態分區</string>
+    <string name="open_with_mode_mount">掛載磁碟映像檔</string>
+    <string name="open_with_mode_mount_desc">掛載 .img / .simg / .iso 並瀏覽</string>
+
+    <!-- 位置選擇 -->
+    <string name="location_picker_button">選擇位置</string>
+    <string name="location_picker_title">選擇存取位置</string>
+    <string name="location_section_storage">儲存空間與已掛載映像檔</string>
+    <string name="location_section_quick">常用位置與系統目錄</string>
+    <string name="location_section_bookmarks">收藏夾</string>
+    <string name="location_custom_path">跳轉至自訂路徑…</string>
+
+    <!-- 檔案系統修復視窗 -->
+    <string name="tools_fs_pick_image">選擇映像檔</string>
+    <string name="tools_fs_quick_external">外接磁碟</string>
+    <string name="tools_fs_quick_mounts">已掛載映像</string>
+    <string name="tools_fs_quick_partitions">裝置分割區</string>
+    <string name="tools_fs_mode_check_desc">唯讀掃描，不修改任何資料（安全推薦）</string>
+    <string name="tools_fs_mode_auto_desc">自動修復常見檔案系統錯誤（非破壞性）</string>
+    <string name="tools_fs_mode_deep_desc">強制修復全部錯誤，請先卸載目標並注意資料安全</string>
+    <string name="tools_fs_status_healthy">檔案系統健康，未發現錯誤</string>
+    <string name="tools_fs_status_repaired">已發現並修復檔案系統錯誤</string>
+    <string name="tools_fs_status_errors_found">發現檔案系統錯誤（僅檢查未修改，可切換自動修復）</string>
+    <string name="tools_fs_status_tool_missing">裝置缺少對應的檔案系統檢查工具</string>
+    <string name="tools_fs_status_failed">檢查/修復失敗（退出碼 %1$d）</string>
+    <string name="tools_fs_copy_log">複製日誌</string>
+    <string name="tools_fs_log_copied">日誌已複製到剪貼簿</string>
 </resources>

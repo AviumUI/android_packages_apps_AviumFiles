@@ -115,6 +115,12 @@ data class RootSuperProbeResult(
     val mappers: List<RootSuperMapperEntry>,
 )
 
+data class RootUnsparseResult(
+    val totalRawBytes: Long,
+    val detectedFsType: String,
+    val isLpSuper: Boolean,
+)
+
 data class RootExecResult(
     val exitCode: Int,
     val stdout: String,
@@ -926,6 +932,49 @@ class RootDaemonClient(
         }
     }
 
+    suspend fun unsparseImage(
+        srcPath: String,
+        dstPath: String,
+        chmodMode: Int = 0x1A4,
+        chownUid: Int = -1,
+        chownGid: Int = -1,
+        onProgress: ((Long, Long) -> Unit)? = null,
+    ): Result<RootUnsparseResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val w = PayloadWriter()
+            w.writeString(srcPath)
+            w.writeString(dstPath)
+            w.writeInt(chmodMode)
+            w.writeInt(chownUid)
+            w.writeInt(chownGid)
+            val frame = sendRpc(
+                opcode = OP_UNSPARSE_IMAGE.toInt() and 0xFFFF,
+                payload = w.toByteArray(),
+                timeoutMs = 0L, // unbounded for large multi-GB sparse images; cancellable via OP_CANCEL
+                onStreamChunk = if (onProgress != null) {
+                    { chunkPayload ->
+                        val cr = PayloadReader(chunkPayload)
+                        val writtenBytes = cr.readLong()
+                        val totalRawBytes = cr.readLong()
+                        onProgress(writtenBytes, totalRawBytes)
+                    }
+                } else {
+                    null
+                },
+            )
+            val r = PayloadReader(frame.payload)
+            val totalRawBytes = r.readLong()
+            val detectedFsType = r.readString()
+            val isLpSuper = r.readU8() != 0
+            onProgress?.invoke(totalRawBytes, totalRawBytes)
+            RootUnsparseResult(
+                totalRawBytes = totalRawBytes,
+                detectedFsType = detectedFsType,
+                isLpSuper = isLpSuper,
+            )
+        }
+    }
+
     suspend fun exec(command: String, timeoutSec: Long = 120L): Result<RootExecResult> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -1207,6 +1256,7 @@ class RootDaemonClient(
         private const val OP_LIST_PARTITIONS = 0x0020
         private const val OP_LIST_DSU = 0x0021
         private const val OP_PROBE_SUPER = 0x0022
+        private const val OP_UNSPARSE_IMAGE: Short = 0x0023
         private const val OP_EXEC = 0x0030
 
         const val FILE_OP_MKDIR_P = 1

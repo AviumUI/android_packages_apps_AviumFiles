@@ -1202,8 +1202,50 @@ void handle_list_partitions(const std::shared_ptr<ClientConn>& conn, uint32_t re
     conn->send_frame(req_id, OP_LIST_PARTITIONS, FLAG_FINAL, w.bytes());
 }
 
+bool ends_with(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::unordered_map<std::string, std::string> find_loop_backing_mounts(
+    const std::unordered_map<std::string, MountInfo>& mounts) {
+    std::unordered_map<std::string, std::string> backing_to_dev;
+    DIR* dir = ::opendir("/sys/block");
+    if (!dir) return backing_to_dev;
+    struct dirent* de = nullptr;
+    while ((de = ::readdir(dir)) != nullptr) {
+        std::string name = de->d_name;
+        if (name.compare(0, 4, "loop") != 0) continue;
+        std::string bf_path = "/sys/block/" + name + "/loop/backing_file";
+        std::string backing = trim_trailing(read_small_text_file(bf_path.c_str(), PATH_MAX));
+        if (backing.empty()) continue;
+        std::string dev1 = "/dev/block/" + name;
+        std::string dev2 = "/dev/" + name;
+        std::string matched_dev;
+        if (mounts.find(dev1) != mounts.end()) matched_dev = dev1;
+        else if (mounts.find(dev2) != mounts.end()) matched_dev = dev2;
+        if (!matched_dev.empty()) {
+            backing_to_dev[backing] = matched_dev;
+            std::string real_backing = resolve_realpath(backing);
+            if (!real_backing.empty() && real_backing != backing) {
+                backing_to_dev[real_backing] = matched_dev;
+            }
+        }
+    }
+    ::closedir(dir);
+    return backing_to_dev;
+}
+
 void handle_list_dsu(const std::shared_ptr<ClientConn>& conn, uint32_t req_id) {
     auto mounts = parse_proc_mounts();
+    auto loop_backing = find_loop_backing_mounts(mounts);
+
+    std::unordered_map<std::string, MountInfo> mounts_by_point;
+    for (const auto& kv : mounts) {
+        if (!kv.second.mount_point.empty()) {
+            mounts_by_point[kv.second.mount_point] = kv.second;
+        }
+    }
 
     struct DsuEntry {
         std::string name;
@@ -1216,6 +1258,10 @@ void handle_list_dsu(const std::shared_ptr<ClientConn>& conn, uint32_t req_id) {
     };
 
     std::vector<DsuEntry> entries;
+    std::unordered_set<std::string> mapped_names;
+    std::unordered_set<std::string> seen_real_paths;
+
+    // 1. Live mapped DSU devices under /dev/block/mapper/*_gsi*
     DIR* dir = ::opendir("/dev/block/mapper");
     if (dir) {
         struct dirent* de = nullptr;
@@ -1247,9 +1293,117 @@ void handle_list_dsu(const std::shared_ptr<ClientConn>& conn, uint32_t req_id) {
             if (entry.fs_type.empty()) {
                 entry.fs_type = detect_fs_type(real_path);
             }
+            mapped_names.insert(name);
+            seen_real_paths.insert(real_path);
             entries.push_back(std::move(entry));
         }
         ::closedir(dir);
+    }
+
+    // 2. Installed DSU slots & backing images on disk (/metadata/gsi/dsu & /data/gsi/dsu)
+    std::set<std::string> slot_names;
+    const char* dsu_roots[] = {"/metadata/gsi/dsu", "/data/gsi/dsu"};
+    for (const char* root : dsu_roots) {
+        DIR* rdir = ::opendir(root);
+        if (!rdir) continue;
+        struct dirent* rde = nullptr;
+        while ((rde = ::readdir(rdir)) != nullptr) {
+            std::string sname = rde->d_name;
+            if (sname == "." || sname == "..") continue;
+            std::string full = std::string(root) + "/" + sname;
+            struct stat st{};
+            if (::stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                slot_names.insert(sname);
+            }
+        }
+        ::closedir(rdir);
+    }
+
+    constexpr int64_t kMinDsuImageBytes = 1024LL * 1024LL;  // 1 MiB
+    for (const auto& slot : slot_names) {
+        std::string meta_install_dir_file = "/metadata/gsi/dsu/" + slot + "/install_dir";
+        std::string install_dir = trim_trailing(read_small_text_file(meta_install_dir_file.c_str(), PATH_MAX));
+        while (install_dir.size() > 1 && install_dir.back() == '/') {
+            install_dir.pop_back();
+        }
+        if (install_dir.empty()) {
+            install_dir = "/data/gsi/dsu/" + slot;
+        }
+
+        DIR* idir = ::opendir(install_dir.c_str());
+        if (!idir) continue;
+        struct dirent* ide = nullptr;
+        while ((ide = ::readdir(idir)) != nullptr) {
+            std::string fname = ide->d_name;
+            if (fname == "." || fname == "..") continue;
+            if (ends_with(fname, ".tmp") ||
+                fname == "install_status" ||
+                fname == "lp_metadata" ||
+                fname == "boot_complete") {
+                continue;
+            }
+            if (!ends_with(fname, "_gsi") &&
+                !ends_with(fname, "_gsi.img") &&
+                !ends_with(fname, ".img")) {
+                continue;
+            }
+
+            std::string backing_path = install_dir + "/" + fname;
+            struct stat fst{};
+            if (::stat(backing_path.c_str(), &fst) != 0 || !S_ISREG(fst.st_mode)) {
+                continue;
+            }
+            int64_t fsize = static_cast<int64_t>(fst.st_size);
+            if (fsize < kMinDsuImageBytes) {
+                continue;
+            }
+
+            std::string part_name = fname;
+            if (ends_with(part_name, ".img") && part_name.size() > 4) {
+                part_name.resize(part_name.size() - 4);
+            }
+            if (mapped_names.find(part_name) != mapped_names.end()) {
+                continue;
+            }
+
+            std::string real_path = resolve_realpath(backing_path);
+            if (!seen_real_paths.insert(real_path).second) {
+                continue;
+            }
+
+            DsuEntry entry;
+            entry.name = slot + "/" + part_name;
+            entry.device_path = backing_path;
+            entry.real_path = real_path;
+            entry.size_bytes = fsize;
+            entry.read_only = 1u;
+
+            // Check if mounted via Avium loop mountpoint or any loop device backed by this file
+            std::string expected_mnt = "/data/local/tmp/avium_mounts/dsu_" + slot + "_" + part_name;
+            auto mpit = mounts_by_point.find(expected_mnt);
+            if (mpit != mounts_by_point.end()) {
+                entry.mount_point = mpit->second.mount_point;
+                entry.fs_type = mpit->second.fs_type;
+                entry.read_only = mpit->second.read_only ? 1u : 0u;
+            } else {
+                auto lbit = loop_backing.find(real_path);
+                if (lbit == loop_backing.end()) lbit = loop_backing.find(backing_path);
+                if (lbit != loop_backing.end()) {
+                    auto lmit = mounts.find(lbit->second);
+                    if (lmit != mounts.end()) {
+                        entry.mount_point = lmit->second.mount_point;
+                        entry.fs_type = lmit->second.fs_type;
+                        entry.read_only = lmit->second.read_only ? 1u : 0u;
+                    }
+                }
+            }
+
+            if (entry.fs_type.empty()) {
+                entry.fs_type = detect_fs_type(real_path);
+            }
+            entries.push_back(std::move(entry));
+        }
+        ::closedir(idir);
     }
 
     std::sort(entries.begin(), entries.end(),
@@ -1397,6 +1551,382 @@ void handle_probe_super(const std::shared_ptr<ClientConn>& conn, uint32_t req_id
         w.write_str(m.mount_point);
     }
     conn->send_frame(req_id, OP_PROBE_SUPER, FLAG_FINAL, w.bytes());
+}
+
+int read_exact_errno(int fd, uint8_t* buf, size_t len, bool& eof_hit) {
+    eof_hit = false;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t r = ::read(fd, buf + off, len - off);
+        if (r > 0) {
+            off += static_cast<size_t>(r);
+        } else if (r == 0) {
+            eof_hit = true;
+            return EINVAL;
+        } else {
+            if (errno == EINTR) continue;
+            return errno;
+        }
+    }
+    return 0;
+}
+
+int write_exact_errno(int fd, const uint8_t* buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = ::write(fd, buf + off, len - off);
+        if (w > 0) {
+            off += static_cast<size_t>(w);
+        } else if (w < 0) {
+            if (errno == EINTR) continue;
+            return errno;
+        } else {
+            return EIO;
+        }
+    }
+    return 0;
+}
+
+int skip_fd_bytes(int fd, uint64_t count, std::vector<uint8_t>& scratch) {
+    if (count == 0) return 0;
+    if (count <= static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+        if (::lseek(fd, static_cast<off_t>(count), SEEK_CUR) >= 0) {
+            return 0;
+        }
+        if (errno != ESPIPE) {
+            return errno;
+        }
+    }
+    uint64_t rem = count;
+    while (rem > 0) {
+        size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, scratch.size()));
+        bool eof_hit = false;
+        int err = read_exact_errno(fd, scratch.data(), chunk, eof_hit);
+        if (err != 0) return err;
+        rem -= chunk;
+    }
+    return 0;
+}
+
+void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
+                           const std::vector<uint8_t>& payload,
+                           const std::shared_ptr<JobCancelState>& cancel) {
+    BinReader r(payload);
+    std::string src_path;
+    std::string dst_path;
+    uint32_t chmod_mode = 0;
+    int32_t chown_uid = -1;
+    int32_t chown_gid = -1;
+    if (!r.read_str(src_path) || !r.read_str(dst_path) ||
+        !r.read_u32(chmod_mode) || !r.read_i32(chown_uid) || !r.read_i32(chown_gid) ||
+        src_path.empty() || dst_path.empty()) {
+        conn->send_error(req_id, OP_UNSPARSE_IMAGE, EINVAL, "Malformed OP_UNSPARSE_IMAGE request");
+        return;
+    }
+
+    int sfd = ::open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) {
+        int e = errno;
+        conn->send_error(req_id, OP_UNSPARSE_IMAGE, e, std::strerror(e));
+        return;
+    }
+
+    struct stat sst{};
+    if (::fstat(sfd, &sst) != 0) {
+        int e = errno;
+        ::close(sfd);
+        conn->send_error(req_id, OP_UNSPARSE_IMAGE, e, std::strerror(e));
+        return;
+    }
+
+    struct stat dst_pre{};
+    if (::stat(dst_path.c_str(), &dst_pre) == 0 &&
+        S_ISREG(sst.st_mode) && S_ISREG(dst_pre.st_mode) &&
+        sst.st_dev == dst_pre.st_dev && sst.st_ino == dst_pre.st_ino) {
+        ::close(sfd);
+        conn->send_error(req_id, OP_UNSPARSE_IMAGE, EINVAL, "Source and destination are identical");
+        return;
+    }
+
+    uint8_t fhdr[28];
+    bool eof_hit = false;
+    int hdr_err = read_exact_errno(sfd, fhdr, sizeof(fhdr), eof_hit);
+    if (hdr_err != 0) {
+        ::close(sfd);
+        conn->send_error(req_id, OP_UNSPARSE_IMAGE, hdr_err,
+                         eof_hit ? "Truncated sparse image header" : std::strerror(hdr_err));
+        return;
+    }
+
+    constexpr uint32_t kSparseMagic = 0xED26FF3Au;
+    constexpr uint16_t kChunkRaw = 0xCAC1u;
+    constexpr uint16_t kChunkFill = 0xCAC2u;
+    constexpr uint16_t kChunkDontCare = 0xCAC3u;
+    constexpr uint16_t kChunkCrc32 = 0xCAC4u;
+
+    uint32_t magic = decode_u32_le(fhdr + 0);
+    uint16_t major_ver = decode_u16_le(fhdr + 4);
+    uint16_t minor_ver = decode_u16_le(fhdr + 6);
+    uint16_t file_hdr_sz = decode_u16_le(fhdr + 8);
+    uint16_t chunk_hdr_sz = decode_u16_le(fhdr + 10);
+    uint32_t blk_sz = decode_u32_le(fhdr + 12);
+    uint32_t total_blks = decode_u32_le(fhdr + 16);
+    uint32_t total_chunks = decode_u32_le(fhdr + 20);
+    uint32_t image_checksum = decode_u32_le(fhdr + 24);
+    (void)minor_ver;
+    (void)image_checksum;
+
+    if (magic != kSparseMagic || major_ver != 1u ||
+        file_hdr_sz < 28u || chunk_hdr_sz < 12u ||
+        blk_sz == 0u || (blk_sz % 4u) != 0u) {
+        ::close(sfd);
+        conn->send_error(req_id, OP_UNSPARSE_IMAGE, EINVAL, "Invalid Android sparse image header");
+        return;
+    }
+
+    uint64_t total_raw_u64 = static_cast<uint64_t>(total_blks) * static_cast<uint64_t>(blk_sz);
+    if (total_raw_u64 > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        ::close(sfd);
+        conn->send_error(req_id, OP_UNSPARSE_IMAGE, EOVERFLOW, "Sparse image raw size overflow");
+        return;
+    }
+    int64_t total_raw_bytes = static_cast<int64_t>(total_raw_u64);
+
+    std::vector<uint8_t> buf(kCopyBufferBytes);
+    if (file_hdr_sz > 28u) {
+        int skip_err = skip_fd_bytes(sfd, static_cast<uint64_t>(file_hdr_sz - 28u), buf);
+        if (skip_err != 0) {
+            ::close(sfd);
+            conn->send_error(req_id, OP_UNSPARSE_IMAGE, skip_err, std::strerror(skip_err));
+            return;
+        }
+    }
+
+    int dfd = ::open(dst_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (dfd < 0) {
+        int e = errno;
+        ::close(sfd);
+        conn->send_error(req_id, OP_UNSPARSE_IMAGE, e, std::strerror(e));
+        return;
+    }
+
+    auto fail_cleanup = [&](int err, const char* msg) {
+        ::close(dfd);
+        ::close(sfd);
+        ::unlink(dst_path.c_str());
+        conn->send_error(req_id, OP_UNSPARSE_IMAGE, err, msg);
+    };
+
+    uint64_t last_progress_ms = now_mono_ms();
+    int64_t written_bytes = 0;
+
+    auto emit_progress_if_due = [&](int64_t cur_written) -> bool {
+        uint64_t now = now_mono_ms();
+        if (now - last_progress_ms < 100u) return true;
+        last_progress_ms = now;
+        BinWriter pw(16);
+        pw.write_i64(cur_written);
+        pw.write_i64(total_raw_bytes);
+        return conn->send_frame(req_id, OP_UNSPARSE_IMAGE, FLAG_STREAM_CHUNK, pw.bytes());
+    };
+
+    for (uint32_t ci = 0; ci < total_chunks; ++ci) {
+        if (cancel->cancelled.load(std::memory_order_acquire) ||
+            conn->closed.load(std::memory_order_acquire)) {
+            fail_cleanup(ECANCELED, "Cancelled");
+            return;
+        }
+
+        uint8_t chdr[12];
+        bool chunk_eof = false;
+        int cerr = read_exact_errno(sfd, chdr, sizeof(chdr), chunk_eof);
+        if (cerr != 0) {
+            fail_cleanup(cerr, chunk_eof ? "Truncated sparse chunk header" : std::strerror(cerr));
+            return;
+        }
+
+        uint16_t chunk_type = decode_u16_le(chdr + 0);
+        uint16_t reserved = decode_u16_le(chdr + 2);
+        uint32_t chunk_sz = decode_u32_le(chdr + 4);
+        uint32_t total_sz = decode_u32_le(chdr + 8);
+        (void)reserved;
+
+        if (total_sz < chunk_hdr_sz) {
+            fail_cleanup(EINVAL, "Malformed sparse chunk total_sz");
+            return;
+        }
+        if (chunk_hdr_sz > 12u) {
+            int skip_err = skip_fd_bytes(sfd, static_cast<uint64_t>(chunk_hdr_sz - 12u), buf);
+            if (skip_err != 0) {
+                fail_cleanup(skip_err, std::strerror(skip_err));
+                return;
+            }
+        }
+
+        uint64_t data_sz = static_cast<uint64_t>(total_sz) - static_cast<uint64_t>(chunk_hdr_sz);
+        uint64_t chunk_out_u64 = static_cast<uint64_t>(chunk_sz) * static_cast<uint64_t>(blk_sz);
+        if (chunk_out_u64 > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
+                                static_cast<uint64_t>(written_bytes)) {
+            fail_cleanup(EOVERFLOW, "Sparse chunk output overflow");
+            return;
+        }
+        int64_t chunk_out_bytes = static_cast<int64_t>(chunk_out_u64);
+
+        switch (chunk_type) {
+            case kChunkRaw: {
+                if (data_sz != chunk_out_u64) {
+                    fail_cleanup(EINVAL, "Sparse RAW chunk size mismatch");
+                    return;
+                }
+                int64_t rem = chunk_out_bytes;
+                while (rem > 0) {
+                    if (cancel->cancelled.load(std::memory_order_acquire) ||
+                        conn->closed.load(std::memory_order_acquire)) {
+                        fail_cleanup(ECANCELED, "Cancelled");
+                        return;
+                    }
+                    size_t want = static_cast<size_t>(std::min<int64_t>(rem, static_cast<int64_t>(buf.size())));
+                    bool data_eof = false;
+                    int rerr = read_exact_errno(sfd, buf.data(), want, data_eof);
+                    if (rerr != 0) {
+                        fail_cleanup(rerr, data_eof ? "Truncated sparse RAW chunk" : std::strerror(rerr));
+                        return;
+                    }
+                    int werr = write_exact_errno(dfd, buf.data(), want);
+                    if (werr != 0) {
+                        fail_cleanup(werr, std::strerror(werr));
+                        return;
+                    }
+                    rem -= static_cast<int64_t>(want);
+                    written_bytes += static_cast<int64_t>(want);
+                    if (!emit_progress_if_due(written_bytes)) {
+                        ::close(dfd);
+                        ::close(sfd);
+                        ::unlink(dst_path.c_str());
+                        return;
+                    }
+                }
+                break;
+            }
+            case kChunkFill: {
+                if (data_sz != 4u) {
+                    fail_cleanup(EINVAL, "Sparse FILL chunk data size must be 4");
+                    return;
+                }
+                uint8_t fill_bytes[4];
+                bool fill_eof = false;
+                int ferr = read_exact_errno(sfd, fill_bytes, sizeof(fill_bytes), fill_eof);
+                if (ferr != 0) {
+                    fail_cleanup(ferr, fill_eof ? "Truncated sparse FILL chunk" : std::strerror(ferr));
+                    return;
+                }
+                uint32_t fill_val = decode_u32_le(fill_bytes);
+                if (fill_val == 0u) {
+                    if (chunk_out_bytes > 0) {
+                        if (::lseek(dfd, static_cast<off_t>(chunk_out_bytes), SEEK_CUR) < 0) {
+                            fail_cleanup(errno, std::strerror(errno));
+                            return;
+                        }
+                    }
+                    written_bytes += chunk_out_bytes;
+                    if (!emit_progress_if_due(written_bytes)) {
+                        ::close(dfd);
+                        ::close(sfd);
+                        ::unlink(dst_path.c_str());
+                        return;
+                    }
+                } else {
+                    for (size_t off = 0; off + 4u <= buf.size(); off += 4u) {
+                        std::memcpy(buf.data() + off, fill_bytes, 4u);
+                    }
+                    int64_t rem = chunk_out_bytes;
+                    while (rem > 0) {
+                        if (cancel->cancelled.load(std::memory_order_acquire) ||
+                            conn->closed.load(std::memory_order_acquire)) {
+                            fail_cleanup(ECANCELED, "Cancelled");
+                            return;
+                        }
+                        size_t want = static_cast<size_t>(std::min<int64_t>(rem, static_cast<int64_t>(buf.size())));
+                        int werr = write_exact_errno(dfd, buf.data(), want);
+                        if (werr != 0) {
+                            fail_cleanup(werr, std::strerror(werr));
+                            return;
+                        }
+                        rem -= static_cast<int64_t>(want);
+                        written_bytes += static_cast<int64_t>(want);
+                        if (!emit_progress_if_due(written_bytes)) {
+                            ::close(dfd);
+                            ::close(sfd);
+                            ::unlink(dst_path.c_str());
+                            return;
+                        }
+                    }
+                }
+                break;
+            }
+            case kChunkDontCare: {
+                if (data_sz > 0) {
+                    int skip_err = skip_fd_bytes(sfd, data_sz, buf);
+                    if (skip_err != 0) {
+                        fail_cleanup(skip_err, std::strerror(skip_err));
+                        return;
+                    }
+                }
+                if (chunk_out_bytes > 0) {
+                    if (::lseek(dfd, static_cast<off_t>(chunk_out_bytes), SEEK_CUR) < 0) {
+                        fail_cleanup(errno, std::strerror(errno));
+                        return;
+                    }
+                }
+                written_bytes += chunk_out_bytes;
+                if (!emit_progress_if_due(written_bytes)) {
+                    ::close(dfd);
+                    ::close(sfd);
+                    ::unlink(dst_path.c_str());
+                    return;
+                }
+                break;
+            }
+            case kChunkCrc32: {
+                if (data_sz > 0) {
+                    int skip_err = skip_fd_bytes(sfd, data_sz, buf);
+                    if (skip_err != 0) {
+                        fail_cleanup(skip_err, std::strerror(skip_err));
+                        return;
+                    }
+                }
+                break;
+            }
+            default:
+                fail_cleanup(EINVAL, "Unknown Android sparse chunk type");
+                return;
+        }
+    }
+
+    if (::ftruncate(dfd, static_cast<off_t>(total_raw_bytes)) != 0) {
+        fail_cleanup(errno, std::strerror(errno));
+        return;
+    }
+    if (chmod_mode != 0) {
+        ::fchmod(dfd, static_cast<mode_t>(chmod_mode));
+    }
+    if (chown_uid >= 0 && chown_gid >= 0) {
+        if (::fchown(dfd, static_cast<uid_t>(chown_uid), static_cast<gid_t>(chown_gid)) != 0) {
+            log_msg(LogLevel::Warn, "fchown failed on %s: %s", dst_path.c_str(), std::strerror(errno));
+        }
+    }
+    ::fsync(dfd);
+    ::close(dfd);
+    ::close(sfd);
+
+    std::string detected_fs_type = detect_fs_type(dst_path);
+    uint8_t is_lp_super = (detected_fs_type == "lp_super") ? 1u : 0u;
+
+    BinWriter fw(16 + detected_fs_type.size());
+    fw.write_i64(total_raw_bytes);
+    fw.write_str(detected_fs_type);
+    fw.write_u8(is_lp_super);
+    conn->send_frame(req_id, OP_UNSPARSE_IMAGE, FLAG_FINAL, fw.bytes());
 }
 
 bool make_cloexec_pipe(int fds[2]) {
@@ -1621,6 +2151,9 @@ void dispatch_worker_request(const std::shared_ptr<ClientConn>& conn,
             break;
         case OP_PROBE_SUPER:
             handle_probe_super(conn, req_id, payload, cancel);
+            break;
+        case OP_UNSPARSE_IMAGE:
+            handle_unsparse_image(conn, req_id, payload, cancel);
             break;
         case OP_EXEC:
             handle_exec(conn, req_id, payload, cancel);

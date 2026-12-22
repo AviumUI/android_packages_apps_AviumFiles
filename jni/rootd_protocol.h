@@ -37,6 +37,7 @@ constexpr uint16_t OP_FILE_OP = 0x0014u;
 constexpr uint16_t OP_LIST_PARTITIONS = 0x0020u;
 constexpr uint16_t OP_LIST_DSU = 0x0021u;
 constexpr uint16_t OP_PROBE_SUPER = 0x0022u;
+constexpr uint16_t OP_UNSPARSE_IMAGE = 0x0023u;
 
 constexpr uint16_t OP_EXEC = 0x0030u;
 

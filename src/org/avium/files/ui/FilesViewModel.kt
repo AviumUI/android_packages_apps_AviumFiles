@@ -17,7 +17,10 @@
 package org.avium.files.ui
 
 import android.app.Application
+import android.content.ComponentName
+import android.content.Intent
 import android.content.UriPermission
+import androidx.core.content.FileProvider
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -44,6 +47,7 @@ import org.avium.files.R
 import org.avium.files.data.ActiveImageMount
 import org.avium.files.data.ApkInspector
 import org.avium.files.data.ApkInstallOutcome
+import org.avium.files.data.ArchiveBrowseSession
 import org.avium.files.data.ArchiveEngine
 import org.avium.files.data.BookmarkItem
 import org.avium.files.data.BookmarkStore
@@ -61,6 +65,8 @@ import org.avium.files.data.LpPartitionInfo
 import org.avium.files.data.OperationProgress
 import org.avium.files.data.PrivilegedBackend
 import org.avium.files.data.PrivilegedCapabilities
+import org.avium.files.data.SparseSuperImageException
+import org.avium.files.data.TaskNotificationManager
 import org.avium.files.data.SafAccessHelper
 import org.avium.files.data.SortField
 import org.avium.files.data.SortOrder
@@ -73,7 +79,9 @@ import org.avium.files.data.ViewMode
 import org.avium.files.data.VolumeKind
 import org.avium.files.data.ZipEntryItem
 import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Immutable
 data class DsuFbePromptState(
@@ -125,6 +133,8 @@ data class FilesUiState(
     val needsAndroidDataSafAccess: Boolean = false,
     val isSafBackedDirectory: Boolean = false,
     val authorizedAndroidDataSubdirs: List<String> = emptyList(),
+    // Seamless in-place archive browsing session
+    val archiveSession: ArchiveBrowseSession? = null,
 )
 
 private data class DirectoryLoadOutcome(
@@ -142,6 +152,7 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     private val fileRepo = FileRepository(appContext)
     private val bookmarkStore = BookmarkStore(appContext)
     private val privilegedBackend = PrivilegedBackend(appContext)
+    val taskNotifications = TaskNotificationManager(appContext)
 
     private val _uiState = MutableStateFlow(FilesUiState())
     val uiState: StateFlow<FilesUiState> = _uiState.asStateFlow()
@@ -155,6 +166,20 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         private const val CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
         private const val CACHE_MAX_BYTES = 100L * 1024L * 1024L
         private const val PRIMARY_DOC_PREFIX = "primary:"
+        const val ARCHIVE_PATH_PREFIX = "archive://"
+
+        fun isArchiveVirtualPath(path: String): Boolean = path.startsWith(ARCHIVE_PATH_PREFIX)
+
+        fun makeArchiveVirtualPath(archivePath: String, innerPath: String): String =
+            "$ARCHIVE_PATH_PREFIX$archivePath::$innerPath"
+
+        fun parseArchiveVirtualPath(path: String): Pair<String, String>? {
+            if (!path.startsWith(ARCHIVE_PATH_PREFIX)) return null
+            val rest = path.removePrefix(ARCHIVE_PATH_PREFIX)
+            val sep = rest.indexOf("::")
+            if (sep <= 0) return null
+            return rest.substring(0, sep) to rest.substring(sep + 2)
+        }
     }
 
     private var refreshJob: Job? = null
@@ -164,6 +189,16 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     private var categoryJob: Job? = null
     private var toolsJob: Job? = null
     private var capabilitiesJob: Job? = null
+    private var archiveEnterJob: Job? = null
+    private var archivePreviewJob: Job? = null
+
+    private var activeTaskJob: Job? = null
+    private val activeTaskCancelled = AtomicBoolean(false)
+    private var activeTaskId: String = "active"
+
+    private val archiveTreeLock = Any()
+    private var archiveTreeCache: Map<String, List<FileItem>> = emptyMap()
+    private var archiveAllFlatItems: List<FileItem> = emptyList()
 
     private var lastKnownPermission: Boolean? = null
     private var lastToolsRefreshMs: Long = 0L
@@ -202,9 +237,52 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(capabilities = caps) }
             }
         }
+        TaskNotificationManager.onCancelRequested = { cancelActiveTask() }
         refreshAll()
         detectCapabilitiesLightweight()
         scheduleBackgroundCacheCleanup()
+    }
+
+    fun cancelActiveTask() {
+        activeTaskCancelled.set(true)
+        activeTaskJob?.cancel()
+        activeTaskJob = null
+        val tid = activeTaskId
+        _uiState.update { it.copy(progress = null) }
+        taskNotifications.cancelNotification(tid)
+        emitMessage(appContext.getString(R.string.task_cancelled))
+    }
+
+    private fun beginTask(taskId: String, initialProgress: OperationProgress) {
+        activeTaskCancelled.set(false)
+        activeTaskId = taskId
+        val tagged = initialProgress.copy(id = taskId)
+        _uiState.update { it.copy(progress = tagged) }
+        taskNotifications.showOrUpdateProgress(tagged)
+    }
+
+    private fun updateTaskProgress(progress: OperationProgress) {
+        if (activeTaskCancelled.get()) return
+        val tagged = if (progress.id.isBlank()) progress.copy(id = activeTaskId) else progress
+        _uiState.update { it.copy(progress = tagged) }
+        taskNotifications.showOrUpdateProgress(tagged)
+    }
+
+    private fun finishTask(taskId: String, title: String, message: String?, isError: Boolean = false) {
+        _uiState.update { it.copy(progress = null) }
+        activeTaskJob = null
+        if (activeTaskCancelled.get()) {
+            taskNotifications.cancelNotification(taskId)
+        } else if (message != null) {
+            taskNotifications.showCompleted(taskId, title, message, isError = isError)
+        } else {
+            taskNotifications.cancelNotification(taskId)
+        }
+    }
+
+    private fun estimateEtaSeconds(bytesDone: Long, totalBytes: Long, speedBps: Long): Long {
+        if (totalBytes <= 0L || speedBps <= 0L || bytesDone >= totalBytes) return -1L
+        return ((totalBytes - bytesDone) / speedBps).coerceAtLeast(0L)
     }
 
     private fun detectCapabilitiesLightweight() {
@@ -280,6 +358,7 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        TaskNotificationManager.onCancelRequested = null
         privilegedBackend.unbind()
         super.onCleared()
     }
@@ -364,6 +443,7 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             // Emit immediately so Home & Browser populate in < 50 ms
+            val inArchive = _uiState.value.archiveSession != null
             _uiState.update {
                 it.copy(
                     hasAllFilesAccess = hasAccess,
@@ -371,11 +451,11 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                     activeVolume = resolvedVolume,
                     bookmarks = bookmarks,
                     currentPath = resolvedPath,
-                    isLoading = resolvedPath.isNotBlank(),
+                    isLoading = !inArchive && resolvedPath.isNotBlank(),
                 )
             }
 
-            if (resolvedPath.isNotBlank()) {
+            if (!inArchive && resolvedPath.isNotBlank()) {
                 loadDirectory(resolvedPath, hasCached = false)
             }
 
@@ -507,6 +587,8 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openVolume(volume: StorageVolumeItem) {
         searchJob?.cancel()
+        archiveEnterJob?.cancel()
+        clearArchiveCacheLocked()
         val cleanTarget = if (volume.path == "/") "/" else volume.path.trimEnd('/')
         val cached = getCachedDir(cleanTarget)
         _uiState.update {
@@ -524,6 +606,7 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 needsAndroidDataSafAccess = false,
                 isSafBackedDirectory = false,
                 authorizedAndroidDataSubdirs = emptyList(),
+                archiveSession = null,
             )
         }
         loadDirectory(cleanTarget, hasCached = cached != null)
@@ -536,6 +619,8 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     fun navigateTo(path: String) {
         if (path.isBlank()) return
         searchJob?.cancel()
+        archiveEnterJob?.cancel()
+        clearArchiveCacheLocked()
         val state = _uiState.value
         val cleanTarget = if (path == "/") "/" else path.trimEnd('/')
 
@@ -577,12 +662,14 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 needsAndroidDataSafAccess = false,
                 isSafBackedDirectory = false,
                 authorizedAndroidDataSubdirs = emptyList(),
+                archiveSession = null,
             )
         }
         loadDirectory(cleanTarget, hasCached = cached != null)
     }
 
     fun navigateUp(): Boolean {
+        if (navigateArchiveUp()) return true
         val state = _uiState.value
         val rawRoot = state.activeVolume?.path ?: return false
         val root = if (rawRoot == "/") "/" else rawRoot.trimEnd('/')
@@ -597,6 +684,431 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         val target = if (root != "/" && parent.length < root.length) root else parent
         navigateTo(target)
         return true
+    }
+
+    // =========================================================================
+    // Seamless Folder-Like Archive Browsing
+    // =========================================================================
+
+    private fun clearArchiveCacheLocked() = synchronized(archiveTreeLock) {
+        archiveTreeCache = emptyMap()
+        archiveAllFlatItems = emptyList()
+    }
+
+    fun enterArchive(item: FileItem, onEntered: () -> Unit = {}) {
+        archiveEnterJob?.cancel()
+        loadDirJob?.cancel()
+        searchJob?.cancel()
+        val stateBefore = _uiState.value
+        val parentDir = File(item.path).parent?.takeIf { it.isNotBlank() }
+            ?: stateBefore.archiveSession?.parentDirPath?.takeIf { it.isNotBlank() }
+            ?: stateBefore.currentPath
+        archiveEnterJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoading = true,
+                    isStreamingMore = false,
+                    isRefreshingSubtle = false,
+                    selectedPaths = emptySet(),
+                    searchQuery = "",
+                    isSearching = false,
+                    searchResults = emptyList(),
+                )
+            }
+            val listResult = withContext(Dispatchers.IO) {
+                val readable = resolveReadablePath(item.path)
+                ArchiveEngine.listArchiveEntries(readable).map { pair ->
+                    Triple(readable, pair.first, pair.second)
+                }
+            }
+            listResult.onSuccess { (readablePath, formatLabel, rawEntries) ->
+                val curState = _uiState.value
+                val (treeMap, flatItems, totalFiles, totalUncompressed) = withContext(Dispatchers.Default) {
+                    buildArchiveVirtualTree(
+                        archivePath = readablePath,
+                        rawEntries = rawEntries,
+                        sortField = curState.sortField,
+                        sortOrder = curState.sortOrder,
+                        foldersFirst = curState.foldersFirst,
+                    )
+                }
+                val session = ArchiveBrowseSession(
+                    archivePath = readablePath,
+                    archiveName = item.name,
+                    formatLabel = formatLabel,
+                    allEntries = rawEntries,
+                    innerPath = "",
+                    parentDirPath = parentDir,
+                    totalEntryCount = totalFiles,
+                    totalUncompressedBytes = totalUncompressed,
+                )
+                synchronized(archiveTreeLock) {
+                    archiveTreeCache = treeMap
+                    archiveAllFlatItems = flatItems
+                }
+                val rootItems = treeMap[""].orEmpty()
+                _uiState.update {
+                    it.copy(
+                        archiveSession = session,
+                        entries = rootItems,
+                        isLoading = false,
+                        isStreamingMore = false,
+                        isRefreshingSubtle = false,
+                        selectedPaths = emptySet(),
+                        searchQuery = "",
+                        isSearching = false,
+                        searchResults = emptyList(),
+                        needsAndroidDataSafAccess = false,
+                    )
+                }
+                onEntered()
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoading = false) }
+                emitError(err)
+            }
+        }
+    }
+
+    fun openZipPreview(item: FileItem, onEntered: () -> Unit = {}) {
+        enterArchive(item, onEntered)
+    }
+
+    fun closeZipPreview() {
+        exitArchive()
+    }
+
+    fun navigateArchiveInner(innerPath: String) {
+        val session = _uiState.value.archiveSession ?: return
+        val cleanInner = innerPath.trim('/').replace('\\', '/')
+        val items = synchronized(archiveTreeLock) {
+            archiveTreeCache[cleanInner].orEmpty()
+        }
+        _uiState.update {
+            it.copy(
+                archiveSession = session.copy(innerPath = cleanInner),
+                entries = items,
+                selectedPaths = emptySet(),
+                searchQuery = "",
+                isSearching = false,
+                searchResults = emptyList(),
+            )
+        }
+    }
+
+    fun navigateArchiveUp(): Boolean {
+        val session = _uiState.value.archiveSession ?: return false
+        val cleanInner = session.innerPath.trim('/')
+        if (cleanInner.isNotEmpty()) {
+            val parentInner = cleanInner.substringBeforeLast('/', "")
+            navigateArchiveInner(parentInner)
+            return true
+        }
+        exitArchive()
+        return true
+    }
+
+    fun exitArchive(targetRealPath: String? = null) {
+        val session = _uiState.value.archiveSession
+        val fallbackPath = targetRealPath?.takeIf { it.isNotBlank() }
+            ?: session?.parentDirPath?.takeIf { it.isNotBlank() }
+            ?: _uiState.value.currentPath
+        clearArchiveCacheLocked()
+        _uiState.update {
+            it.copy(
+                archiveSession = null,
+                selectedPaths = emptySet(),
+                searchQuery = "",
+                isSearching = false,
+                searchResults = emptyList(),
+            )
+        }
+        if (fallbackPath.isNotBlank()) {
+            navigateTo(fallbackPath)
+        }
+    }
+
+    fun extractSingleArchiveEntryToCache(
+        archivePath: String,
+        innerEntryPath: String,
+        onReady: (File) -> Unit,
+    ) {
+        archivePreviewJob?.cancel()
+        archivePreviewJob = viewModelScope.launch {
+            val cleanInner = innerEntryPath.trim('/').replace('\\', '/')
+            val leafName = cleanInner.substringAfterLast('/').ifBlank { "entry" }
+            val cacheRoot = File(appContext.cacheDir, "archive_preview")
+            val keyHash = sha256Short("$archivePath::$cleanInner")
+            val entryCacheDir = File(cacheRoot, keyHash)
+            val directCached = File(entryCacheDir, cleanInner)
+            val leafCached = File(entryCacheDir, leafName)
+
+            val existing = withContext(Dispatchers.IO) {
+                when {
+                    directCached.exists() && directCached.isFile && directCached.length() >= 0L -> directCached
+                    leafCached.exists() && leafCached.isFile && leafCached.length() >= 0L -> leafCached
+                    else -> null
+                }
+            }
+            if (existing != null) {
+                onReady(existing)
+                return@launch
+            }
+
+            val label = appContext.getString(R.string.archive_preview_loading)
+            activeTaskCancelled.set(false)
+            _uiState.update {
+                it.copy(
+                    progress = OperationProgress(
+                        label = label,
+                        current = 0,
+                        total = 0,
+                        currentFileName = leafName,
+                        cancellable = true,
+                        id = "archive_preview",
+                    ),
+                )
+            }
+            val extractedRes = withContext(Dispatchers.IO) {
+                runCatching {
+                    entryCacheDir.mkdirs()
+                    ArchiveEngine.extractArchive(
+                        archiveFile = File(archivePath),
+                        destDir = entryCacheDir,
+                        singleEntryName = cleanInner,
+                        isCancelled = { activeTaskCancelled.get() },
+                    ).getOrThrow()
+                    when {
+                        directCached.exists() && directCached.isFile -> directCached
+                        leafCached.exists() && leafCached.isFile -> leafCached
+                        else -> entryCacheDir.walkTopDown().firstOrNull { it.isFile }
+                            ?: throw IllegalStateException("Extracted file not found: $leafName")
+                    }
+                }
+            }
+            _uiState.update { it.copy(progress = null) }
+            extractedRes.onSuccess { file ->
+                onReady(file)
+            }.onFailure { err ->
+                if (err !is CancellationException) emitError(err)
+            }
+        }
+    }
+
+    fun extractArchiveSelection(
+        intoSubfolder: Boolean = true,
+        explicitInnerPaths: Set<String>? = null,
+    ) {
+        val session = _uiState.value.archiveSession ?: return
+        val parentDir = session.parentDirPath.ifBlank { _uiState.value.currentPath }
+        if (parentDir.isBlank()) return
+
+        val rawSelectedInner = explicitInnerPaths ?: _uiState.value.selectedPaths
+            .mapNotNull { parseArchiveVirtualPath(it)?.second }
+            .filter { it.isNotBlank() }
+            .toSet()
+
+        val taskId = "extract_archive_${SystemClock.elapsedRealtime()}"
+        val label = appContext.getString(R.string.action_extract)
+        val baseName = suggestedExtractSubfolderName(session.archiveName)
+
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch {
+            _uiState.update { it.copy(selectedPaths = emptySet()) }
+            beginTask(
+                taskId = taskId,
+                initialProgress = OperationProgress(
+                    label = label,
+                    current = 0,
+                    total = if (rawSelectedInner.isNotEmpty()) rawSelectedInner.size else session.totalEntryCount.coerceAtLeast(1),
+                    currentFileName = session.archiveName,
+                    totalBytes = if (rawSelectedInner.isEmpty()) session.totalUncompressedBytes else 0L,
+                    cancellable = true,
+                    id = taskId,
+                ),
+            )
+            val result = withContext(Dispatchers.IO) {
+                val destDirPath = if (!intoSubfolder) {
+                    parentDir
+                } else {
+                    uniqueDestinationDir(parentDir, baseName)
+                }
+                val targetDestDirPath = if (SafAccessHelper.isRestrictedAndroidDataPath(destDirPath) &&
+                    !File(parentDir).canWrite()
+                ) {
+                    val fallbackRoot = File(
+                        PrivilegedBackend.defaultDumpDirectory().parentFile ?: File("/storage/emulated/0/Download"),
+                        "AviumExtracted",
+                    ).apply { mkdirs() }
+                    uniqueDestinationDir(fallbackRoot.absolutePath, baseName)
+                } else {
+                    destDirPath
+                }
+                val destFile = File(targetDestDirPath).apply { mkdirs() }
+                val archiveFile = File(session.archivePath)
+
+                if (rawSelectedInner.isNotEmpty()) {
+                    val expanded = LinkedHashSet<String>()
+                    for (sel in rawSelectedInner) {
+                        val normSel = sel.trim('/')
+                        expanded.add(normSel)
+                        val prefix = "$normSel/"
+                        for (entry in session.allEntries) {
+                            val normEntry = entry.name.replace('\\', '/').trim('/')
+                            if (normEntry == normSel || normEntry.startsWith(prefix)) {
+                                expanded.add(entry.name)
+                            }
+                        }
+                    }
+                    ArchiveEngine.extractSelectedEntries(
+                        archiveFile = archiveFile,
+                        entryPaths = expanded,
+                        destDir = destFile,
+                        isCancelled = { activeTaskCancelled.get() },
+                        onProgress = { p -> updateTaskProgress(p.copy(label = label, id = taskId)) },
+                    )
+                } else {
+                    ArchiveEngine.extractArchive(
+                        archiveFile = archiveFile,
+                        destDir = destFile,
+                        singleEntryName = null,
+                        selectedEntries = null,
+                        isCancelled = { activeTaskCancelled.get() },
+                        onProgress = { p -> updateTaskProgress(p.copy(label = label, id = taskId)) },
+                    )
+                }
+            }
+
+            if (activeTaskCancelled.get()) {
+                finishTask(taskId, label, null)
+                return@launch
+            }
+            result.onSuccess { count ->
+                val doneMsg = appContext.getString(R.string.task_completed_extract, count)
+                finishTask(taskId, label, doneMsg, isError = false)
+                emitMessage(doneMsg)
+                invalidateDirCache(parentDir)
+            }.onFailure { err ->
+                if (err is CancellationException) {
+                    finishTask(taskId, label, null)
+                } else {
+                    val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                    finishTask(taskId, label, detail, isError = true)
+                    emitError(err)
+                }
+            }
+        }
+    }
+
+    private data class ArchiveTreeBuildResult(
+        val treeMap: Map<String, List<FileItem>>,
+        val flatItems: List<FileItem>,
+        val totalFileCount: Int,
+        val totalUncompressedBytes: Long,
+    )
+
+    private fun buildArchiveVirtualTree(
+        archivePath: String,
+        rawEntries: List<ZipEntryItem>,
+        sortField: SortField,
+        sortOrder: SortOrder,
+        foldersFirst: Boolean,
+    ): ArchiveTreeBuildResult {
+        val explicitEntries = HashMap<String, ZipEntryItem>(rawEntries.size)
+        val dirSet = LinkedHashSet<String>()
+        val childrenByParent = HashMap<String, LinkedHashSet<String>>()
+        val dirTimestamps = HashMap<String, Long>()
+        var totalFiles = 0
+        var totalBytes = 0L
+
+        fun registerChild(parentPath: String, childPath: String) {
+            childrenByParent.getOrPut(parentPath) { LinkedHashSet() }.add(childPath)
+        }
+
+        fun ensureAncestors(normPath: String, timestamp: Long) {
+            var cur = normPath
+            while (true) {
+                val slash = cur.lastIndexOf('/')
+                val parent = if (slash > 0) cur.substring(0, slash) else ""
+                registerChild(parent, cur)
+                if (parent.isEmpty()) break
+                dirSet.add(parent)
+                if (timestamp > (dirTimestamps[parent] ?: 0L)) {
+                    dirTimestamps[parent] = timestamp
+                }
+                cur = parent
+            }
+        }
+
+        for (entry in rawEntries) {
+            val cleaned = entry.name
+                .replace('\\', '/')
+                .trim('/')
+                .split('/')
+                .filter { it.isNotEmpty() && it != "." && it != ".." }
+                .joinToString("/")
+            if (cleaned.isEmpty()) continue
+
+            explicitEntries[cleaned] = entry
+            if (entry.isDirectory) {
+                dirSet.add(cleaned)
+                if (entry.lastModifiedMillis > (dirTimestamps[cleaned] ?: 0L)) {
+                    dirTimestamps[cleaned] = entry.lastModifiedMillis
+                }
+            } else {
+                totalFiles++
+                totalBytes += entry.sizeBytes.coerceAtLeast(0L)
+            }
+            ensureAncestors(cleaned, entry.lastModifiedMillis)
+        }
+
+        val treeMap = HashMap<String, List<FileItem>>(childrenByParent.size + 1)
+        val flatItems = ArrayList<FileItem>(explicitEntries.size + dirSet.size)
+
+        val allParents = LinkedHashSet<String>()
+        allParents.add("")
+        allParents.addAll(childrenByParent.keys)
+        allParents.addAll(dirSet)
+
+        for (parent in allParents) {
+            val childPaths = childrenByParent[parent].orEmpty()
+            val items = ArrayList<FileItem>(childPaths.size)
+            for (childPath in childPaths) {
+                val explicit = explicitEntries[childPath]
+                val isDir = childPath in dirSet || (explicit?.isDirectory == true)
+                val segName = childPath.substringAfterLast('/')
+                val directChildCount = if (isDir) (childrenByParent[childPath]?.size ?: 0) else -1
+                val item = FileItem(
+                    path = makeArchiveVirtualPath(archivePath, childPath),
+                    name = segName,
+                    isDirectory = isDir,
+                    sizeBytes = if (isDir) 0L else (explicit?.sizeBytes ?: 0L),
+                    lastModifiedMillis = explicit?.lastModifiedMillis ?: dirTimestamps[childPath] ?: 0L,
+                    extension = if (isDir) "" else FileRepository.getExtension(segName),
+                    mimeType = FileRepository.resolveMimeType(segName, isDir),
+                    isHidden = segName.startsWith("."),
+                    isSymlink = false,
+                    childCount = directChildCount,
+                    permissions = "",
+                    canRead = true,
+                    canWrite = false,
+                )
+                items.add(item)
+                flatItems.add(item)
+            }
+            treeMap[parent] = FileRepository.sortFileItems(items, sortField, sortOrder, foldersFirst)
+        }
+
+        return ArchiveTreeBuildResult(
+            treeMap = treeMap,
+            flatItems = flatItems,
+            totalFileCount = totalFiles,
+            totalUncompressedBytes = totalBytes,
+        )
+    }
+
+    private fun sha256Short(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.take(8).joinToString("") { "%02x".format(it) }
     }
 
     private suspend fun listDirectoryOutcome(
@@ -917,24 +1429,66 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     // Image Mounting, super.img, External Disks, FS Repair, DSU, Dumper
     // =========================================================================
 
-    fun mountImageFile(path: String, readOnly: Boolean = true, onMountedNavigate: ((String) -> Unit)? = null) {
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    progress = OperationProgress(
-                        label = appContext.getString(R.string.action_mount_image),
-                        current = 0,
-                        total = 1,
-                        currentFileName = File(path).name,
-                    ),
-                )
-            }
-            val result = privilegedBackend.mountImageFile(path, readOnly = readOnly)
-            _uiState.update { it.copy(progress = null) }
+    fun mountImageFile(
+        path: String,
+        readOnly: Boolean = true,
+        onSparseSuperDetected: ((String) -> Unit)? = null,
+        onMountedNavigate: ((String) -> Unit)? = null,
+    ) {
+        val taskId = "mount_image_${SystemClock.elapsedRealtime()}"
+        val label = appContext.getString(R.string.action_mount_image)
+        val unsparseLabel = appContext.getString(R.string.msg_unsparsing_image)
+        val fileName = File(path).name
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch {
+            beginTask(
+                taskId = taskId,
+                initialProgress = OperationProgress(
+                    label = label,
+                    current = 0,
+                    total = 0,
+                    currentFileName = fileName,
+                    cancellable = false,
+                    id = taskId,
+                ),
+            )
+            val result = privilegedBackend.mountImageFile(
+                filePath = path,
+                readOnly = readOnly,
+                onProgress = { bytesDone, totalBytes, speedBps ->
+                    val pct = if (totalBytes > 0L) ((bytesDone * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
+                    updateTaskProgress(
+                        OperationProgress(
+                            label = unsparseLabel,
+                            current = pct,
+                            total = if (totalBytes > 0L) 100 else 0,
+                            currentFileName = fileName,
+                            bytesProcessed = bytesDone,
+                            totalBytes = totalBytes,
+                            speedBytesPerSec = speedBps,
+                            etaSeconds = estimateEtaSeconds(bytesDone, totalBytes, speedBps),
+                            cancellable = false,
+                            id = taskId,
+                        ),
+                    )
+                },
+            )
             result.onSuccess { mount ->
-                emitMessage(appContext.getString(R.string.msg_image_mounted, mount.mountPoint))
+                val msg = appContext.getString(R.string.msg_image_mounted, mount.mountPoint)
+                finishTask(taskId, label, msg, isError = false)
+                emitMessage(msg)
                 onMountedNavigate?.invoke(mount.mountPoint)
-            }.onFailure { emitError(it) }
+            }.onFailure { err ->
+                if (err is SparseSuperImageException) {
+                    finishTask(taskId, label, null)
+                    emitMessage(appContext.getString(R.string.msg_simg_opened_as_super))
+                    onSparseSuperDetected?.invoke(err.imagePath)
+                } else {
+                    val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                    finishTask(taskId, label, detail, isError = true)
+                    emitError(err)
+                }
+            }
         }
     }
 
@@ -967,44 +1521,64 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun extractSuperPartition(superInfo: SuperImageInfo, partition: LpPartitionInfo) {
-        viewModelScope.launch {
+        val taskId = "extract_super_${SystemClock.elapsedRealtime()}"
+        val label = appContext.getString(R.string.super_action_extract_img)
+        val outName = "${partition.name}.img"
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch {
             val destDir = withContext(Dispatchers.IO) {
                 PrivilegedBackend.defaultDumpDirectory().apply { mkdirs() }
             }
-            val destFile = File(destDir, "${partition.name}.img")
-            val label = appContext.getString(R.string.super_action_extract_img)
-            _uiState.update {
-                it.copy(
-                    progress = OperationProgress(
-                        label = label,
-                        current = 0,
-                        total = 100,
-                        currentFileName = "${partition.name}.img",
-                    ),
-                )
-            }
+            val destFile = File(destDir, outName)
+            val startedMs = SystemClock.elapsedRealtime()
+            beginTask(
+                taskId = taskId,
+                initialProgress = OperationProgress(
+                    label = label,
+                    current = 0,
+                    total = 100,
+                    currentFileName = outName,
+                    cancellable = true,
+                    id = taskId,
+                ),
+            )
             val res = SuperImageEngine.extractLogicalPartition(
                 superInfo = superInfo,
                 partition = partition,
                 destFile = destFile,
                 backend = privilegedBackend,
             ) { written, total ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(1L)
+                val speed = (written * 1000L) / elapsedMs
                 val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 100) else 0
-                _uiState.update {
-                    it.copy(
-                        progress = OperationProgress(
-                            label = label,
-                            current = pct,
-                            total = 100,
-                            currentFileName = "${partition.name}.img ($pct%)",
-                        ),
-                    )
+                updateTaskProgress(
+                    OperationProgress(
+                        label = label,
+                        current = pct,
+                        total = 100,
+                        currentFileName = outName,
+                        bytesProcessed = written,
+                        totalBytes = total,
+                        speedBytesPerSec = speed,
+                        etaSeconds = estimateEtaSeconds(written, total, speed),
+                        cancellable = true,
+                        id = taskId,
+                    ),
+                )
+            }
+            res.onSuccess { out ->
+                val msg = appContext.getString(R.string.msg_super_extracted, out.absolutePath)
+                finishTask(taskId, label, msg, isError = false)
+                emitMessage(msg)
+            }.onFailure { err ->
+                if (err is CancellationException) {
+                    finishTask(taskId, label, null)
+                } else {
+                    val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                    finishTask(taskId, label, detail, isError = true)
+                    emitError(err)
                 }
             }
-            _uiState.update { it.copy(progress = null) }
-            res.onSuccess { out ->
-                emitMessage(appContext.getString(R.string.msg_super_extracted, out.absolutePath))
-            }.onFailure { emitError(it) }
         }
     }
 
@@ -1013,41 +1587,60 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         partition: LpPartitionInfo,
         onMountedNavigate: (String) -> Unit,
     ) {
-        viewModelScope.launch {
-            val label = appContext.getString(R.string.super_action_mount_browse)
-            _uiState.update {
-                it.copy(
-                    progress = OperationProgress(
-                        label = label,
-                        current = 0,
-                        total = 100,
-                        currentFileName = partition.name,
-                    ),
-                )
-            }
+        val taskId = "mount_super_${SystemClock.elapsedRealtime()}"
+        val label = appContext.getString(R.string.super_action_mount_browse)
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch {
+            val startedMs = SystemClock.elapsedRealtime()
+            beginTask(
+                taskId = taskId,
+                initialProgress = OperationProgress(
+                    label = label,
+                    current = 0,
+                    total = 100,
+                    currentFileName = partition.name,
+                    cancellable = true,
+                    id = taskId,
+                ),
+            )
             val res = SuperImageEngine.mountLogicalPartition(
                 context = appContext,
                 superInfo = superInfo,
                 partition = partition,
                 backend = privilegedBackend,
             ) { written, total ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(1L)
+                val speed = (written * 1000L) / elapsedMs
                 val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 100) else 0
-                _uiState.update {
-                    it.copy(
-                        progress = OperationProgress(
-                            label = label,
-                            current = pct,
-                            total = 100,
-                            currentFileName = "${partition.name} ($pct%)",
-                        ),
-                    )
+                updateTaskProgress(
+                    OperationProgress(
+                        label = label,
+                        current = pct,
+                        total = 100,
+                        currentFileName = partition.name,
+                        bytesProcessed = written,
+                        totalBytes = total,
+                        speedBytesPerSec = speed,
+                        etaSeconds = estimateEtaSeconds(written, total, speed),
+                        cancellable = true,
+                        id = taskId,
+                    ),
+                )
+            }
+            res.onSuccess { mount ->
+                val msg = appContext.getString(R.string.msg_image_mounted, mount.mountPoint)
+                finishTask(taskId, label, msg, isError = false)
+                emitMessage(msg)
+                onMountedNavigate(mount.mountPoint)
+            }.onFailure { err ->
+                if (err is CancellationException) {
+                    finishTask(taskId, label, null)
+                } else {
+                    val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                    finishTask(taskId, label, detail, isError = true)
+                    emitError(err)
                 }
             }
-            _uiState.update { it.copy(progress = null) }
-            res.onSuccess { mount ->
-                emitMessage(appContext.getString(R.string.msg_image_mounted, mount.mountPoint))
-                onMountedNavigate(mount.mountPoint)
-            }.onFailure { emitError(it) }
         }
     }
 
@@ -1263,39 +1856,59 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dumpPartition(part: DevicePartitionInfo) {
-        viewModelScope.launch {
+        val taskId = "dump_part_${SystemClock.elapsedRealtime()}"
+        val label = appContext.getString(R.string.tools_dumper_dump_btn)
+        val outName = "${part.name}.img"
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch {
             val outDir = withContext(Dispatchers.IO) {
                 PrivilegedBackend.defaultDumpDirectory().apply { mkdirs() }
             }
-            val outFile = File(outDir, "${part.name}.img")
-            val label = appContext.getString(R.string.tools_dumper_dump_btn)
-            _uiState.update {
-                it.copy(
-                    progress = OperationProgress(
+            val outFile = File(outDir, outName)
+            val startedMs = SystemClock.elapsedRealtime()
+            beginTask(
+                taskId = taskId,
+                initialProgress = OperationProgress(
+                    label = label,
+                    current = 0,
+                    total = 100,
+                    currentFileName = outName,
+                    cancellable = true,
+                    id = taskId,
+                ),
+            )
+            val res = privilegedBackend.dumpPartition(part, outFile) { written, total ->
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(1L)
+                val speed = (written * 1000L) / elapsedMs
+                val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 100) else 0
+                updateTaskProgress(
+                    OperationProgress(
                         label = label,
-                        current = 0,
+                        current = pct,
                         total = 100,
-                        currentFileName = "${part.name}.img",
+                        currentFileName = outName,
+                        bytesProcessed = written,
+                        totalBytes = total,
+                        speedBytesPerSec = speed,
+                        etaSeconds = estimateEtaSeconds(written, total, speed),
+                        cancellable = true,
+                        id = taskId,
                     ),
                 )
             }
-            val res = privilegedBackend.dumpPartition(part, outFile) { written, total ->
-                val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 100) else 0
-                _uiState.update {
-                    it.copy(
-                        progress = OperationProgress(
-                            label = label,
-                            current = pct,
-                            total = 100,
-                            currentFileName = "${part.name}.img ($pct%)",
-                        ),
-                    )
+            res.onSuccess { f ->
+                val msg = appContext.getString(R.string.msg_partition_dumped, f.absolutePath)
+                finishTask(taskId, label, msg, isError = false)
+                emitMessage(msg)
+            }.onFailure { err ->
+                if (err is CancellationException) {
+                    finishTask(taskId, label, null)
+                } else {
+                    val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                    finishTask(taskId, label, detail, isError = true)
+                    emitError(err)
                 }
             }
-            _uiState.update { it.copy(progress = null) }
-            res.onSuccess { f ->
-                emitMessage(appContext.getString(R.string.msg_partition_dumped, f.absolutePath))
-            }.onFailure { emitError(it) }
         }
     }
 
@@ -1394,18 +2007,29 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         }
         _uiState.update { it.copy(searchQuery = q, isSearching = true) }
         searchJob = viewModelScope.launch {
-            delay(250L)
+            delay(180L)
             val state = _uiState.value
-            val root = state.currentPath.ifBlank {
-                state.activeVolume?.path ?: state.volumes.firstOrNull()?.path ?: "/storage/emulated/0"
-            }
-            val results = withContext(Dispatchers.IO) {
-                fileRepo.searchFiles(
-                    rootPath = root,
-                    query = q.trim(),
-                    showHidden = state.showHidden,
-                    maxResults = 250,
-                )
+            val results = if (state.archiveSession != null) {
+                val needle = q.trim().lowercase(Locale.ROOT)
+                val snapshot = synchronized(archiveTreeLock) { archiveAllFlatItems }
+                withContext(Dispatchers.Default) {
+                    snapshot.filter { item ->
+                        item.name.lowercase(Locale.ROOT).contains(needle) ||
+                            (parseArchiveVirtualPath(item.path)?.second?.lowercase(Locale.ROOT)?.contains(needle) == true)
+                    }.take(300)
+                }
+            } else {
+                val root = state.currentPath.ifBlank {
+                    state.activeVolume?.path ?: state.volumes.firstOrNull()?.path ?: "/storage/emulated/0"
+                }
+                withContext(Dispatchers.IO) {
+                    fileRepo.searchFiles(
+                        rootPath = root,
+                        query = q.trim(),
+                        showHidden = state.showHidden,
+                        maxResults = 250,
+                    )
+                }
             }
             _uiState.update {
                 it.copy(
@@ -1459,6 +2083,29 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         sortJob?.cancel()
         val state = _uiState.value
+        val activeArchive = state.archiveSession
+        if (activeArchive != null) {
+            sortJob = viewModelScope.launch {
+                val resortedTree = withContext(Dispatchers.Default) {
+                    val snapshot = synchronized(archiveTreeLock) { archiveTreeCache }
+                    snapshot.mapValues { (_, list) ->
+                        FileRepository.sortFileItems(list, sortField, sortOrder, foldersFirst)
+                    }
+                }
+                synchronized(archiveTreeLock) {
+                    archiveTreeCache = resortedTree
+                }
+                val currentInner = _uiState.value.archiveSession?.innerPath?.trim('/') ?: return@launch
+                _uiState.update { cur ->
+                    if (cur.archiveSession?.archivePath != activeArchive.archivePath) {
+                        cur
+                    } else {
+                        cur.copy(entries = resortedTree[currentInner].orEmpty())
+                    }
+                }
+            }
+            return
+        }
         val path = state.currentPath
         invalidateDirCache()
         if (state.isStreamingMore || (state.isLoading && state.entries.isEmpty())) {
@@ -1594,36 +2241,45 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         val clip = _uiState.value.clipboard ?: return
         val destDir = _uiState.value.currentPath
         if (destDir.isBlank()) return
-        viewModelScope.launch {
-            val isMove = clip.op == ClipboardOp.MOVE
-            val title = appContext.getString(if (isMove) R.string.action_move else R.string.action_copy)
-            _uiState.update {
-                it.copy(
-                    progress = OperationProgress(
-                        label = title,
-                        current = 0,
-                        total = clip.paths.size,
-                        currentFileName = "",
-                    ),
-                )
-            }
+        val taskId = "clipboard_${SystemClock.elapsedRealtime()}"
+        val isMove = clip.op == ClipboardOp.MOVE
+        val title = appContext.getString(if (isMove) R.string.action_move else R.string.action_copy)
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch {
+            beginTask(
+                taskId = taskId,
+                initialProgress = OperationProgress(
+                    label = title,
+                    current = 0,
+                    total = clip.paths.size,
+                    currentFileName = "",
+                    cancellable = true,
+                    id = taskId,
+                ),
+            )
             val result = withContext(Dispatchers.IO) {
                 fileRepo.copyOrMoveAll(
                     sourcePaths = clip.paths,
                     destDirPath = destDir,
                     op = clip.op,
                 ) { progress ->
-                    _uiState.update { it.copy(progress = progress) }
+                    updateTaskProgress(progress.copy(label = title, id = taskId))
                 }
             }
-            _uiState.update { it.copy(progress = null, clipboard = null) }
+            _uiState.update { it.copy(clipboard = null) }
             result.onSuccess {
-                emitMessage(
-                    appContext.getString(if (isMove) R.string.msg_moved else R.string.msg_copied),
-                )
+                val msg = appContext.getString(if (isMove) R.string.msg_moved else R.string.msg_copied)
+                finishTask(taskId, title, msg, isError = false)
+                emitMessage(msg)
                 refreshAfterMutation()
             }.onFailure { err ->
-                emitError(err)
+                if (err is CancellationException) {
+                    finishTask(taskId, title, null)
+                } else {
+                    val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                    finishTask(taskId, title, detail, isError = true)
+                    emitError(err)
+                }
             }
         }
     }
@@ -1716,31 +2372,50 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         val destDir = _uiState.value.currentPath.ifBlank {
             File(paths.first()).parent ?: "/storage/emulated/0"
         }
-        val destZipPath = File(destDir, finalName).absolutePath
-        viewModelScope.launch {
-            val label = appContext.getString(R.string.action_compress)
-            _uiState.update {
-                it.copy(
-                    selectedPaths = emptySet(),
-                    progress = OperationProgress(
-                        label = label,
-                        current = 0,
-                        total = paths.size,
-                        currentFileName = finalName,
-                    ),
+        val destZipFile = File(destDir, finalName)
+        val taskId = "compress_zip_${SystemClock.elapsedRealtime()}"
+        val label = appContext.getString(R.string.action_compress)
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch {
+            _uiState.update { it.copy(selectedPaths = emptySet()) }
+            beginTask(
+                taskId = taskId,
+                initialProgress = OperationProgress(
+                    label = label,
+                    current = 0,
+                    total = paths.size,
+                    currentFileName = finalName,
+                    cancellable = true,
+                    id = taskId,
+                ),
+            )
+            val result = withContext(Dispatchers.IO) {
+                ArchiveEngine.compressToZip(
+                    sources = paths.map { File(it) },
+                    destZip = destZipFile,
+                    isCancelled = { activeTaskCancelled.get() },
+                    onProgress = { progress ->
+                        updateTaskProgress(progress.copy(label = label, id = taskId))
+                    },
                 )
             }
-            val result = withContext(Dispatchers.IO) {
-                ArchiveEngine.compressToZip(paths, destZipPath) { progress ->
-                    _uiState.update { it.copy(progress = progress) }
-                }
+            if (activeTaskCancelled.get()) {
+                finishTask(taskId, label, null)
+                return@launch
             }
-            _uiState.update { it.copy(progress = null) }
             result.onSuccess {
-                emitMessage(appContext.getString(R.string.msg_compressed))
+                val msg = appContext.getString(R.string.task_completed_compress, finalName)
+                finishTask(taskId, label, msg, isError = false)
+                emitMessage(msg)
                 refreshAfterMutation()
             }.onFailure { err ->
-                emitError(err)
+                if (err is CancellationException) {
+                    finishTask(taskId, label, null)
+                } else {
+                    val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                    finishTask(taskId, label, detail, isError = true)
+                    emitError(err)
+                }
             }
         }
     }
@@ -1758,40 +2433,50 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         val destDir = _uiState.value.currentPath.ifBlank {
             File(paths.first()).parent ?: "/storage/emulated/0"
         }
-        val destArchivePath = File(destDir, finalName).absolutePath
-        viewModelScope.launch {
-            val label = appContext.getString(R.string.action_compress)
-            _uiState.update {
-                it.copy(
-                    selectedPaths = emptySet(),
-                    progress = OperationProgress(
-                        label = label,
-                        current = 0,
-                        total = paths.size,
-                        currentFileName = finalName,
-                    ),
+        val destArchiveFile = File(destDir, finalName)
+        val taskId = "compress_targz_${SystemClock.elapsedRealtime()}"
+        val label = appContext.getString(R.string.action_compress)
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch {
+            _uiState.update { it.copy(selectedPaths = emptySet()) }
+            beginTask(
+                taskId = taskId,
+                initialProgress = OperationProgress(
+                    label = label,
+                    current = 0,
+                    total = paths.size,
+                    currentFileName = finalName,
+                    cancellable = true,
+                    id = taskId,
+                ),
+            )
+            val result = withContext(Dispatchers.IO) {
+                ArchiveEngine.compressToTarGz(
+                    sources = paths.map { File(it) },
+                    destTarGz = destArchiveFile,
+                    isCancelled = { activeTaskCancelled.get() },
+                    onProgress = { progress ->
+                        updateTaskProgress(progress.copy(label = label, id = taskId))
+                    },
                 )
             }
-            val result = withContext(Dispatchers.IO) {
-                ArchiveEngine.compressToTarGz(paths, destArchivePath) { current, total, currentName ->
-                    _uiState.update {
-                        it.copy(
-                            progress = OperationProgress(
-                                label = label,
-                                current = current,
-                                total = total,
-                                currentFileName = currentName,
-                            ),
-                        )
-                    }
-                }
+            if (activeTaskCancelled.get()) {
+                finishTask(taskId, label, null)
+                return@launch
             }
-            _uiState.update { it.copy(progress = null) }
             result.onSuccess {
-                emitMessage(appContext.getString(R.string.msg_compressed))
+                val msg = appContext.getString(R.string.task_completed_compress, finalName)
+                finishTask(taskId, label, msg, isError = false)
+                emitMessage(msg)
                 refreshAfterMutation()
             }.onFailure { err ->
-                emitError(err)
+                if (err is CancellationException) {
+                    finishTask(taskId, label, null)
+                } else {
+                    val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                    finishTask(taskId, label, detail, isError = true)
+                    emitError(err)
+                }
             }
         }
     }
@@ -1811,19 +2496,22 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         val parentDir = File(item.path).parent ?: _uiState.value.currentPath
         if (parentDir.isBlank()) return
         val baseName = suggestedExtractSubfolderName(item.name)
-        viewModelScope.launch {
-            val label = appContext.getString(R.string.action_extract)
-            _uiState.update {
-                it.copy(
-                    selectedPaths = emptySet(),
-                    progress = OperationProgress(
-                        label = label,
-                        current = 0,
-                        total = 1,
-                        currentFileName = singleEntryName ?: item.name,
-                    ),
-                )
-            }
+        val taskId = "extract_${SystemClock.elapsedRealtime()}"
+        val label = appContext.getString(R.string.action_extract)
+        activeTaskJob?.cancel()
+        activeTaskJob = viewModelScope.launch {
+            _uiState.update { it.copy(selectedPaths = emptySet()) }
+            beginTask(
+                taskId = taskId,
+                initialProgress = OperationProgress(
+                    label = label,
+                    current = 0,
+                    total = 0,
+                    currentFileName = singleEntryName ?: item.name,
+                    cancellable = true,
+                    id = taskId,
+                ),
+            )
             val result = withContext(Dispatchers.IO) {
                 val readableArchivePath = resolveReadablePath(item.path)
                 val destDir = if (singleEntryName != null || !intoSubfolder) {
@@ -1842,29 +2530,35 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     destDir
                 }
+                val targetFile = File(targetDestDir).apply { mkdirs() }
                 ArchiveEngine.extractArchive(
-                    archivePath = readableArchivePath,
-                    destDir = targetDestDir,
+                    archiveFile = File(readableArchivePath),
+                    destDir = targetFile,
                     singleEntryName = singleEntryName,
-                ) { current, total, currentName ->
-                    _uiState.update {
-                        it.copy(
-                            progress = OperationProgress(
-                                label = label,
-                                current = current,
-                                total = total,
-                                currentFileName = currentName,
-                            ),
-                        )
-                    }
-                }
+                    selectedEntries = null,
+                    isCancelled = { activeTaskCancelled.get() },
+                    onProgress = { progress ->
+                        updateTaskProgress(progress.copy(label = label, id = taskId))
+                    },
+                )
             }
-            _uiState.update { it.copy(progress = null) }
-            result.onSuccess {
-                emitMessage(appContext.getString(R.string.msg_extracted))
+            if (activeTaskCancelled.get()) {
+                finishTask(taskId, label, null)
+                return@launch
+            }
+            result.onSuccess { count ->
+                val msg = appContext.getString(R.string.task_completed_extract, count)
+                finishTask(taskId, label, msg, isError = false)
+                emitMessage(msg)
                 refreshAfterMutation()
             }.onFailure { err ->
-                emitError(err)
+                if (err is CancellationException) {
+                    finishTask(taskId, label, null)
+                } else {
+                    val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                    finishTask(taskId, label, detail, isError = true)
+                    emitError(err)
+                }
             }
         }
     }
@@ -1895,6 +2589,38 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openWithSpecificApp(item: FileItem, packageName: String, activityName: String) {
+        viewModelScope.launch {
+            val readablePath = resolveReadablePath(item.path)
+            val launched = withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = File(readablePath)
+                    if (!file.exists()) throw IllegalStateException("File not found")
+                    val uri = FileProvider.getUriForFile(
+                        appContext,
+                        FileRepository.FILE_PROVIDER_AUTHORITY,
+                        file,
+                    )
+                    val mime = FileRepository.resolveMimeType(item.name, false)
+                        .ifBlank { "application/octet-stream" }
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mime)
+                        component = ComponentName(packageName, activityName)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    appContext.startActivity(intent)
+                }
+            }
+            if (launched.isFailure) {
+                val fallback = fileRepo.openFileExternally(readablePath, chooser = true)
+                if (fallback.isFailure) {
+                    emitMessage(appContext.getString(R.string.msg_no_app))
+                }
+            }
+        }
+    }
+
     fun shareItems(items: List<FileItem>) {
         if (items.isEmpty()) return
         viewModelScope.launch {
@@ -1913,10 +2639,24 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     fun isApkFile(item: FileItem): Boolean = FileRepository.isApkFile(item)
 
     fun isMountableDiskImage(item: FileItem): Boolean =
-        !item.isDirectory && item.extension.lowercase(Locale.ROOT) in setOf("img", "iso")
+        FileRepository.isMountableImage(item)
 
     fun isImgFile(item: FileItem): Boolean =
-        !item.isDirectory && item.extension.lowercase(Locale.ROOT) == "img"
+        !item.isDirectory && item.extension.lowercase(Locale.ROOT) in setOf("img", "simg")
+
+    fun isUnknownOrExtensionless(item: FileItem): Boolean {
+        if (item.isDirectory) return false
+        if (isImageFile(item) || isVideoFile(item) || isAudioFile(item) ||
+            isTextEditable(item) || isSupportedArchive(item) || isApkFile(item) ||
+            isImgFile(item) || isMountableDiskImage(item)
+        ) {
+            return false
+        }
+        val ext = item.extension.trim()
+        if (ext.isEmpty()) return true
+        val mime = item.mimeType.ifBlank { FileRepository.resolveMimeType(item.name, false) }
+        return mime.isBlank() || mime == "application/octet-stream"
+    }
 
     suspend fun computeDirectorySize(path: String): Pair<Long, Int> =
         withContext(Dispatchers.IO) { fileRepo.computeDirectorySize(path) }
@@ -1976,7 +2716,7 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     private fun refreshAfterMutation() {
         invalidateDirCache()
         val state = _uiState.value
-        if (state.currentPath.isNotBlank()) {
+        if (state.archiveSession == null && state.currentPath.isNotBlank()) {
             loadDirectory(state.currentPath)
         }
         if (state.searchQuery.isNotBlank()) {

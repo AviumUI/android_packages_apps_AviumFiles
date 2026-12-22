@@ -19,6 +19,7 @@ import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.system.Os
 import android.util.Log
 import android.widget.Toast
 import androidx.compose.ui.graphics.ImageBitmap
@@ -78,17 +79,25 @@ object ApkInspector {
                 if (!file.exists() || !file.isFile) {
                     throw IllegalArgumentException("APK file not found: $filePath")
                 }
-                if (FileRepository.isSplitApkBundle(file.name)) {
+                val splitByContent = detectIsSplitBundleByContent(file)
+                if (splitByContent) {
                     inspectSplitBundle(context, file)
                 } else {
-                    inspectSingleApk(
-                        context = context,
-                        apkFile = file,
-                        displayPath = file.absolutePath,
-                        displaySizeBytes = file.length(),
-                        isSplitBundle = false,
-                        splitEntries = emptyList(),
-                    )
+                    val staged = ensureApkExtensionForParser(context, file)
+                    try {
+                        inspectSingleApk(
+                            context = context,
+                            apkFile = staged.first,
+                            displayPath = file.absolutePath,
+                            displaySizeBytes = file.length(),
+                            isSplitBundle = false,
+                            splitEntries = emptyList(),
+                        )
+                    } finally {
+                        if (staged.second) {
+                            runCatching { staged.first.delete() }
+                        }
+                    }
                 }
             }
         }
@@ -122,7 +131,7 @@ object ApkInspector {
         if (!file.exists() || !file.isFile) {
             return@withContext ApkInstallOutcome.Failed("APK file not found")
         }
-        if (FileRepository.isSplitApkBundle(file.name)) {
+        if (detectIsSplitBundleByContent(file)) {
             installSplitBundle(context, file, onProgress)
         } else {
             installSingleApk(context, file, onProgress)
@@ -136,10 +145,11 @@ object ApkInspector {
     ): ApkInstallOutcome {
         return try {
             onProgress(0, 1, file.name)
+            val installableFile = ensureApkExtensionForInstall(context, file)
             val uri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
-                file,
+                installableFile,
             )
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
@@ -152,6 +162,78 @@ object ApkInspector {
             Log.e(TAG, "Failed to launch single APK install for ${file.name}", t)
             ApkInstallOutcome.Failed(t.message ?: t.javaClass.simpleName)
         }
+    }
+
+    /**
+     * Sniffs ZIP contents so renamed files like `app.apk.1` or `bundle.apks.1`
+     * are accurately classified without relying solely on filename extensions.
+     */
+    private fun detectIsSplitBundleByContent(file: File): Boolean {
+        val byName = FileRepository.isSplitApkBundle(file.name)
+        return runCatching {
+            ZipFile(file).use { zip ->
+                val hasManifest = zip.getEntry("AndroidManifest.xml") != null
+                if (hasManifest) return@use false
+                val apkEntries = collectApkZipEntries(zip)
+                apkEntries.isNotEmpty() || byName
+            }
+        }.getOrDefault(byName)
+    }
+
+    /**
+     * Some Android PackageParser/PackageInstaller implementations reject paths
+     * that do not end with `.apk` (such as QQ/Chrome `app.apk.1`). Stage a
+     * hardlink (0-copy) or cached copy ending in `.apk` when needed.
+     */
+    private fun ensureApkExtensionForParser(context: Context, file: File): Pair<File, Boolean> {
+        if (file.name.lowercase(Locale.ROOT).endsWith(".apk")) {
+            return file to false
+        }
+        val stageDir = File(context.cacheDir, "apk_inspect_stage").apply { mkdirs() }
+        val base = file.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val staged = File(stageDir, "${base}_${file.length()}.apk")
+        if (staged.exists()) staged.delete()
+        val linked = runCatching {
+            Os.link(file.absolutePath, staged.absolutePath)
+            true
+        }.getOrDefault(false)
+        if (!linked) {
+            file.inputStream().use { input ->
+                staged.outputStream().use { output -> input.copyTo(output, 65536) }
+            }
+        }
+        return staged to true
+    }
+
+    private fun ensureApkExtensionForInstall(context: Context, file: File): File {
+        if (file.name.lowercase(Locale.ROOT).endsWith(".apk")) {
+            return file
+        }
+        val stageDir = File(context.cacheDir, "apk_install_stage").apply { mkdirs() }
+        // Prune stale staged APKs older than 1 hour
+        val cutoff = System.currentTimeMillis() - 3_600_000L
+        stageDir.listFiles()?.forEach { old ->
+            if (old.lastModified() < cutoff) runCatching { old.delete() }
+        }
+        val cleanBase = file.name
+            .replace(Regex("""\.apk(\.\d+)+$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .ifBlank { "package" }
+        val staged = File(stageDir, "${cleanBase}.apk")
+        if (staged.exists() && staged.length() == file.length() && staged.lastModified() >= file.lastModified()) {
+            return staged
+        }
+        if (staged.exists()) staged.delete()
+        val linked = runCatching {
+            Os.link(file.absolutePath, staged.absolutePath)
+            true
+        }.getOrDefault(false)
+        if (!linked) {
+            file.inputStream().use { input ->
+                staged.outputStream().use { output -> input.copyTo(output, 65536) }
+            }
+        }
+        return staged
     }
 
     private suspend fun installSplitBundle(

@@ -3,6 +3,16 @@
 
 package org.avium.files.data
 
+interface NativeProgressCallback {
+    fun onProgress(
+        bytesDone: Long,
+        totalBytes: Long,
+        currentIndex: Int,
+        totalCount: Int,
+        currentName: String,
+    ): Boolean // return true to continue, false to cancel
+}
+
 /**
  * JNI bridge to in-process native 7-Zip Format7zF + ZSTD decompression library
  * (`libaviumfiles_archive.so`, packaged via `jni_libs`).
@@ -29,6 +39,13 @@ object NativeArchiveBridge {
     external fun nativeZstdDecompressFile(srcPath: String, dstPath: String): Boolean
 
     @JvmStatic
+    external fun nativeZstdDecompressFileWithProgress(
+        srcPath: String,
+        dstPath: String,
+        callback: NativeProgressCallback?,
+    ): Boolean
+
+    @JvmStatic
     external fun native7zInspect(archivePath: String): Array<String>?
 
     @JvmStatic
@@ -36,5 +53,21 @@ object NativeArchiveBridge {
         archivePath: String,
         destDir: String,
         singleEntryPath: String?,
+    ): Int
+
+    @JvmStatic
+    external fun native7zExtractWithProgress(
+        archivePath: String,
+        destDir: String,
+        singleEntry: String?,
+        callback: NativeProgressCallback?,
+    ): Int
+
+    @JvmStatic
+    external fun native7zExtractEntriesWithProgress(
+        archivePath: String,
+        destDir: String,
+        entryNames: Array<String>?,
+        callback: NativeProgressCallback?,
     ): Int
 }

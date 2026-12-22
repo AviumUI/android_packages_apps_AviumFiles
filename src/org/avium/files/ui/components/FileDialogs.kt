@@ -993,6 +993,7 @@ fun FileItemMenuSheet(
     onCopyPath: () -> Unit = {},
     onProperties: () -> Unit,
     onDelete: () -> Unit,
+    isArchiveEntry: Boolean = false,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1055,24 +1056,27 @@ fun FileItemMenuSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                IconButton(onClick = onToggleBookmark) {
-                    Icon(
-                        painter = painterResource(
-                            if (isBookmarked) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark,
-                        ),
-                        contentDescription = stringResource(
-                            if (isBookmarked) R.string.action_unbookmark else R.string.action_bookmark,
-                        ),
-                        tint = if (isBookmarked) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
+                if (!isArchiveEntry) {
+                    IconButton(onClick = onToggleBookmark) {
+                        Icon(
+                            painter = painterResource(
+                                if (isBookmarked) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark,
+                            ),
+                            contentDescription = stringResource(
+                                if (isBookmarked) R.string.action_unbookmark else R.string.action_bookmark,
+                            ),
+                            tint = if (isBookmarked) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
                 }
             }
 
-            // Quick Action Tiles Row
+            // Quick Action Tiles Row (hidden for read-only archive entries)
+            if (!isArchiveEntry) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1112,8 +1116,50 @@ fun FileItemMenuSheet(
                 }
             }
 
+            }
+
             // Grouped Action Rows
-            val actions = buildList {
+            val actions = if (isArchiveEntry) {
+                buildList {
+                    add(
+                        MenuActionItem(
+                            label = stringResource(R.string.action_open),
+                            iconRes = if (item.isDirectory) R.drawable.ic_folder_open else R.drawable.ic_open_in_new,
+                            onClick = onOpen,
+                        ),
+                    )
+                    if (!item.isDirectory) {
+                        add(
+                            MenuActionItem(
+                                label = stringResource(R.string.action_open_with),
+                                iconRes = R.drawable.ic_open_in_new,
+                                onClick = onOpenWith,
+                            ),
+                        )
+                    }
+                    add(
+                        MenuActionItem(
+                            label = stringResource(R.string.archive_extract_entry),
+                            iconRes = R.drawable.ic_unarchive,
+                            onClick = onExtract,
+                        ),
+                    )
+                    add(
+                        MenuActionItem(
+                            label = stringResource(R.string.action_copy_path),
+                            iconRes = R.drawable.ic_copy,
+                            onClick = onCopyPath,
+                        ),
+                    )
+                    add(
+                        MenuActionItem(
+                            label = stringResource(R.string.action_properties),
+                            iconRes = R.drawable.ic_info,
+                            onClick = onProperties,
+                        ),
+                    )
+                }
+            } else buildList {
                 if (!item.isDirectory) {
                     add(
                         MenuActionItem(
@@ -1622,8 +1668,8 @@ private fun ChecksumCopyBlock(
 fun OperationProgressDialog(
     progress: OperationProgress,
 ) {
-    val fraction = if (progress.total > 0) {
-        (progress.completed.toFloat() / progress.total.toFloat()).coerceIn(0f, 1f)
+    val fraction = if (!progress.isIndeterminate) {
+        progress.fraction.coerceIn(0f, 1f)
     } else {
         null
     }

@@ -16,7 +16,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -106,6 +108,127 @@ std::string JStringToUtf8(JNIEnv *env, jstring jstr) {
     env->ReleaseStringUTFChars(jstr, chars);
     return result;
 }
+
+int64_t NowMonotonicMs() {
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL +
+           static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+}
+
+class JniProgressBridge {
+public:
+    JniProgressBridge(JNIEnv *env, jobject callback) : callerEnv_(env) {
+        if (!env || !callback) return;
+        env->GetJavaVM(&jvm_);
+        jclass cls = env->GetObjectClass(callback);
+        if (!cls) {
+            env->ExceptionClear();
+            return;
+        }
+        jmethodID mid = env->GetMethodID(cls, "onProgress", "(JJIILjava/lang/String;)Z");
+        env->DeleteLocalRef(cls);
+        if (!mid) {
+            env->ExceptionClear();
+            return;
+        }
+        jobject gref = env->NewGlobalRef(callback);
+        if (!gref) {
+            env->ExceptionClear();
+            return;
+        }
+        callbackGlobal_ = gref;
+        onProgressMid_ = mid;
+    }
+
+    ~JniProgressBridge() {
+        if (callbackGlobal_) {
+            JNIEnv *env = callerEnv_;
+            if (jvm_) {
+                JNIEnv *curEnv = nullptr;
+                if (jvm_->GetEnv(reinterpret_cast<void **>(&curEnv), JNI_VERSION_1_6) == JNI_OK && curEnv) {
+                    env = curEnv;
+                }
+            }
+            if (env) {
+                env->DeleteGlobalRef(callbackGlobal_);
+            }
+            callbackGlobal_ = nullptr;
+        }
+    }
+
+    JniProgressBridge(const JniProgressBridge &) = delete;
+    JniProgressBridge &operator=(const JniProgressBridge &) = delete;
+
+    bool IsValid() const {
+        return callbackGlobal_ != nullptr && onProgressMid_ != nullptr &&
+               (jvm_ != nullptr || callerEnv_ != nullptr);
+    }
+
+    bool Emit(
+        uint64_t bytesDone,
+        uint64_t totalBytes,
+        int currentIndex,
+        int totalCount,
+        const std::string &currentName
+    ) const {
+        if (!IsValid()) return true;
+
+        JNIEnv *env = nullptr;
+        bool attached = false;
+        if (jvm_) {
+            jint res = jvm_->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+            if (res == JNI_EDETACHED) {
+                if (jvm_->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+                    return true;
+                }
+                attached = true;
+            } else if (res != JNI_OK || !env) {
+                return true;
+            }
+        } else {
+            env = callerEnv_;
+        }
+
+        jstring jName = env->NewStringUTF(currentName.c_str());
+        if (!jName) {
+            env->ExceptionClear();
+            jName = env->NewStringUTF("");
+            if (!jName) {
+                env->ExceptionClear();
+                if (attached) jvm_->DetachCurrentThread();
+                return true;
+            }
+        }
+
+        jboolean cont = env->CallBooleanMethod(
+            callbackGlobal_,
+            onProgressMid_,
+            static_cast<jlong>(bytesDone),
+            static_cast<jlong>(totalBytes),
+            static_cast<jint>(currentIndex),
+            static_cast<jint>(totalCount),
+            jName
+        );
+        env->DeleteLocalRef(jName);
+
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            cont = JNI_FALSE;
+        }
+
+        if (attached) {
+            jvm_->DetachCurrentThread();
+        }
+        return cont == JNI_TRUE;
+    }
+
+private:
+    JavaVM *jvm_ = nullptr;
+    JNIEnv *callerEnv_ = nullptr;
+    jobject callbackGlobal_ = nullptr;
+    jmethodID onProgressMid_ = nullptr;
+};
 
 std::string SanitizeTabField(const std::string &s) {
     std::string out = s;
@@ -357,8 +480,19 @@ public:
             return false;
         }
         size_ = static_cast<uint64_t>(st.st_size);
+        bytesRead_ = 0;
+        lastEmitMs_ = 0;
+        cancelled_.store(false, std::memory_order_release);
         return true;
     }
+
+    void SetProgressHook(const JniProgressBridge *progress, std::string displayName) {
+        progress_ = progress;
+        displayName_ = std::move(displayName);
+    }
+
+    bool IsCancelled() const { return cancelled_.load(std::memory_order_acquire); }
+    void MarkCancelled() { cancelled_.store(true, std::memory_order_release); }
 
     void Close() {
         if (fd_ >= 0) {
@@ -373,6 +507,7 @@ public:
     Z7_COM7F_IMF(Read(void *data, UInt32 size, UInt32 *processedSize)) override {
         if (processedSize) *processedSize = 0;
         if (fd_ < 0) return E_FAIL;
+        if (cancelled_.load(std::memory_order_acquire)) return E_ABORT;
         if (size == 0) return S_OK;
         ssize_t n;
         do {
@@ -380,6 +515,18 @@ public:
         } while (n < 0 && errno == EINTR);
         if (n < 0) return E_FAIL;
         if (processedSize) *processedSize = static_cast<UInt32>(n);
+        if (n > 0 && progress_ && progress_->IsValid()) {
+            bytesRead_ += static_cast<uint64_t>(n);
+            int64_t now = NowMonotonicMs();
+            if (lastEmitMs_ == 0 || now - lastEmitMs_ >= 80) {
+                lastEmitMs_ = now;
+                uint64_t clamped = std::min<uint64_t>(bytesRead_, size_);
+                if (!progress_->Emit(clamped, size_, 0, 1, displayName_)) {
+                    cancelled_.store(true, std::memory_order_release);
+                    return E_ABORT;
+                }
+            }
+        }
         return S_OK;
     }
 
@@ -416,6 +563,11 @@ public:
 private:
     int fd_;
     uint64_t size_;
+    const JniProgressBridge *progress_ = nullptr;
+    std::string displayName_;
+    uint64_t bytesRead_ = 0;
+    int64_t lastEmitMs_ = 0;
+    std::atomic<bool> cancelled_{false};
 };
 
 class CPosixFileOutStream final : public ISequentialOutStream, public CMyUnknownImp {
@@ -654,12 +806,32 @@ bool OpenArchiveWith7z(
         return false;
     }
 
-    // Build ranked list of candidate format indices
+    // Priority order for content-based archive probing (works for renamed/extensionless files like app.apk.1)
+    auto formatPriority = [](const std::string &lowerName) -> int {
+        if (lowerName == "zip") return 0;
+        if (lowerName == "7z") return 1;
+        if (lowerName == "rar5") return 2;
+        if (lowerName == "rar") return 3;
+        if (lowerName == "tar") return 4;
+        if (lowerName == "gzip") return 5;
+        if (lowerName == "xz") return 6;
+        if (lowerName == "bzip2") return 7;
+        if (lowerName == "zstd") return 8;
+        if (lowerName == "wim") return 9;
+        if (lowerName == "udf") return 10;
+        if (lowerName == "iso") return 11;
+        if (lowerName == "cab") return 12;
+        if (lowerName == "cpio") return 13;
+        return 100;
+    };
+
+    // Build ranked list of candidate format indices (magic/IsArc ALWAYS beat extension!)
     std::vector<size_t> tier1; // Extension + (signature or IsArc == YES)
-    std::vector<size_t> tier2; // Strong magic signature or IsArc == YES (normal archive)
+    std::vector<size_t> tier2; // Strong magic signature or IsArc == YES (extension-agnostic!)
     std::vector<size_t> tier3; // Extension match only (normal archive)
-    std::vector<size_t> tier4; // Low-priority formats matching ext/sig
-    std::vector<size_t> tier5; // Remaining general archive handlers (fallback / SFX)
+    std::vector<size_t> tier4; // Priority archive formats (content probe even if ext is unknown like .1)
+    std::vector<size_t> tier5; // Remaining general archive handlers (fallback / SFX / kByExtOnlyOpen)
+    std::vector<size_t> tier6; // Low-priority formats matching ext/sig
 
     for (size_t i = 0; i < formats.size(); ++i) {
         const FormatInfo &fmt = formats[i];
@@ -672,31 +844,32 @@ bool OpenArchiveWith7z(
         bool lowPrio = IsLowPriorityOrNonArchiveFormat(fmt.lowerName);
 
         if (lowPrio) {
-            if (extMatch || sigMatch || isArcYes) tier4.push_back(i);
+            if (extMatch || sigMatch || isArcYes) tier6.push_back(i);
             continue;
         }
 
-        if (extMatch && (sigMatch || isArcYes || fmt.signatures.empty())) {
+        if (extMatch && (sigMatch || isArcYes)) {
             tier1.push_back(i);
         } else if (sigMatch || isArcYes) {
             tier2.push_back(i);
         } else if (extMatch) {
             tier3.push_back(i);
-        } else if ((fmt.flags & NArcInfoFlags::kByExtOnlyOpen) == 0) {
+        } else if (formatPriority(fmt.lowerName) < 100) {
+            tier4.push_back(i);
+        } else {
             tier5.push_back(i);
         }
     }
 
-    // Prefer UDF over ISO when both appear in the same tier (hybrid Windows/DVD ISO+UDF images)
-    auto preferUdfOverIso = [&](std::vector<size_t> &vec) {
+    // Sort by explicit archive priority (also prefers UDF over ISO for hybrid images)
+    auto sortByPriority = [&](std::vector<size_t> &vec) {
         std::stable_sort(vec.begin(), vec.end(), [&](size_t a, size_t b) {
-            bool aUdf = (formats[a].lowerName == "udf");
-            bool bIso = (formats[b].lowerName == "iso");
-            return aUdf && bIso;
+            return formatPriority(formats[a].lowerName) < formatPriority(formats[b].lowerName);
         });
     };
-    preferUdfOverIso(tier1);
-    preferUdfOverIso(tier2);
+    sortByPriority(tier1);
+    sortByPriority(tier2);
+    sortByPriority(tier4);
 
     std::vector<std::pair<size_t, UInt64>> candidates;
     std::vector<bool> added(formats.size(), false);
@@ -712,8 +885,9 @@ bool OpenArchiveWith7z(
     appendTier(tier1, 1ULL << 20);
     appendTier(tier2, 1ULL << 20);
     appendTier(tier3, 1ULL << 20);
+    appendTier(tier4, 1ULL << 20);
     appendTier(tier5, 1ULL << 18);
-    appendTier(tier4, 1ULL << 16);
+    appendTier(tier6, 1ULL << 16);
 
     CMyComPtr<IArchiveOpenCallback> openCb(new CArchiveOpenCallbackStub());
 
@@ -813,14 +987,63 @@ public:
     CArchiveExtractCallbackImpl(
         IInArchive *archive,
         std::string canonDestDir,
-        std::string fallbackSingleName
+        std::string fallbackSingleName,
+        const JniProgressBridge *progress,
+        int totalCount,
+        UInt64 initialTotalBytes
     )
         : archive_(archive),
           canonDestDir_(std::move(canonDestDir)),
-          fallbackSingleName_(std::move(fallbackSingleName)) {}
+          fallbackSingleName_(std::move(fallbackSingleName)),
+          progress_(progress),
+          totalBytes_(initialTotalBytes),
+          totalCount_(totalCount) {}
 
-    Z7_COM7F_IMF(SetTotal(UInt64)) override { return S_OK; }
-    Z7_COM7F_IMF(SetCompleted(const UInt64 *)) override { return S_OK; }
+    Z7_COM7F_IMF(SetTotal(UInt64 size)) override {
+        std::lock_guard<std::mutex> lk(progressMu_);
+        if (size > 0) {
+            totalBytes_ = size;
+        }
+        return cancelled_ ? E_ABORT : S_OK;
+    }
+
+    Z7_COM7F_IMF(SetCompleted(const UInt64 *completeValue)) override {
+        uint64_t bytesDone = 0;
+        uint64_t totalB = 0;
+        int curCount = 0;
+        int totCount = 0;
+        std::string curName;
+        bool shouldEmit = false;
+
+        {
+            std::lock_guard<std::mutex> lk(progressMu_);
+            if (cancelled_) return E_ABORT;
+            if (completeValue) {
+                lastBytesDone_ = *completeValue;
+            }
+            if (progress_ && progress_->IsValid()) {
+                int64_t now = NowMonotonicMs();
+                if (lastEmitMs_ == 0 || now - lastEmitMs_ >= 80) {
+                    lastEmitMs_ = now;
+                    bytesDone = lastBytesDone_;
+                    totalB = totalBytes_;
+                    curCount = currentCount_;
+                    totCount = totalCount_;
+                    curName = currentName_;
+                    shouldEmit = true;
+                }
+            }
+        }
+
+        if (shouldEmit) {
+            if (!progress_->Emit(bytesDone, totalB, curCount, totCount, curName)) {
+                std::lock_guard<std::mutex> lk(progressMu_);
+                cancelled_ = true;
+                return E_ABORT;
+            }
+        }
+        return S_OK;
+    }
 
     Z7_COM7F_IMF(GetStream(UInt32 index, ISequentialOutStream **outStream, Int32 askExtractMode)) override {
         *outStream = nullptr;
@@ -829,6 +1052,10 @@ public:
         currentOutPath_.clear();
         currentIsFile_ = false;
         currentMTimeMs_ = 0;
+
+        if (IsCancelled()) {
+            return E_ABORT;
+        }
 
         if (askExtractMode != NArchive::NExtract::NAskMode::kExtract) {
             return S_OK;
@@ -852,6 +1079,42 @@ public:
                 return E_ABORT;
             }
             return S_OK;
+        }
+
+        {
+            uint64_t bytesDone = 0;
+            uint64_t totalB = 0;
+            int curCount = 0;
+            int totCount = 0;
+            std::string curName;
+            bool shouldEmit = false;
+
+            {
+                std::lock_guard<std::mutex> lk(progressMu_);
+                if (cancelled_) return E_ABORT;
+                currentName_ = GetFileBasename(normPath);
+                currentCount_++;
+                if (progress_ && progress_->IsValid()) {
+                    int64_t now = NowMonotonicMs();
+                    if (lastEmitMs_ == 0 || now - lastEmitMs_ >= 80) {
+                        lastEmitMs_ = now;
+                        bytesDone = lastBytesDone_;
+                        totalB = totalBytes_;
+                        curCount = currentCount_;
+                        totCount = totalCount_;
+                        curName = currentName_;
+                        shouldEmit = true;
+                    }
+                }
+            }
+
+            if (shouldEmit) {
+                if (!progress_->Emit(bytesDone, totalB, curCount, totCount, curName)) {
+                    std::lock_guard<std::mutex> lk(progressMu_);
+                    cancelled_ = true;
+                    return E_ABORT;
+                }
+            }
         }
 
         bool isDir = false;
@@ -903,7 +1166,9 @@ public:
         return S_OK;
     }
 
-    Z7_COM7F_IMF(PrepareOperation(Int32)) override { return S_OK; }
+    Z7_COM7F_IMF(PrepareOperation(Int32)) override {
+        return IsCancelled() ? E_ABORT : S_OK;
+    }
 
     Z7_COM7F_IMF(SetOperationResult(Int32 opRes)) override {
         if (currentOutStreamSpec_) {
@@ -913,8 +1178,9 @@ public:
         if (currentOutStream_) {
             currentOutStream_.Release();
         }
+        bool wasCancelled = IsCancelled();
         if (currentIsFile_) {
-            if (opRes == NArchive::NExtract::NOperationResult::kOK) {
+            if (!wasCancelled && opRes == NArchive::NExtract::NOperationResult::kOK) {
                 if (currentMTimeMs_ > 0 && !currentOutPath_.empty()) {
                     struct timespec times[2];
                     times[0].tv_sec = currentMTimeMs_ / 1000;
@@ -924,28 +1190,59 @@ public:
                 }
                 extractedCount_++;
             } else {
-                errorCount_++;
+                if (!wasCancelled) {
+                    errorCount_++;
+                }
                 if (!currentOutPath_.empty()) {
                     ::unlink(currentOutPath_.c_str());
                 }
             }
-        } else if (opRes != NArchive::NExtract::NOperationResult::kOK) {
+        } else if (!wasCancelled && opRes != NArchive::NExtract::NOperationResult::kOK) {
             errorCount_++;
         }
         currentOutPath_.clear();
         currentIsFile_ = false;
         currentMTimeMs_ = 0;
-        return S_OK;
+        return wasCancelled ? E_ABORT : S_OK;
+    }
+
+    void EmitFinalProgress() {
+        if (!progress_ || !progress_->IsValid()) return;
+        uint64_t finalBytes = 0;
+        uint64_t totalB = 0;
+        int finalCount = 0;
+        {
+            std::lock_guard<std::mutex> lk(progressMu_);
+            if (cancelled_) return;
+            totalB = totalBytes_;
+            finalBytes = std::max<uint64_t>(lastBytesDone_, totalBytes_);
+            finalCount = std::max(currentCount_, totalCount_);
+        }
+        progress_->Emit(finalBytes, totalB, finalCount, finalCount, "");
     }
 
     int ExtractedCount() const { return extractedCount_; }
     int ErrorCount() const { return errorCount_; }
     bool HadSecurityViolation() const { return hadSecurityViolation_; }
+    bool IsCancelled() const {
+        std::lock_guard<std::mutex> lk(progressMu_);
+        return cancelled_;
+    }
 
 private:
     IInArchive *archive_;
     std::string canonDestDir_;
     std::string fallbackSingleName_;
+    const JniProgressBridge *progress_ = nullptr;
+    mutable std::mutex progressMu_;
+    UInt64 totalBytes_ = 0;
+    UInt64 lastBytesDone_ = 0;
+    int totalCount_ = 0;
+    int currentCount_ = 0;
+    std::string currentName_;
+    int64_t lastEmitMs_ = 0;
+    bool cancelled_ = false;
+
     CPosixFileOutStream *currentOutStreamSpec_ = nullptr;
     CMyComPtr<ISequentialOutStream> currentOutStream_;
     std::string currentOutPath_;
@@ -954,6 +1251,44 @@ private:
     int extractedCount_ = 0;
     int errorCount_ = 0;
     bool hadSecurityViolation_ = false;
+};
+
+class CZstdCompressProgress final : public ICompressProgressInfo, public CMyUnknownImp {
+public:
+    Z7_COM_UNKNOWN_IMP_1(ICompressProgressInfo)
+public:
+    CZstdCompressProgress(
+        const JniProgressBridge *progress,
+        CPosixFileInStream *inStream,
+        uint64_t totalInBytes,
+        std::string displayName
+    )
+        : progress_(progress),
+          inStream_(inStream),
+          totalInBytes_(totalInBytes),
+          displayName_(std::move(displayName)) {}
+
+    Z7_COM7F_IMF(SetRatioInfo(const UInt64 *inSize, const UInt64 *)) override {
+        if (inStream_ && inStream_->IsCancelled()) return E_ABORT;
+        if (!progress_ || !progress_->IsValid()) return S_OK;
+        int64_t now = NowMonotonicMs();
+        if (lastEmitMs_ == 0 || now - lastEmitMs_ >= 80) {
+            lastEmitMs_ = now;
+            uint64_t done = inSize ? std::min<uint64_t>(*inSize, totalInBytes_) : 0ULL;
+            if (!progress_->Emit(done, totalInBytes_, 0, 1, displayName_)) {
+                if (inStream_) inStream_->MarkCancelled();
+                return E_ABORT;
+            }
+        }
+        return S_OK;
+    }
+
+private:
+    const JniProgressBridge *progress_ = nullptr;
+    CPosixFileInStream *inStream_ = nullptr;
+    uint64_t totalInBytes_ = 0;
+    std::string displayName_;
+    int64_t lastEmitMs_ = 0;
 };
 
 bool MatchesSingleTarget(const std::string &entryPath, const std::string &singleTarget) {
@@ -995,7 +1330,11 @@ bool ZstdDecompressBufferCore(
     return true;
 }
 
-bool ZstdDecompressFileCore(const std::string &srcPath, const std::string &dstPath) {
+bool ZstdDecompressFileCore(
+    const std::string &srcPath,
+    const std::string &dstPath,
+    const JniProgressBridge *progress
+) {
     auto *inStreamSpec = new CPosixFileInStream();
     CMyComPtr<IInStream> inStream(inStreamSpec);
     if (!inStreamSpec->Open(srcPath)) {
@@ -1006,14 +1345,24 @@ bool ZstdDecompressFileCore(const std::string &srcPath, const std::string &dstPa
     if (!outStreamSpec->OpenCreateNoFollow(dstPath)) {
         return false;
     }
-    CMyComPtr<ICompressCoder> decoder(new NCompress::NZstd::CDecoder());
+    const std::string displayName = GetFileBasename(dstPath);
     UInt64 inSize64 = inStreamSpec->FileSize();
-    HRESULT hr = decoder->Code(inStream, outStream, &inSize64, nullptr, nullptr);
+    CMyComPtr<ICompressProgressInfo> zstdProgress;
+    if (progress && progress->IsValid()) {
+        inStreamSpec->SetProgressHook(progress, displayName);
+        zstdProgress = new CZstdCompressProgress(progress, inStreamSpec, inSize64, displayName);
+    }
+    CMyComPtr<ICompressCoder> decoder(new NCompress::NZstd::CDecoder());
+    HRESULT hr = decoder->Code(inStream, outStream, &inSize64, nullptr, zstdProgress);
+    bool wasCancelled = inStreamSpec->IsCancelled();
     outStreamSpec->Close();
     inStreamSpec->Close();
-    if (hr != S_OK) {
+    if (hr != S_OK || wasCancelled) {
         ::unlink(dstPath.c_str());
         return false;
+    }
+    if (progress && progress->IsValid()) {
+        progress->Emit(inSize64, inSize64, 1, 1, displayName);
     }
     return true;
 }
@@ -1096,7 +1445,8 @@ bool Inspect7zCore(const std::string &archivePath, std::vector<std::string> &lin
 int Extract7zCore(
     const std::string &archivePath,
     const std::string &destDir,
-    const std::string &singleEntryPath
+    const std::vector<std::string> &entryNames,
+    const JniProgressBridge *progress
 ) {
     if (archivePath.empty() || destDir.empty()) return -1;
     if (!EnsureDirRecursivePlain(destDir)) {
@@ -1118,25 +1468,45 @@ int Extract7zCore(
         return -2;
     }
 
-    const std::string fallbackName = SynthesizeSingleEntryName(archivePath);
-    auto *cbSpec = new CArchiveExtractCallbackImpl(archive, canonDestDir, fallbackName);
-    CMyComPtr<IArchiveExtractCallback> cb(cbSpec);
+    UInt32 numItems = 0;
+    if (archive->GetNumberOfItems(&numItems) != S_OK) {
+        archive->Close();
+        return -3;
+    }
 
-    HRESULT hr = S_OK;
-    if (singleEntryPath.empty()) {
-        hr = archive->Extract(nullptr, static_cast<UInt32>(-1), 0, cb);
-    } else {
-        UInt32 numItems = 0;
-        if (archive->GetNumberOfItems(&numItems) != S_OK) {
-            archive->Close();
-            return -3;
+    const std::string fallbackName = SynthesizeSingleEntryName(archivePath);
+    std::vector<UInt32> indices;
+    UInt64 estimatedTotalBytes = 0;
+    int totalCount = 0;
+
+    if (entryNames.empty()) {
+        totalCount = static_cast<int>(numItems);
+        for (UInt32 i = 0; i < numItems; ++i) {
+            if (ShouldSkipArchiveItem(archive, i)) continue;
+            NWindows::NCOM::CPropVariant prop;
+            if (archive->GetProperty(i, kpidSize, &prop) == S_OK) {
+                estimatedTotalBytes += PropToUInt64(prop);
+            }
         }
-        std::vector<UInt32> indices;
-        std::string normTarget;
-        bool targetUnsafe = false;
-        if (!NormalizeRelativePath(singleEntryPath, normTarget, targetUnsafe)) {
+    } else {
+        std::vector<std::string> normTargets;
+        normTargets.reserve(entryNames.size());
+        for (const auto &rawTarget : entryNames) {
+            if (rawTarget.empty()) continue;
+            std::string normTarget;
+            bool targetUnsafe = false;
+            if (!NormalizeRelativePath(rawTarget, normTarget, targetUnsafe)) {
+                if (targetUnsafe) {
+                    archive->Close();
+                    return -4;
+                }
+                continue;
+            }
+            normTargets.push_back(std::move(normTarget));
+        }
+        if (normTargets.empty()) {
             archive->Close();
-            return targetUnsafe ? -4 : -1;
+            return 0;
         }
         for (UInt32 i = 0; i < numItems; ++i) {
             if (ShouldSkipArchiveItem(archive, i)) continue;
@@ -1145,14 +1515,42 @@ int Extract7zCore(
             std::string normEntry;
             bool entryUnsafe = false;
             if (!NormalizeRelativePath(rawPath, normEntry, entryUnsafe)) continue;
-            if (MatchesSingleTarget(normEntry, normTarget)) {
+            bool matched = false;
+            for (const auto &normTarget : normTargets) {
+                if (MatchesSingleTarget(normEntry, normTarget)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) {
                 indices.push_back(i);
+                NWindows::NCOM::CPropVariant prop;
+                if (archive->GetProperty(i, kpidSize, &prop) == S_OK) {
+                    estimatedTotalBytes += PropToUInt64(prop);
+                }
             }
         }
         if (indices.empty()) {
             archive->Close();
             return 0;
         }
+        totalCount = static_cast<int>(indices.size());
+    }
+
+    auto *cbSpec = new CArchiveExtractCallbackImpl(
+        archive,
+        canonDestDir,
+        fallbackName,
+        progress,
+        totalCount,
+        estimatedTotalBytes
+    );
+    CMyComPtr<IArchiveExtractCallback> cb(cbSpec);
+
+    HRESULT hr = S_OK;
+    if (entryNames.empty()) {
+        hr = archive->Extract(nullptr, static_cast<UInt32>(-1), 0, cb);
+    } else {
         hr = archive->Extract(indices.data(), static_cast<UInt32>(indices.size()), 0, cb);
     }
 
@@ -1161,9 +1559,13 @@ int Extract7zCore(
     if (cbSpec->HadSecurityViolation()) {
         return -4;
     }
+    if (cbSpec->IsCancelled()) {
+        return -5;
+    }
     if (hr != S_OK || (cbSpec->ErrorCount() > 0 && cbSpec->ExtractedCount() == 0)) {
         return -3;
     }
+    cbSpec->EmitFinalProgress();
     return cbSpec->ExtractedCount();
 }
 
@@ -1235,7 +1637,29 @@ Java_org_avium_files_data_NativeArchiveBridge_nativeZstdDecompressFile(
 
     bool ok = false;
     try {
-        ok = ZstdDecompressFileCore(src, dst);
+        ok = ZstdDecompressFileCore(src, dst, nullptr);
+    } catch (...) {
+        ok = false;
+    }
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_avium_files_data_NativeArchiveBridge_nativeZstdDecompressFileWithProgress(
+    JNIEnv *env,
+    jclass,
+    jstring srcPath,
+    jstring dstPath,
+    jobject callback
+) {
+    std::string src = JStringToUtf8(env, srcPath);
+    std::string dst = JStringToUtf8(env, dstPath);
+    if (src.empty() || dst.empty()) return JNI_FALSE;
+
+    JniProgressBridge progress(env, callback);
+    bool ok = false;
+    try {
+        ok = ZstdDecompressFileCore(src, dst, progress.IsValid() ? &progress : nullptr);
     } catch (...) {
         ok = false;
     }
@@ -1288,11 +1712,78 @@ Java_org_avium_files_data_NativeArchiveBridge_native7zExtract(
 ) {
     std::string path = JStringToUtf8(env, archivePath);
     std::string dest = JStringToUtf8(env, destDir);
-    std::string single = singleEntryPath ? JStringToUtf8(env, singleEntryPath) : "";
+    std::vector<std::string> entries;
+    if (singleEntryPath) {
+        std::string single = JStringToUtf8(env, singleEntryPath);
+        if (!single.empty()) entries.push_back(std::move(single));
+    }
 
     int res = -1;
     try {
-        res = Extract7zCore(path, dest, single);
+        res = Extract7zCore(path, dest, entries, nullptr);
+    } catch (...) {
+        res = -3;
+    }
+    return static_cast<jint>(res);
+}
+
+JNIEXPORT jint JNICALL
+Java_org_avium_files_data_NativeArchiveBridge_native7zExtractWithProgress(
+    JNIEnv *env,
+    jclass,
+    jstring archivePath,
+    jstring destDir,
+    jstring singleEntry,
+    jobject callback
+) {
+    std::string path = JStringToUtf8(env, archivePath);
+    std::string dest = JStringToUtf8(env, destDir);
+    std::vector<std::string> entries;
+    if (singleEntry) {
+        std::string single = JStringToUtf8(env, singleEntry);
+        if (!single.empty()) entries.push_back(std::move(single));
+    }
+
+    JniProgressBridge progress(env, callback);
+    int res = -1;
+    try {
+        res = Extract7zCore(path, dest, entries, progress.IsValid() ? &progress : nullptr);
+    } catch (...) {
+        res = -3;
+    }
+    return static_cast<jint>(res);
+}
+
+JNIEXPORT jint JNICALL
+Java_org_avium_files_data_NativeArchiveBridge_native7zExtractEntriesWithProgress(
+    JNIEnv *env,
+    jclass,
+    jstring archivePath,
+    jstring destDir,
+    jobjectArray entryNames,
+    jobject callback
+) {
+    std::string path = JStringToUtf8(env, archivePath);
+    std::string dest = JStringToUtf8(env, destDir);
+    std::vector<std::string> entries;
+    if (entryNames) {
+        jsize len = env->GetArrayLength(entryNames);
+        entries.reserve(static_cast<size_t>(len > 0 ? len : 0));
+        for (jsize i = 0; i < len; ++i) {
+            jobject elem = env->GetObjectArrayElement(entryNames, i);
+            if (!elem) continue;
+            std::string s = JStringToUtf8(env, static_cast<jstring>(elem));
+            env->DeleteLocalRef(elem);
+            if (!s.empty()) {
+                entries.push_back(std::move(s));
+            }
+        }
+    }
+
+    JniProgressBridge progress(env, callback);
+    int res = -1;
+    try {
+        res = Extract7zCore(path, dest, entries, progress.IsValid() ? &progress : nullptr);
     } catch (...) {
         res = -3;
     }

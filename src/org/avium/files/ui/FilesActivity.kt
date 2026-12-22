@@ -23,6 +23,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -36,6 +37,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -83,11 +85,15 @@ import org.avium.files.data.ViewMode
 import org.avium.files.ui.components.CompressDialog
 import org.avium.files.ui.components.ConfirmDeleteDialog
 import org.avium.files.ui.components.ExtractDestinationDialog
+import org.avium.files.data.FileRepository
+import org.avium.files.ui.components.BuiltInOpenMode
 import org.avium.files.ui.components.FileItemMenuSheet
 import org.avium.files.ui.components.FilePropertiesSheet
-import org.avium.files.ui.components.OperationProgressDialog
+import org.avium.files.ui.components.OpenWithBottomSheet
 import org.avium.files.ui.components.RenameFileDialog
 import org.avium.files.ui.components.SortAndViewSheet
+import org.avium.files.ui.components.TaskProgressDetailSheet
+import org.avium.files.ui.components.TaskProgressDockBanner
 import org.avium.files.ui.components.TextInputDialog
 import org.avium.files.ui.screens.BrowserScreen
 import org.avium.files.ui.screens.CategoriesScreen
@@ -99,7 +105,6 @@ import org.avium.files.ui.viewers.AudioPlayerDialog
 import org.avium.files.ui.viewers.ImageViewerDialog
 import org.avium.files.ui.viewers.SuperImageViewerDialog
 import org.avium.files.ui.viewers.TextEditorDialog
-import org.avium.files.ui.viewers.ZipViewerDialog
 import java.io.File
 
 private enum class FilesTab {
@@ -125,6 +130,12 @@ class FilesActivity : ComponentActivity() {
     private val pendingIntentAction = MutableStateFlow<IncomingAction?>(null)
     private var mediaReceiverRegistered = false
     private var mediaVolumeDebounceJob: Job? = null
+
+    private var notifPermissionRequested = false
+
+    private val postNotificationsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ -> }
 
     private val legacyStoragePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -170,6 +181,7 @@ class FilesActivity : ComponentActivity() {
                     onOpenSystemFiles = ::openInSystemFilesApp,
                     onOpenUnknownSourcesSettings = ::openUnknownSourcesSettings,
                     onCopyPath = ::copyPathToClipboard,
+                    onEnsureNotificationPermission = ::ensureNotificationPermissionIfNeeded,
                 )
             }
         }
@@ -266,6 +278,15 @@ class FilesActivity : ComponentActivity() {
         viewModel.emitUserMessage(getString(R.string.msg_path_copied))
     }
 
+    private fun ensureNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notifPermissionRequested) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                notifPermissionRequested = true
+                postNotificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null || intent.action != Intent.ACTION_VIEW) return
         val uri = intent.data ?: return
@@ -351,6 +372,7 @@ private fun FilesAppRoot(
     onOpenSystemFiles: (String) -> Unit,
     onOpenUnknownSourcesSettings: () -> Unit,
     onCopyPath: (String) -> Unit,
+    onEnsureNotificationPermission: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val incomingAction by incomingActionFlow.collectAsStateWithLifecycle()
@@ -374,8 +396,16 @@ private fun FilesAppRoot(
     var audioViewerItem by remember { mutableStateOf<FileItem?>(null) }
     var imageViewerState by remember { mutableStateOf<Pair<List<FileItem>, Int>?>(null) }
     var textEditorItem by remember { mutableStateOf<FileItem?>(null) }
-    var archiveViewerItem by remember { mutableStateOf<FileItem?>(null) }
     var superViewerTarget by remember { mutableStateOf<SuperViewerTarget?>(null) }
+    var openWithTarget by remember { mutableStateOf<Pair<FileItem, Boolean>?>(null) }
+    var showTaskDetailSheet by remember { mutableStateOf(false) }
+    var showArchiveExtractConfirm by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.progress == null) {
+        if (state.progress == null) {
+            showTaskDetailSheet = false
+        }
+    }
 
     LaunchedEffect(viewModel) {
         viewModel.events.collect { message ->
@@ -396,7 +426,7 @@ private fun FilesAppRoot(
                 if (viewModel.isApkFile(action.item)) {
                     apkViewerItem = action.item
                 } else {
-                    archiveViewerItem = action.item
+                    viewModel.enterArchive(action.item) { currentTab = FilesTab.FILES }
                 }
                 onConsumeIncomingAction()
             }
@@ -407,6 +437,7 @@ private fun FilesAppRoot(
 
     val canHandleBack = state.selectedPaths.isNotEmpty() ||
         (currentTab == FilesTab.FILES && state.searchQuery.isNotBlank()) ||
+        (currentTab == FilesTab.FILES && state.archiveSession != null) ||
         (currentTab == FilesTab.FILES && isInsideSubfolder(state)) ||
         currentTab != FilesTab.HOME
 
@@ -422,11 +453,18 @@ private fun FilesAppRoot(
         }
     }
 
-    fun handleOpenItem(item: FileItem, contextList: List<FileItem>) {
+    fun openRealFile(item: FileItem, contextList: List<FileItem>) {
+        val isNumericDuplicateExt = item.extension.isNotEmpty() && item.extension.all { it.isDigit() }
         when {
             item.isDirectory -> {
                 currentTab = FilesTab.FILES
                 viewModel.navigateTo(item.path)
+            }
+
+            isNumericDuplicateExt -> {
+                // E.g. foo.apk.1 / foo.zip.1 from chat/browser downloads:
+                // OpenWithBottomSheet sniffs magic bytes & highlights APK/Archive at the top!
+                openWithTarget = item to true
             }
 
             viewModel.isImgFile(item) -> {
@@ -437,8 +475,18 @@ private fun FilesAppRoot(
                     } else if (state.capabilities.canMountImages) {
                         menuItem = item
                     } else {
-                        viewModel.openExternally(item)
+                        openWithTarget = item to false
                     }
+                }
+            }
+
+            viewModel.isMountableDiskImage(item) -> {
+                if (state.capabilities.canMountImages) {
+                    menuItem = item
+                } else if (viewModel.isSupportedArchive(item)) {
+                    viewModel.enterArchive(item) { currentTab = FilesTab.FILES }
+                } else {
+                    openWithTarget = item to false
                 }
             }
 
@@ -470,17 +518,49 @@ private fun FilesAppRoot(
             }
 
             viewModel.isSupportedArchive(item) -> {
-                archiveViewerItem = item
+                viewModel.enterArchive(item) { currentTab = FilesTab.FILES }
             }
 
             viewModel.isTextEditable(item) -> {
                 textEditorItem = item
             }
 
+            viewModel.isUnknownOrExtensionless(item) -> {
+                openWithTarget = item to true
+            }
+
             else -> {
                 viewModel.openExternally(item)
             }
         }
+    }
+
+    fun handleOpenItem(item: FileItem, contextList: List<FileItem>) {
+        val archiveRef = FilesViewModel.parseArchiveVirtualPath(item.path)
+        if (archiveRef != null) {
+            val (archivePath, innerPath) = archiveRef
+            if (item.isDirectory) {
+                viewModel.navigateArchiveInner(innerPath)
+            } else {
+                viewModel.extractSingleArchiveEntryToCache(archivePath, innerPath) { extractedFile ->
+                    val realItem = FileItem(
+                        path = extractedFile.absolutePath,
+                        name = item.name,
+                        isDirectory = false,
+                        sizeBytes = extractedFile.length(),
+                        lastModifiedMillis = extractedFile.lastModified(),
+                        extension = FileRepository.getExtension(item.name),
+                        mimeType = FileRepository.resolveMimeType(item.name, false),
+                        isHidden = item.isHidden,
+                        canRead = true,
+                        canWrite = false,
+                    )
+                    openRealFile(realItem, listOf(realItem))
+                }
+            }
+            return
+        }
+        openRealFile(item, contextList)
     }
 
     val isCurrentBookmarked = remember(state.bookmarks, state.currentPath) {
@@ -496,6 +576,8 @@ private fun FilesAppRoot(
                         state.selectedPaths.isNotEmpty() ->
                             stringResource(R.string.selected_count, state.selectedPaths.size)
                         currentTab == FilesTab.HOME -> stringResource(R.string.app_name)
+                        currentTab == FilesTab.FILES && state.archiveSession != null ->
+                            state.archiveSession?.archiveName ?: stringResource(R.string.nav_files)
                         currentTab == FilesTab.FILES ->
                             state.activeVolume?.label ?: stringResource(R.string.nav_files)
                         currentTab == FilesTab.CATEGORIES -> stringResource(R.string.nav_categories)
@@ -514,7 +596,7 @@ private fun FilesAppRoot(
                                 contentDescription = stringResource(R.string.action_clear),
                             )
                         }
-                    } else if (currentTab == FilesTab.FILES && isInsideSubfolder(state)) {
+                    } else if (currentTab == FilesTab.FILES && (state.archiveSession != null || isInsideSubfolder(state))) {
                         IconButton(onClick = { viewModel.navigateUp() }) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_arrow_back),
@@ -546,9 +628,15 @@ private fun FilesAppRoot(
             )
         },
         bottomBar = {
-            NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            ) {
+            Column {
+                TaskProgressDockBanner(
+                    progress = state.progress,
+                    onExpand = { showTaskDetailSheet = true },
+                    onCancel = { viewModel.cancelActiveTask() },
+                )
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ) {
                 NavigationBarItem(
                     selected = currentTab == FilesTab.HOME,
                     onClick = {
@@ -610,6 +698,7 @@ private fun FilesAppRoot(
                     },
                     label = { Text(stringResource(R.string.nav_tools)) },
                 )
+                }
             }
         },
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
@@ -697,6 +786,13 @@ private fun FilesAppRoot(
                             onOpenSystemFiles = onOpenSystemFiles,
                             loadInstalledApps = { viewModel.listInstalledPackagesForAndroidData() },
                             onRequestJumpToPath = { showJumpToPathDialog = true },
+                            onNavigateArchiveInner = { inner -> viewModel.navigateArchiveInner(inner) },
+                            onExitArchiveTo = { realPath -> viewModel.exitArchive(realPath) },
+                            onExtractArchiveAll = { showArchiveExtractConfirm = true },
+                            onExtractArchiveSelected = {
+                                onEnsureNotificationPermission()
+                                viewModel.extractArchiveSelection(intoSubfolder = false)
+                            },
                         )
                     }
 
@@ -757,7 +853,13 @@ private fun FilesAppRoot(
                                 currentTab = FilesTab.FILES
                             },
                             onMountImagePath = { path, ro ->
-                                viewModel.mountImageFile(path, readOnly = ro) { mnt ->
+                                viewModel.mountImageFile(
+                                    path = path,
+                                    readOnly = ro,
+                                    onSparseSuperDetected = { superPath ->
+                                        superViewerTarget = SuperViewerTarget(superPath, isLiveSuper = false)
+                                    },
+                                ) { mnt ->
                                     viewModel.navigateTo(mnt)
                                     currentTab = FilesTab.FILES
                                 }
@@ -834,32 +936,60 @@ private fun FilesAppRoot(
             FilesTab.CATEGORIES -> state.categoryEntries
             FilesTab.TOOLS -> emptyList()
         }
-        val canMount = state.capabilities.canMountImages && viewModel.isMountableDiskImage(item)
-        val canSuper = viewModel.isImgFile(item)
-        val canRepair = state.capabilities.canRepairFilesystems && viewModel.isImgFile(item)
+        val archiveEntryRef = FilesViewModel.parseArchiveVirtualPath(item.path)
+        val isArchiveEntry = archiveEntryRef != null
+        val canMount = !isArchiveEntry && state.capabilities.canMountImages && viewModel.isMountableDiskImage(item)
+        val canSuper = !isArchiveEntry && viewModel.isImgFile(item)
+        val canRepair = !isArchiveEntry && state.capabilities.canRepairFilesystems && viewModel.isImgFile(item)
         FileItemMenuSheet(
             item = item,
             isBookmarked = state.bookmarks.any { it.path == item.path },
-            isZip = viewModel.isSupportedArchive(item),
+            isZip = !isArchiveEntry && viewModel.isSupportedArchive(item),
             isText = viewModel.isTextEditable(item),
             canMountImage = canMount,
             canInspectSuper = canSuper,
             canFsRepair = canRepair,
+            isArchiveEntry = isArchiveEntry,
             onOpen = {
                 menuItem = null
                 handleOpenItem(item, contextList)
             },
             onOpenWith = {
                 menuItem = null
-                viewModel.openExternally(item, chooser = true)
+                if (archiveEntryRef != null) {
+                    val (archPath, innerPath) = archiveEntryRef
+                    viewModel.extractSingleArchiveEntryToCache(archPath, innerPath) { extracted ->
+                        val realItem = FileItem(
+                            path = extracted.absolutePath,
+                            name = item.name,
+                            isDirectory = false,
+                            sizeBytes = extracted.length(),
+                            lastModifiedMillis = extracted.lastModified(),
+                            extension = FileRepository.getExtension(item.name),
+                            mimeType = FileRepository.resolveMimeType(item.name, false),
+                            isHidden = item.isHidden,
+                            canRead = true,
+                            canWrite = false,
+                        )
+                        openWithTarget = realItem to false
+                    }
+                } else {
+                    openWithTarget = item to viewModel.isUnknownOrExtensionless(item)
+                }
             },
             onOpenAsArchive = {
                 menuItem = null
-                archiveViewerItem = item
+                viewModel.enterArchive(item) { currentTab = FilesTab.FILES }
             },
             onMountImage = {
                 menuItem = null
-                viewModel.mountImageFile(item.path, readOnly = true) { mnt ->
+                viewModel.mountImageFile(
+                    path = item.path,
+                    readOnly = true,
+                    onSparseSuperDetected = { superPath ->
+                        superViewerTarget = SuperViewerTarget(superPath, isLiveSuper = false)
+                    },
+                ) { mnt ->
                     viewModel.navigateTo(mnt)
                     currentTab = FilesTab.FILES
                 }
@@ -897,7 +1027,15 @@ private fun FilesAppRoot(
             },
             onExtract = {
                 menuItem = null
-                extractTargetItem = item
+                if (archiveEntryRef != null) {
+                    onEnsureNotificationPermission()
+                    viewModel.extractArchiveSelection(
+                        intoSubfolder = false,
+                        explicitInnerPaths = setOf(archiveEntryRef.second),
+                    )
+                } else {
+                    extractTargetItem = item
+                }
             },
             onToggleBookmark = {
                 menuItem = null
@@ -905,7 +1043,7 @@ private fun FilesAppRoot(
             },
             onCopyPath = {
                 menuItem = null
-                onCopyPath(item.path)
+                onCopyPath(archiveEntryRef?.second ?: item.path)
             },
             onProperties = {
                 menuItem = null
@@ -979,6 +1117,7 @@ private fun FilesAppRoot(
             initialName = defaultName,
             onConfirm = { archiveName, format ->
                 compressTargetPaths = null
+                onEnsureNotificationPermission()
                 if (format.equals("tar.gz", ignoreCase = true) ||
                     archiveName.lowercase().endsWith(".tar.gz") ||
                     archiveName.lowercase().endsWith(".tgz")
@@ -1025,18 +1164,103 @@ private fun FilesAppRoot(
             subfolderName = viewModel.suggestedExtractSubfolderName(item.name),
             onExtractSubfolder = {
                 extractTargetItem = null
+                onEnsureNotificationPermission()
                 viewModel.extractArchive(item, singleEntryName = null, intoSubfolder = true)
             },
             onExtractHere = {
                 extractTargetItem = null
+                onEnsureNotificationPermission()
                 viewModel.extractArchive(item, singleEntryName = null, intoSubfolder = false)
             },
             onDismiss = { extractTargetItem = null },
         )
     }
 
-    state.progress?.let { progress ->
-        OperationProgressDialog(progress = progress)
+    if (showArchiveExtractConfirm) {
+        val activeSession = state.archiveSession
+        if (activeSession != null) {
+            val archivePseudoItem = FileItem(
+                path = activeSession.archivePath,
+                name = activeSession.archiveName,
+                isDirectory = false,
+                sizeBytes = activeSession.totalUncompressedBytes,
+                lastModifiedMillis = 0L,
+                extension = FileRepository.getExtension(activeSession.archiveName),
+                mimeType = FileRepository.resolveMimeType(activeSession.archiveName, false),
+                isHidden = false,
+            )
+            ExtractDestinationDialog(
+                item = archivePseudoItem,
+                subfolderName = viewModel.suggestedExtractSubfolderName(activeSession.archiveName),
+                onExtractSubfolder = {
+                    showArchiveExtractConfirm = false
+                    onEnsureNotificationPermission()
+                    viewModel.extractArchiveSelection(intoSubfolder = true, explicitInnerPaths = emptySet())
+                },
+                onExtractHere = {
+                    showArchiveExtractConfirm = false
+                    onEnsureNotificationPermission()
+                    viewModel.extractArchiveSelection(intoSubfolder = false, explicitInnerPaths = emptySet())
+                },
+                onDismiss = { showArchiveExtractConfirm = false },
+            )
+        } else {
+            showArchiveExtractConfirm = false
+        }
+    }
+
+    if (showTaskDetailSheet) {
+        state.progress?.let { progress ->
+            TaskProgressDetailSheet(
+                progress = progress,
+                onCancel = { viewModel.cancelActiveTask() },
+                onDismiss = { showTaskDetailSheet = false },
+            )
+        }
+    }
+
+    openWithTarget?.let { (targetItem, isUnknown) ->
+        OpenWithBottomSheet(
+            item = targetItem,
+            hasPrivilegedMount = state.capabilities.canMountImages,
+            isUnknownFile = isUnknown,
+            resolveReadablePath = { viewModel.resolveReadablePath(it) },
+            onBuiltInSelected = { mode ->
+                openWithTarget = null
+                when (mode) {
+                    BuiltInOpenMode.TEXT -> textEditorItem = targetItem
+                    BuiltInOpenMode.ARCHIVE -> viewModel.enterArchive(targetItem) { currentTab = FilesTab.FILES }
+                    BuiltInOpenMode.IMAGE -> imageViewerState = listOf(targetItem) to 0
+                    BuiltInOpenMode.AUDIO -> audioViewerItem = targetItem
+                    BuiltInOpenMode.APK -> apkViewerItem = targetItem
+                    BuiltInOpenMode.SUPER_IMAGE -> {
+                        superViewerTarget = SuperViewerTarget(targetItem.path, isLiveSuper = false)
+                    }
+                    BuiltInOpenMode.MOUNT_IMAGE -> {
+                        viewModel.mountImageFile(
+                            path = targetItem.path,
+                            readOnly = true,
+                            onSparseSuperDetected = { superPath ->
+                                superViewerTarget = SuperViewerTarget(superPath, isLiveSuper = false)
+                            },
+                        ) { mnt ->
+                            viewModel.navigateTo(mnt)
+                            currentTab = FilesTab.FILES
+                        }
+                    }
+                }
+            },
+            onExternalAppSelected = { ri ->
+                openWithTarget = null
+                val ai = ri.activityInfo
+                viewModel.openWithSpecificApp(targetItem, ai.packageName, ai.name)
+            },
+            onSystemChooser = {
+                openWithTarget = null
+                viewModel.openExternally(targetItem, chooser = true)
+            },
+            onDismiss = { openWithTarget = null },
+        )
     }
 
     // ---- Built-in Viewers ----
@@ -1077,7 +1301,9 @@ private fun FilesAppRoot(
             onOpenAsArchive = {
                 val cur = apkViewerItem
                 apkViewerItem = null
-                archiveViewerItem = cur
+                if (cur != null) {
+                    viewModel.enterArchive(cur) { currentTab = FilesTab.FILES }
+                }
             },
             onShare = { viewModel.shareItems(listOf(item)) },
             onDismiss = { apkViewerItem = null },
@@ -1094,21 +1320,6 @@ private fun FilesAppRoot(
             },
             onShare = { viewModel.shareItems(listOf(item)) },
             onDismiss = { audioViewerItem = null },
-        )
-    }
-
-    archiveViewerItem?.let { item ->
-        ZipViewerDialog(
-            item = item,
-            loadArchive = { path -> viewModel.listArchiveEntries(path) },
-            onExtractAll = {
-                archiveViewerItem = null
-                extractTargetItem = item
-            },
-            onExtractEntry = { entry ->
-                viewModel.extractArchive(item, singleEntryName = entry.name, intoSubfolder = false)
-            },
-            onDismiss = { archiveViewerItem = null },
         )
     }
 

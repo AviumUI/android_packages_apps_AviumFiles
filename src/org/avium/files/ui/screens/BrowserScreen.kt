@@ -89,7 +89,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.navigationBarsPadding
 import org.avium.files.R
+import org.avium.files.data.ArchiveBrowseSession
 import org.avium.files.data.FileItem
 import org.avium.files.data.SafAccessHelper
 import org.avium.files.data.SortField
@@ -108,6 +112,8 @@ import org.avium.files.ui.theme.ExpressiveShapes
 import org.avium.files.ui.theme.formatBytes
 import org.avium.files.ui.theme.groupedItemShape
 import org.avium.files.ui.theme.isArchiveItem
+import org.avium.files.ui.theme.safeFormatString
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -140,6 +146,10 @@ fun BrowserScreen(
     onOpenSystemFiles: (String) -> Unit,
     loadInstalledApps: suspend () -> List<Pair<String, String>>,
     onRequestJumpToPath: () -> Unit = {},
+    onNavigateArchiveInner: (String) -> Unit = {},
+    onExitArchiveTo: (String?) -> Unit = {},
+    onExtractArchiveAll: () -> Unit = {},
+    onExtractArchiveSelected: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
@@ -160,7 +170,13 @@ fun BrowserScreen(
     val gridScrollPositions = remember { mutableMapOf<String, Pair<Int, Int>>() }
     val listState = rememberLazyListState()
     val gridState = rememberLazyGridState()
-    val scrollKey = if (state.searchQuery.isNotBlank()) "__search__" else state.currentPath
+    val archiveSession = state.archiveSession
+    val inArchive = archiveSession != null
+    val scrollKey = when {
+        state.searchQuery.isNotBlank() -> "__search__"
+        archiveSession != null -> "${archiveSession.archivePath}::${archiveSession.innerPath}"
+        else -> state.currentPath
+    }
     var restoredListKey by remember { mutableStateOf<String?>(null) }
     var restoredGridKey by remember { mutableStateOf<String?>(null) }
 
@@ -226,13 +242,47 @@ fun BrowserScreen(
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Multi-volume quick switcher strip
-            if (state.volumes.size > 1) {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
+            // Dedicated "Choose Location" button + quick volume chips
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                item(key = "__choose_location_btn__", contentType = "location_btn") {
+                    Surface(
+                        onClick = { showVolumePicker = true },
+                        shape = ExpressiveShapes.PillShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_storage),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = stringResource(R.string.location_picker_button),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                            )
+                            Icon(
+                                painter = painterResource(R.drawable.ic_chevron_right),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+                if (state.volumes.size > 1) {
                     items(
                         items = state.volumes,
                         key = { it.id },
@@ -240,31 +290,48 @@ fun BrowserScreen(
                     ) { vol ->
                         CompactVolumeChip(
                             volume = vol,
-                            selected = vol.id == state.activeVolume?.id,
+                            selected = !inArchive && vol.id == state.activeVolume?.id,
                             onClick = { onSelectVolume(vol) },
                         )
                     }
                 }
             }
 
-            // Expressive Breadcrumb Bar
+            // Expressive Breadcrumb Bar (seamlessly combines real folders + archive path)
             ExpressiveBreadcrumbBar(
                 volumeLabel = state.activeVolume?.label ?: stringResource(R.string.internal_storage),
                 volumeRoot = state.activeVolume?.path ?: "/storage/emulated/0",
                 currentPath = state.currentPath,
                 onNavigate = onNavigateTo,
-                onVolumePicker = {
-                    if (state.volumes.size > 1) {
-                        showVolumePicker = true
-                    } else {
-                        state.activeVolume?.let { onNavigateTo(it.path) }
-                    }
-                },
+                onVolumePicker = { showVolumePicker = true },
                 onJumpToPath = onRequestJumpToPath,
+                archiveSession = archiveSession,
+                onNavigateArchiveInner = onNavigateArchiveInner,
+                onExitArchiveTo = { targetPath -> onExitArchiveTo(targetPath) },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp),
             )
+
+            // Compact tonal Archive Strip when browsing inside an archive
+            AnimatedVisibility(
+                visible = archiveSession != null,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                if (archiveSession != null) {
+                    ArchiveContextStrip(
+                        session = archiveSession,
+                        selectedCount = state.selectedPaths.size,
+                        onExtractAll = onExtractArchiveAll,
+                        onExtractSelected = onExtractArchiveSelected,
+                        onExit = { onExitArchiveTo(null) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
+                }
+            }
 
             // Search + Sort + View + Bookmark toolbar row
             Row(
@@ -328,28 +395,30 @@ fun BrowserScreen(
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                IconButton(onClick = onToggleCurrentBookmark) {
-                    Icon(
-                        painter = painterResource(
-                            if (isCurrentFolderBookmarked) {
-                                R.drawable.ic_bookmark_filled
+                if (!inArchive) {
+                    IconButton(onClick = onToggleCurrentBookmark) {
+                        Icon(
+                            painter = painterResource(
+                                if (isCurrentFolderBookmarked) {
+                                    R.drawable.ic_bookmark_filled
+                                } else {
+                                    R.drawable.ic_bookmark
+                                },
+                            ),
+                            contentDescription = stringResource(
+                                if (isCurrentFolderBookmarked) {
+                                    R.string.action_unbookmark
+                                } else {
+                                    R.string.action_bookmark
+                                },
+                            ),
+                            tint = if (isCurrentFolderBookmarked) {
+                                MaterialTheme.colorScheme.primary
                             } else {
-                                R.drawable.ic_bookmark
+                                MaterialTheme.colorScheme.onSurfaceVariant
                             },
-                        ),
-                        contentDescription = stringResource(
-                            if (isCurrentFolderBookmarked) {
-                                R.string.action_unbookmark
-                            } else {
-                                R.string.action_bookmark
-                            },
-                        ),
-                        tint = if (isCurrentFolderBookmarked) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
+                        )
+                    }
                 }
 
                 IconButton(onClick = onToggleViewMode) {
@@ -545,9 +614,9 @@ fun BrowserScreen(
             }
         }
 
-        // Floating Clipboard Banner (copy/move pending paste)
+        // Floating Clipboard Banner (hidden inside read-only archives)
         AnimatedVisibility(
-            visible = state.clipboard != null && !selectionMode,
+            visible = !inArchive && state.clipboard != null && !selectionMode,
             enter = slideInVertically { it } + fadeIn(),
             exit = slideOutVertically { it } + fadeOut(),
             modifier = Modifier
@@ -563,9 +632,9 @@ fun BrowserScreen(
             }
         }
 
-        // Floating Selection Toolbar
+        // Floating Selection Toolbar (normal vs read-only archive selection bar)
         AnimatedVisibility(
-            visible = selectionMode,
+            visible = selectionMode && !inArchive,
             enter = slideInVertically { it } + fadeIn(),
             exit = slideOutVertically { it } + fadeOut(),
             modifier = Modifier
@@ -588,9 +657,56 @@ fun BrowserScreen(
             )
         }
 
-        // Expressive Expandable Create FAB (New Folder / New File)
         AnimatedVisibility(
-            visible = !selectionMode && state.clipboard == null && state.currentPath.isNotBlank() && !state.needsAndroidDataSafAccess,
+            visible = selectionMode && inArchive,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+        ) {
+            ArchiveSelectionFloatingBar(
+                selectedCount = state.selectedPaths.size,
+                onSelectAll = { onSelectAll(displayedItems.map { it.path }) },
+                onExtractSelected = onExtractArchiveSelected,
+                onClear = onClearSelection,
+            )
+        }
+
+        // Archive Extract FAB when browsing inside an archive without selection
+        AnimatedVisibility(
+            visible = inArchive && !selectionMode,
+            enter = scaleIn() + fadeIn(),
+            exit = scaleOut() + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 18.dp, bottom = 18.dp),
+        ) {
+            ExtendedFloatingActionButton(
+                onClick = onExtractArchiveAll,
+                shape = RoundedCornerShape(20.dp),
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                icon = {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_unarchive),
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                },
+                text = {
+                    Text(
+                        text = stringResource(R.string.archive_extract_all),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                },
+            )
+        }
+
+        // Expressive Expandable Create FAB (New Folder / New File 鈥?hidden inside archives)
+        AnimatedVisibility(
+            visible = !inArchive && !selectionMode && state.clipboard == null && state.currentPath.isNotBlank() && !state.needsAndroidDataSafAccess,
             enter = scaleIn() + fadeIn(),
             exit = scaleOut() + fadeOut(),
             modifier = Modifier
@@ -646,145 +762,24 @@ fun BrowserScreen(
         }
     }
 
-    // Volume Picker Modal Sheet (triggered from breadcrumb bar root pill)
-    val rootLabel = stringResource(R.string.root_filesystem)
-    val pickerVolumes = remember(state.volumes, state.capabilities.canBrowseRoot, state.activeImageMounts, rootLabel) {
-        buildList {
-            addAll(state.volumes)
-            if (state.capabilities.canBrowseRoot) {
-                add(
-                    StorageVolumeItem(
-                        id = "root_fs",
-                        label = rootLabel,
-                        path = "/",
-                        totalBytes = 0L,
-                        freeBytes = 0L,
-                        usedBytes = 0L,
-                        isPrimary = false,
-                        isRemovable = false,
-                        isExternallyManaged = false,
-                        uuid = null,
-                        kind = VolumeKind.ROOT_FS,
-                        fsType = "rootfs",
-                    ),
-                )
-            }
-            state.activeImageMounts.forEach { m ->
-                add(
-                    StorageVolumeItem(
-                        id = "img_${m.id}",
-                        label = m.displayName,
-                        path = m.mountPoint,
-                        totalBytes = 0L,
-                        freeBytes = 0L,
-                        usedBytes = 0L,
-                        isPrimary = false,
-                        isRemovable = true,
-                        isExternallyManaged = true,
-                        uuid = m.id,
-                        kind = VolumeKind.MOUNTED_IMAGE,
-                        fsType = m.fsType,
-                    ),
-                )
-            }
-        }
-    }
-    if (showVolumePicker && pickerVolumes.isNotEmpty()) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showVolumePicker = false },
-            sheetState = sheetState,
-            shape = ExpressiveShapes.SheetShape,
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.storage_volumes),
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
-                pickerVolumes.forEachIndexed { idx, vol ->
-                    val selected = vol.id == state.activeVolume?.id
-                    val shape = groupedItemShape(idx, pickerVolumes.size)
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(shape)
-                            .clickable {
-                                showVolumePicker = false
-                                onSelectVolume(vol)
-                            },
-                        shape = shape,
-                        color = if (selected) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        },
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        ) {
-                            Icon(
-                                painter = painterResource(
-                                    when {
-                                        vol.kind == VolumeKind.ROOT_FS -> R.drawable.ic_terminal
-                                        vol.kind == VolumeKind.MOUNTED_IMAGE -> R.drawable.ic_disc
-                                        vol.isPrimary -> R.drawable.ic_storage
-                                        vol.kind == VolumeKind.DSU_EXTERNAL || vol.kind == VolumeKind.USB -> R.drawable.ic_usb
-                                        vol.isRemovable -> R.drawable.ic_sd_storage
-                                        else -> R.drawable.ic_storage
-                                    },
-                                ),
-                                contentDescription = null,
-                                tint = if (selected) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.primary
-                                },
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = vol.label,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = if (vol.totalBytes > 0L) {
-                                        stringResource(
-                                            R.string.storage_used_of,
-                                            formatBytes(vol.usedBytes),
-                                            formatBytes(vol.totalBytes),
-                                        )
-                                    } else {
-                                        vol.path
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (selected) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_check),
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    // Rich Location Picker Modal Sheet (Storage + Quick Places + Bookmarks + Custom Path)
+    if (showVolumePicker) {
+        LocationPickerBottomSheet(
+            state = state,
+            onSelectVolume = { vol ->
+                showVolumePicker = false
+                onSelectVolume(vol)
+            },
+            onNavigatePath = { target ->
+                showVolumePicker = false
+                onNavigateTo(target)
+            },
+            onJumpToCustomPath = {
+                showVolumePicker = false
+                onRequestJumpToPath()
+            },
+            onDismiss = { showVolumePicker = false },
+        )
     }
 
     if (showSafAppPicker) {
@@ -1226,4 +1221,474 @@ private fun sortFieldLabelRes(field: SortField): Int = when (field) {
     SortField.DATE -> R.string.sort_date
     SortField.SIZE -> R.string.sort_size
     SortField.TYPE -> R.string.sort_type
+}
+
+
+@Composable
+private fun ArchiveContextStrip(
+    session: ArchiveBrowseSession,
+    selectedCount: Int,
+    onExtractAll: () -> Unit,
+    onExtractSelected: () -> Unit,
+    onExit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val infoText = safeFormatString(
+        resId = R.string.archive_bar_info,
+        fallback = "${session.formatLabel} 路 ${session.totalEntryCount} items 路 ${formatBytes(session.totalUncompressedBytes)}",
+        session.formatLabel,
+        session.totalEntryCount,
+        formatBytes(session.totalUncompressedBytes),
+    )
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_archive),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = infoText,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            FilledTonalButton(
+                onClick = if (selectedCount > 0) onExtractSelected else onExtractAll,
+                shape = ExpressiveShapes.PillShape,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                modifier = Modifier.height(32.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_unarchive),
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = if (selectedCount > 0) {
+                        safeFormatString(
+                            resId = R.string.archive_extract_selected,
+                            fallback = "Extract ($selectedCount)",
+                            selectedCount,
+                        )
+                    } else {
+                        stringResource(R.string.archive_extract_all)
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+            IconButton(
+                onClick = onExit,
+                modifier = Modifier.size(32.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_close),
+                    contentDescription = stringResource(R.string.archive_exit),
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArchiveSelectionFloatingBar(
+    selectedCount: Int,
+    onSelectAll: () -> Unit,
+    onExtractSelected: () -> Unit,
+    onClear: () -> Unit,
+) {
+    Surface(
+        shape = ExpressiveShapes.PillShape,
+        color = MaterialTheme.colorScheme.primaryContainer,
+        tonalElevation = 6.dp,
+        shadowElevation = 4.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            IconButton(
+                onClick = onClear,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_close),
+                    contentDescription = stringResource(R.string.action_clear),
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            IconButton(
+                onClick = onSelectAll,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_select_all),
+                    contentDescription = stringResource(R.string.action_select_all),
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            Button(
+                onClick = onExtractSelected,
+                shape = ExpressiveShapes.PillShape,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_unarchive),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = safeFormatString(
+                        resId = R.string.archive_extract_selected,
+                        fallback = "Extract ($selectedCount)",
+                        selectedCount,
+                    ),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
+private data class QuickPlaceEntry(
+    val label: String,
+    val path: String,
+    val iconRes: Int,
+    val isRoot: Boolean = false,
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LocationPickerBottomSheet(
+    state: FilesUiState,
+    onSelectVolume: (StorageVolumeItem) -> Unit,
+    onNavigatePath: (String) -> Unit,
+    onJumpToCustomPath: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val rootLabel = stringResource(R.string.root_filesystem)
+
+    val storageVolumes = remember(state.volumes, state.activeImageMounts) {
+        buildList {
+            addAll(state.volumes)
+            state.activeImageMounts.forEach { m ->
+                add(
+                    StorageVolumeItem(
+                        id = "img_${m.id}",
+                        label = m.displayName,
+                        path = m.mountPoint,
+                        totalBytes = 0L,
+                        freeBytes = 0L,
+                        usedBytes = 0L,
+                        isPrimary = false,
+                        isRemovable = true,
+                        isExternallyManaged = true,
+                        uuid = m.id,
+                        kind = VolumeKind.MOUNTED_IMAGE,
+                        fsType = m.fsType,
+                    ),
+                )
+            }
+        }
+    }
+
+    val primaryRoot = remember(state.volumes) {
+        state.volumes.firstOrNull { it.isPrimary }?.path?.trimEnd('/') ?: "/storage/emulated/0"
+    }
+    val canAccessRoot = state.capabilities.hasRoot || state.capabilities.mountManagerAvailable
+    val quickPlaces = remember(primaryRoot, canAccessRoot, rootLabel) {
+        buildList {
+            if (File(primaryRoot).exists()) {
+                add(QuickPlaceEntry("Download", "$primaryRoot/Download", R.drawable.ic_download))
+                add(QuickPlaceEntry("DCIM", "$primaryRoot/DCIM", R.drawable.ic_image))
+                add(QuickPlaceEntry("Documents", "$primaryRoot/Documents", R.drawable.ic_description))
+                add(QuickPlaceEntry("Pictures", "$primaryRoot/Pictures", R.drawable.ic_image))
+                add(QuickPlaceEntry("Android/data", "$primaryRoot/Android/data", R.drawable.ic_shield))
+                add(QuickPlaceEntry("Android/obb", "$primaryRoot/Android/obb", R.drawable.ic_shield))
+            }
+            if (canAccessRoot) {
+                add(QuickPlaceEntry(rootLabel, "/", R.drawable.ic_terminal, isRoot = true))
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = ExpressiveShapes.SheetShape,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.location_picker_title),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+
+            // Section 1: Storage Volumes & Mounted Images
+            if (storageVolumes.isNotEmpty()) {
+                Text(
+                    text = stringResource(R.string.location_section_storage),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    storageVolumes.forEachIndexed { idx, vol ->
+                        val selected = state.archiveSession == null && vol.id == state.activeVolume?.id
+                        val shape = groupedItemShape(idx, storageVolumes.size)
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .clickable { onSelectVolume(vol) },
+                            shape = shape,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(
+                                        when {
+                                            vol.kind == VolumeKind.ROOT_FS -> R.drawable.ic_terminal
+                                            vol.kind == VolumeKind.MOUNTED_IMAGE -> R.drawable.ic_disc
+                                            vol.isPrimary -> R.drawable.ic_storage
+                                            vol.kind == VolumeKind.DSU_EXTERNAL || vol.kind == VolumeKind.USB -> R.drawable.ic_usb
+                                            vol.isRemovable -> R.drawable.ic_sd_storage
+                                            else -> R.drawable.ic_storage
+                                        },
+                                    ),
+                                    contentDescription = null,
+                                    tint = if (selected) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = vol.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val sub = if (vol.totalBytes > 0L) {
+                                        val usedOf = stringResource(
+                                            R.string.storage_used_of,
+                                            formatBytes(vol.usedBytes),
+                                            formatBytes(vol.totalBytes),
+                                        )
+                                        val freeStr = stringResource(R.string.storage_free, formatBytes(vol.freeBytes))
+                                        "$usedOf 路 $freeStr"
+                                    } else {
+                                        vol.path
+                                    }
+                                    Text(
+                                        text = sub,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (selected) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_check),
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Section 2: Quick Places & System
+            if (quickPlaces.isNotEmpty()) {
+                Text(
+                    text = stringResource(R.string.location_section_quick),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    quickPlaces.forEachIndexed { idx, place ->
+                        val shape = groupedItemShape(idx, quickPlaces.size)
+                        val isCurrent = state.archiveSession == null &&
+                            state.currentPath.trimEnd('/') == place.path.trimEnd('/')
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .clickable { onNavigatePath(place.path) },
+                            shape = shape,
+                            color = if (isCurrent) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(place.iconRes),
+                                    contentDescription = null,
+                                    tint = if (isCurrent) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = place.label,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = place.path,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_chevron_right),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Section 3: Bookmarks
+            if (state.bookmarks.isNotEmpty()) {
+                Text(
+                    text = stringResource(R.string.location_section_bookmarks),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    state.bookmarks.forEachIndexed { idx, bm ->
+                        val shape = groupedItemShape(idx, state.bookmarks.size)
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .clickable { onNavigatePath(bm.path) },
+                            shape = shape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_bookmark_filled),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = bm.label,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = bm.path,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Section 4: Go to custom path...
+            OutlinedButton(
+                onClick = onJumpToCustomPath,
+                shape = ExpressiveShapes.PillShape,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_rename),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.location_custom_path))
+            }
+        }
+    }
 }

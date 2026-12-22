@@ -77,6 +77,8 @@ import org.avium.files.data.RootMethod
 import org.avium.files.ui.DsuFbePromptState
 import org.avium.files.ui.FilesUiState
 import org.avium.files.ui.FilesViewModel
+import org.avium.files.ui.components.FsRepairBottomSheet
+import org.avium.files.ui.components.FsRepairVerdictPill
 import org.avium.files.ui.theme.ExpressiveShapes
 import org.avium.files.ui.theme.formatBytes
 import java.util.Locale
@@ -235,7 +237,10 @@ fun ToolsScreen(
                         isBusy = state.isFsRepairRunning,
                         onOpenDialog = {
                             fsRepairPrefillTarget = state.externalDisks
-                                .firstOrNull()?.blockDevPath?.let { "${it}1" }.orEmpty()
+                                .firstOrNull()?.blockDevPath?.trim()?.takeIf { it.isNotEmpty() }?.let { dev ->
+                                    if (dev.last().isDigit()) "${dev}p1" else "${dev}1"
+                                }
+                                ?: state.lastFsRepairResult?.target.orEmpty()
                             showFsRepairDialog = true
                         },
                         onClearResult = onClearFsRepairResult,
@@ -447,12 +452,15 @@ fun ToolsScreen(
     }
 
     if (showFsRepairDialog) {
-        FsRepairDialog(
+        FsRepairBottomSheet(
             initialTarget = fsRepairPrefillTarget,
             externalDisks = state.externalDisks,
+            activeMounts = state.activeImageMounts,
+            devicePartitions = state.devicePartitions,
             isRunning = state.isFsRepairRunning,
             lastResult = state.lastFsRepairResult,
             onRun = { target, fs, mode -> onRunFsRepair(target, fs, mode) },
+            onClearResult = onClearFsRepairResult,
             onDismiss = { showFsRepairDialog = false },
         )
     }
@@ -915,7 +923,7 @@ private fun ExternalDiskCard(
                             }
                             if (hasRoot && !disk.blockDevPath.isNullOrBlank()) {
                                 OutlinedButton(
-                                    onClick = { onOpenFsRepair("${disk.blockDevPath}1") },
+                                    onClick = { val dev = disk.blockDevPath.trim(); onOpenFsRepair(if (dev.last().isDigit()) "${dev}p1" else "${dev}1") },
                                     shape = RoundedCornerShape(12.dp),
                                 ) {
                                     Text(stringResource(R.string.tools_action_fs_repair), style = MaterialTheme.typography.labelMedium)
@@ -979,34 +987,63 @@ private fun FsRepairSummaryCard(
 
             lastResult?.let { res ->
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(16.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
                         modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = "${res.fsType.uppercase(Locale.ROOT)} · exit=${res.exitCode}",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = if (res.exitCode == 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            FsRepairVerdictPill(
+                                result = res,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
                             TextButton(onClick = onClearResult) {
                                 Text(stringResource(R.string.action_clear))
                             }
                         }
-                        Text(
-                            text = res.output.take(1500),
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Surface(
+                                shape = ExpressiveShapes.PillShape,
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                            ) {
+                                Text(
+                                    text = res.fsType.ifBlank { "auto" }.uppercase(Locale.ROOT),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                            Text(
+                                text = res.target,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (res.output.isNotBlank()) {
+                            Text(
+                                text = res.output.take(1500),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 6,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
@@ -1091,6 +1128,26 @@ private fun DsuSlotCard(
     onMountUserdata: () -> Unit,
     onUnmountUserdata: () -> Unit,
 ) {
+    var busyPartition by remember(slot.slot) { mutableStateOf<String?>(null) }
+    var busyUserdata by remember(slot.slot) { mutableStateOf(false) }
+
+    androidx.compose.runtime.LaunchedEffect(slot) {
+        busyPartition = null
+        busyUserdata = false
+    }
+    androidx.compose.runtime.LaunchedEffect(busyPartition) {
+        if (busyPartition != null) {
+            kotlinx.coroutines.delay(12_000L)
+            busyPartition = null
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(busyUserdata) {
+        if (busyUserdata) {
+            kotlinx.coroutines.delay(8_000L)
+            busyUserdata = false
+        }
+    }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
@@ -1129,22 +1186,52 @@ private fun DsuSlotCard(
                         if (slot.userdataExternalPath.isNotBlank()) {
                             FilledTonalButton(
                                 onClick = { onBrowse(slot.userdataExternalPath) },
+                                enabled = !busyUserdata,
                                 shape = RoundedCornerShape(12.dp),
                             ) {
                                 Text(stringResource(R.string.tools_dsu_browse_userdata))
                             }
                         }
                         OutlinedButton(
-                            onClick = onUnmountUserdata,
+                            onClick = {
+                                busyUserdata = true
+                                onUnmountUserdata()
+                            },
+                            enabled = !busyUserdata,
                             shape = RoundedCornerShape(12.dp),
                         ) {
+                            if (busyUserdata) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
                             Text(stringResource(R.string.tools_dsu_unmount_userdata))
                         }
                     } else {
-                        FilledTonalButton(
-                            onClick = onMountUserdata,
+                        Button(
+                            onClick = {
+                                busyUserdata = true
+                                onMountUserdata()
+                            },
+                            enabled = !busyUserdata,
                             shape = RoundedCornerShape(12.dp),
                         ) {
+                            if (busyUserdata) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            } else {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_shield),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(6.dp))
                             Text(stringResource(R.string.tools_dsu_mount_userdata))
                         }
                     }
@@ -1152,17 +1239,40 @@ private fun DsuSlotCard(
             }
 
             slot.partitions.forEach { part ->
+                val isBusy = busyPartition == part.name
+                val isUserdataGsi = part.name.equals("userdata_gsi", ignoreCase = true) ||
+                    part.name.lowercase(Locale.ROOT).startsWith("userdata")
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = part.name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
-                        )
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = part.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            when {
+                                part.inUseByRunningDsu -> StatusPillBadge("In Use", active = true)
+                                part.mountPath.isNotBlank() -> StatusPillBadge("Mounted", active = true)
+                                part.mapped -> StatusPillBadge("Mapped", active = true)
+                            }
+                            if (isBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            }
+                        }
                         Text(
                             text = buildString {
                                 if (part.sizeBytes > 0L) append(formatBytes(part.sizeBytes))
@@ -1187,30 +1297,75 @@ private fun DsuSlotCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        if (!slot.isRootFallback && !part.inUseByRunningDsu) {
-                            if (!part.mapped) {
-                                OutlinedButton(onClick = { onMap(part) }, shape = RoundedCornerShape(12.dp)) {
-                                    Text(stringResource(R.string.tools_dsu_map))
-                                }
-                            } else if (part.mountPath.isBlank()) {
-                                OutlinedButton(onClick = { onUnmap(part) }, shape = RoundedCornerShape(12.dp)) {
-                                    Text(stringResource(R.string.tools_dsu_unmap))
-                                }
-                            }
-                        }
-                        if (part.mapped && !part.inUseByRunningDsu) {
+                        if (!part.inUseByRunningDsu) {
                             if (part.mountPath.isBlank()) {
-                                FilledTonalButton(onClick = { onMount(part) }, shape = RoundedCornerShape(12.dp)) {
+                                if (isUserdataGsi && !slot.isRootFallback && !slot.running && !slot.userdataExternalMounted) {
+                                    Button(
+                                        onClick = {
+                                            busyUserdata = true
+                                            onMountUserdata()
+                                        },
+                                        enabled = !isBusy && !busyUserdata,
+                                        shape = RoundedCornerShape(12.dp),
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_shield),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(stringResource(R.string.tools_dsu_mount_userdata))
+                                    }
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        busyPartition = part.name
+                                        onMount(part)
+                                    },
+                                    enabled = !isBusy,
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
                                     Text(stringResource(R.string.tools_action_mount))
+                                }
+                                if (!part.mapped) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            busyPartition = part.name
+                                            onMap(part)
+                                        },
+                                        enabled = !isBusy,
+                                        shape = RoundedCornerShape(12.dp),
+                                    ) {
+                                        Text(stringResource(R.string.tools_dsu_map))
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {
+                                            busyPartition = part.name
+                                            onUnmap(part)
+                                        },
+                                        enabled = !isBusy,
+                                        shape = RoundedCornerShape(12.dp),
+                                    ) {
+                                        Text(stringResource(R.string.tools_dsu_unmap))
+                                    }
                                 }
                             } else {
                                 FilledTonalButton(
                                     onClick = { onBrowse(part.mountPath) },
+                                    enabled = !isBusy,
                                     shape = RoundedCornerShape(12.dp),
                                 ) {
                                     Text(stringResource(R.string.tools_action_browse))
                                 }
-                                OutlinedButton(onClick = { onUnmount(part) }, shape = RoundedCornerShape(12.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        busyPartition = part.name
+                                        onUnmount(part)
+                                    },
+                                    enabled = !isBusy,
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
                                     Text(stringResource(R.string.tools_action_unmount))
                                 }
                             }
@@ -1315,142 +1470,6 @@ private fun MountImagePathDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
-        },
-    )
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun FsRepairDialog(
-    initialTarget: String,
-    externalDisks: List<ExternalDiskInfo>,
-    isRunning: Boolean,
-    lastResult: FsRepairResult?,
-    onRun: (target: String, fsType: String, mode: FsRepairMode) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var target by remember(initialTarget) { mutableStateOf(initialTarget) }
-    var fsType by remember { mutableStateOf("auto") }
-    var mode by remember { mutableStateOf(FsRepairMode.CHECK_ONLY) }
-
-    val fsTypes = listOf("auto", "ext4", "f2fs", "exfat", "vfat", "ntfs", "erofs")
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.tools_fs_repair_title)) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                OutlinedTextField(
-                    value = target,
-                    onValueChange = { target = it },
-                    label = { Text(stringResource(R.string.tools_fs_target_label)) },
-                    placeholder = { Text("/dev/block/sda1 or /storage/.../disk.img") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                val quickTargets = externalDisks.mapNotNull { it.blockDevPath?.let { d -> "${d}1" } }
-                if (quickTargets.isNotEmpty()) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        quickTargets.forEach { qt ->
-                            FilterChip(
-                                selected = target == qt,
-                                onClick = { target = qt },
-                                label = { Text(qt.substringAfterLast('/')) },
-                            )
-                        }
-                    }
-                }
-
-                Text(
-                    text = stringResource(R.string.tools_fs_type_label),
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    fsTypes.forEach { ft ->
-                        FilterChip(
-                            selected = fsType == ft,
-                            onClick = { fsType = ft },
-                            label = { Text(ft.uppercase(Locale.ROOT)) },
-                        )
-                    }
-                }
-
-                Text(
-                    text = stringResource(R.string.tools_fs_mode_label),
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    FilterChip(
-                        selected = mode == FsRepairMode.CHECK_ONLY,
-                        onClick = { mode = FsRepairMode.CHECK_ONLY },
-                        label = { Text(stringResource(R.string.tools_fs_mode_check)) },
-                    )
-                    FilterChip(
-                        selected = mode == FsRepairMode.AUTO_REPAIR,
-                        onClick = { mode = FsRepairMode.AUTO_REPAIR },
-                        label = { Text(stringResource(R.string.tools_fs_mode_auto)) },
-                    )
-                    FilterChip(
-                        selected = mode == FsRepairMode.DEEP_REPAIR,
-                        onClick = { mode = FsRepairMode.DEEP_REPAIR },
-                        label = { Text(stringResource(R.string.tools_fs_mode_deep)) },
-                    )
-                }
-
-                if (isRunning) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                        Text(stringResource(R.string.tools_fs_running))
-                    }
-                }
-
-                lastResult?.let { res ->
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 200.dp),
-                    ) {
-                        Text(
-                            text = "exit=${res.exitCode} (${res.fsType})\n${res.output}",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier
-                                .padding(10.dp)
-                                .verticalScroll(rememberScrollState()),
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onRun(target.trim(), fsType, mode) },
-                enabled = !isRunning && target.trim().isNotEmpty(),
-            ) {
-                Text(stringResource(R.string.tools_fs_run_btn))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_close)) }
         },
     )
 }

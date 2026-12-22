@@ -144,13 +144,36 @@ data class OperationProgress(
     val current: Int,
     val total: Int,
     val currentFileName: String = "",
+    val bytesProcessed: Long = 0L,
+    val totalBytes: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Long = -1L,
+    val cancellable: Boolean = true,
+    val id: String = "active",
 ) {
     val title: String get() = label
     val completed: Int get() = current
     val currentItem: String get() = currentFileName
     val fraction: Float
-        get() = if (total > 0) (current.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+        get() = when {
+            totalBytes > 0L -> (bytesProcessed.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+            total > 0 -> (current.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+            else -> 0f
+        }
+    val isIndeterminate: Boolean get() = totalBytes <= 0L && total <= 0
 }
+
+@Immutable
+data class ArchiveBrowseSession(
+    val archivePath: String,
+    val archiveName: String,
+    val formatLabel: String,
+    val allEntries: List<ZipEntryItem>,
+    val innerPath: String = "",
+    val parentDirPath: String = "",
+    val totalEntryCount: Int = 0,
+    val totalUncompressedBytes: Long = 0L,
+)
 
 @Immutable
 data class BookmarkItem(
