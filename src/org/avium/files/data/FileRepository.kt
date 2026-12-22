@@ -5,6 +5,7 @@ package org.avium.files.data
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
@@ -34,6 +35,11 @@ class FileRepository(private val context: Context) {
 
     fun hasAllFilesAccess(): Boolean = Companion.hasAllFilesAccess(context)
 
+    fun isApkPackage(item: FileItem): Boolean = Companion.isApkPackage(item)
+    fun isSplitApkBundle(item: FileItem): Boolean = Companion.isSplitApkBundle(item)
+    fun isApkFile(item: FileItem): Boolean = Companion.isApkFile(item)
+    fun isAudioFile(item: FileItem): Boolean = Companion.isAudioFile(item)
+
     suspend fun listDirectory(
         dirPath: String,
         showHidden: Boolean = false,
@@ -49,16 +55,99 @@ class FileRepository(private val context: Context) {
             if (!dir.isDirectory) {
                 throw IllegalArgumentException("Not a directory: $dirPath")
             }
-            val rawFiles = dir.listFiles() ?: emptyArray()
-            val items = ArrayList<FileItem>(rawFiles.size)
-            for (file in rawFiles) {
+            val rawNames = dir.list() ?: emptyArray()
+            val normalizedParent = dir.absolutePath.trimEnd('/').ifEmpty { "/" }
+            val items = ArrayList<FileItem>(rawNames.size)
+            for (name in rawNames) {
                 coroutineContext.ensureActive()
-                val hidden = file.name.startsWith(".")
-                if (!showHidden && hidden) continue
-                items.add(toFileItem(file, includeChildCount = true))
+                if (!showHidden && name.startsWith(".")) continue
+                items.add(toFileItemFast(normalizedParent, name))
             }
             sortFileItems(items, sortField, sortOrder, foldersFirst)
         }
+    }
+
+    suspend fun listDirectoryProgressive(
+        dirPath: String,
+        showHidden: Boolean,
+        sortField: SortField,
+        sortOrder: SortOrder,
+        foldersFirst: Boolean,
+        onBatch: (items: List<FileItem>, isFinal: Boolean) -> Unit,
+    ): List<FileItem> = withContext(Dispatchers.IO) {
+        val dir = File(dirPath)
+        if (!dir.exists()) {
+            throw IllegalArgumentException("Directory does not exist: $dirPath")
+        }
+        if (!dir.isDirectory) {
+            throw IllegalArgumentException("Not a directory: $dirPath")
+        }
+
+        val rawNames = dir.list() ?: emptyArray()
+        val names = ArrayList<String>(rawNames.size)
+        for (name in rawNames) {
+            if (!showHidden && name.startsWith(".")) continue
+            names.add(name)
+        }
+
+        val normalizedParent = dir.absolutePath.trimEnd('/').ifEmpty { "/" }
+
+        // Fast path for normal-sized directories: single lstat per entry, one-shot emit
+        if (names.size <= 150) {
+            val items = ArrayList<FileItem>(names.size)
+            for (name in names) {
+                coroutineContext.ensureActive()
+                items.add(toFileItemFast(normalizedParent, name))
+            }
+            val sorted = sortFileItems(items, sortField, sortOrder, foldersFirst)
+            onBatch(sorted, true)
+            return@withContext sorted
+        }
+
+        // Large directory progressive path (>150 entries):
+        // Sort raw filenames first (zero syscalls), immediately stat & emit first 80 items.
+        if (sortField == SortField.NAME && sortOrder == SortOrder.DESC) {
+            names.sortWith(Comparator { a, b -> b.compareTo(a, ignoreCase = true) })
+        } else {
+            names.sortWith(String.CASE_INSENSITIVE_ORDER)
+        }
+
+        val allItems = ArrayList<FileItem>(names.size)
+        val firstBatchSize = minOf(80, names.size)
+        for (i in 0 until firstBatchSize) {
+            coroutineContext.ensureActive()
+            allItems.add(toFileItemFast(normalizedParent, names[i]))
+        }
+        val firstSnapshot = sortFileItems(ArrayList(allItems), sortField, sortOrder, foldersFirst)
+        onBatch(firstSnapshot, false)
+
+        // Continue stat-ing remaining entries in chunks of 400 with instant cancellation checks
+        val chunkSize = 400
+        var sinceLastEmit = 0
+        var index = firstBatchSize
+        while (index < names.size) {
+            coroutineContext.ensureActive()
+            val end = minOf(index + chunkSize, names.size)
+            var innerCount = 0
+            while (index < end) {
+                if ((innerCount and 63) == 0) {
+                    coroutineContext.ensureActive()
+                }
+                allItems.add(toFileItemFast(normalizedParent, names[index]))
+                index++
+                innerCount++
+                sinceLastEmit++
+            }
+            if (sortField == SortField.NAME && sinceLastEmit >= 800 && index < names.size) {
+                val intermediate = sortFileItems(ArrayList(allItems), sortField, sortOrder, foldersFirst)
+                onBatch(intermediate, false)
+                sinceLastEmit = 0
+            }
+        }
+
+        val finalSorted = sortFileItems(allItems, sortField, sortOrder, foldersFirst)
+        onBatch(finalSorted, true)
+        finalSorted
     }
 
     suspend fun searchFiles(
@@ -113,7 +202,7 @@ class FileRepository(private val context: Context) {
                     throw IllegalStateException("Failed to create folder \"$cleanName\"")
                 }
                 scanMedia(listOf(target.absolutePath))
-                toFileItem(target, includeChildCount = true)
+                toFileItem(target, includeChildCount = false)
             }
         }
 
@@ -155,7 +244,7 @@ class FileRepository(private val context: Context) {
                     throw IllegalStateException("Failed to rename \"${source.name}\"")
                 }
                 scanMedia(listOf(source.absolutePath, target.absolutePath))
-                toFileItem(target, includeChildCount = true)
+                toFileItem(target, includeChildCount = false)
             }
         }
 
@@ -363,13 +452,16 @@ class FileRepository(private val context: Context) {
             }
         }
 
+    fun openFileExternally(item: FileItem, chooser: Boolean = false): Boolean =
+        openFileExternally(item.path, chooser).isSuccess
+
     fun openFileExternally(path: String, chooser: Boolean = false): Result<Unit> = runCatching {
         val file = File(path)
         if (!file.exists()) {
             throw IllegalArgumentException("File does not exist")
         }
         val uri: Uri = FileProvider.getUriForFile(context, FILE_PROVIDER_AUTHORITY, file)
-        val mime = getMimeType(file.name, file.isDirectory)
+        val mime = resolveMimeType(file.name, file.isDirectory)
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -377,16 +469,20 @@ class FileRepository(private val context: Context) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         }
-        val launchIntent = if (chooser) {
-            Intent.createChooser(viewIntent, file.name).apply {
-                if (context !is Activity) {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
+        val chooserIntent = Intent.createChooser(viewIntent, file.name).apply {
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-        } else {
-            viewIntent
         }
-        context.startActivity(launchIntent)
+        if (chooser) {
+            context.startActivity(chooserIntent)
+        } else {
+            try {
+                context.startActivity(viewIntent)
+            } catch (_: ActivityNotFoundException) {
+                context.startActivity(chooserIntent)
+            }
+        }
     }
 
     fun shareFiles(paths: List<String>): Result<Unit> = runCatching {
@@ -396,7 +492,7 @@ class FileRepository(private val context: Context) {
             val file = File(path)
             if (!file.exists() || file.isDirectory) continue
             uris.add(FileProvider.getUriForFile(context, FILE_PROVIDER_AUTHORITY, file))
-            mimeTypes.add(getMimeType(file.name, false))
+            mimeTypes.add(resolveMimeType(file.name, false))
         }
         if (uris.isEmpty()) {
             throw IllegalArgumentException("No shareable files selected")
@@ -524,13 +620,13 @@ class FileRepository(private val context: Context) {
         private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
         private val IMAGE_EXTENSIONS = setOf(
-            "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "avif", "dng", "ico",
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "avif", "dng", "ico", "svg",
         )
         private val VIDEO_EXTENSIONS = setOf(
             "mp4", "mkv", "webm", "avi", "mov", "3gp", "m4v", "ts", "flv", "wmv", "mpeg", "mpg",
         )
         private val AUDIO_EXTENSIONS = setOf(
-            "mp3", "flac", "wav", "ogg", "opus", "aac", "m4a", "wma", "amr", "mid", "midi",
+            "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "amr", "wma", "aiff", "mid", "midi",
         )
         private val TEXT_EXTENSIONS = setOf(
             "txt", "md", "markdown", "log", "json", "xml", "yaml", "yml", "toml", "ini", "cfg",
@@ -539,13 +635,15 @@ class FileRepository(private val context: Context) {
             "htm", "css", "scss", "sql", "gradle", "bp", "mk", "rc", "gitignore", "env",
         )
         private val SUPPORTED_ARCHIVE_EXTENSIONS = setOf(
-            "zip", "apk", "jar", "apex", "cbz",
+            "zip", "jar", "cbz",
             "7z", "rar", "cbr",
             "tar", "tgz", "tbz2", "txz", "tzst", "tlz",
             "gz", "bz2", "xz", "lzma", "lz4", "zst",
             "iso", "udf", "wim", "esd", "swm", "cab", "cpio",
         )
-        private val APK_EXTENSIONS = setOf("apk", "apks", "xapk", "apex")
+        private val APK_PACKAGE_EXTENSIONS = setOf("apk")
+        private val SPLIT_APK_EXTENSIONS = setOf("apks", "xapk", "apkm")
+        private val APK_EXTENSIONS = APK_PACKAGE_EXTENSIONS + SPLIT_APK_EXTENSIONS
 
         fun hasAllFilesAccess(context: Context): Boolean {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -586,32 +684,110 @@ class FileRepository(private val context: Context) {
             }
         }
 
-        fun getMimeType(name: String, isDirectory: Boolean = false): String {
+        fun resolveMimeType(name: String, isDirectory: Boolean = false): String {
             if (isDirectory) return "resource/folder"
-            val ext = getExtension(name)
+            val lower = name.lowercase(Locale.ROOT)
+            when {
+                lower.endsWith(".tar.gz") -> return "application/gzip"
+                lower.endsWith(".tar.bz2") -> return "application/x-bzip2"
+                lower.endsWith(".tar.xz") -> return "application/x-xz"
+                lower.endsWith(".tar.zst") -> return "application/zstd"
+            }
+            val ext = getExtension(lower)
             if (ext.isEmpty()) return "application/octet-stream"
             return when (ext) {
+                // Packages
                 "apk" -> "application/vnd.android.package-archive"
+                "apks", "xapk", "apkm" -> "application/zip"
+
+                // Video
+                "mp4", "m4v" -> "video/mp4"
+                "mkv" -> "video/x-matroska"
+                "webm" -> "video/webm"
+                "avi" -> "video/x-msvideo"
+                "mov" -> "video/quicktime"
+                "3gp" -> "video/3gpp"
+                "ts" -> "video/mp2t"
+                "flv" -> "video/x-flv"
+                "wmv" -> "video/x-ms-wmv"
+                "mpeg", "mpg" -> "video/mpeg"
+
+                // Audio
+                "mp3" -> "audio/mpeg"
+                "flac" -> "audio/flac"
+                "wav" -> "audio/wav"
+                "ogg" -> "audio/ogg"
+                "opus" -> "audio/opus"
+                "m4a" -> "audio/mp4"
+                "aac" -> "audio/aac"
+                "amr" -> "audio/amr"
+                "wma" -> "audio/x-ms-wma"
+                "aiff" -> "audio/aiff"
+                "mid", "midi" -> "audio/midi"
+
+                // Images
+                "jpg", "jpeg" -> "image/jpeg"
+                "png" -> "image/png"
+                "gif" -> "image/gif"
+                "webp" -> "image/webp"
+                "bmp" -> "image/bmp"
+                "heic" -> "image/heic"
+                "heif" -> "image/heif"
+                "avif" -> "image/avif"
+                "svg" -> "image/svg+xml"
+                "ico" -> "image/x-icon"
+                "dng" -> "image/x-adobe-dng"
+
+                // Documents
+                "pdf" -> "application/pdf"
+                "doc" -> "application/msword"
+                "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                "xls" -> "application/vnd.ms-excel"
+                "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                "ppt" -> "application/vnd.ms-powerpoint"
+                "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                "epub" -> "application/epub+zip"
+                "rtf" -> "application/rtf"
+                "csv" -> "text/csv"
+                "txt" -> "text/plain"
+                "html", "htm" -> "text/html"
+                "xml" -> "application/xml"
+                "css" -> "text/css"
+
+                // Code & Config
                 "md", "markdown" -> "text/markdown"
                 "json" -> "application/json"
-                "yaml", "yml", "toml", "ini", "cfg", "conf", "prop", "log", "sh", "kt", "java",
-                "py", "c", "cpp", "h", "rs", "go", "bp", "mk" -> "text/plain"
-                "zip" -> "application/zip"
+                "yaml", "yml" -> "application/x-yaml"
+                "toml" -> "application/toml"
+                "sh", "bash", "zsh" -> "text/x-shellscript"
+                "ini", "cfg", "conf", "prop", "properties", "log", "kt", "kts", "java",
+                "py", "c", "cc", "cpp", "h", "hpp", "rs", "go", "js", "jsx", "tsx", "sql",
+                "gradle", "bp", "mk", "rc" -> "text/plain"
+
+                // Archives & Disk Images
+                "zip", "jar", "cbz" -> "application/zip"
                 "7z" -> "application/x-7z-compressed"
-                "rar" -> "application/vnd.rar"
+                "rar", "cbr" -> "application/vnd.rar"
                 "tar" -> "application/x-tar"
                 "gz", "tgz" -> "application/gzip"
                 "bz2", "tbz2" -> "application/x-bzip2"
                 "xz", "txz" -> "application/x-xz"
+                "lzma", "tlz" -> "application/x-lzma"
+                "lz4" -> "application/x-lz4"
                 "zst", "tzst" -> "application/zstd"
                 "iso", "udf" -> "application/x-iso9660-image"
                 "wim", "esd", "swm" -> "application/x-ms-wim"
+                "img" -> "application/octet-stream"
                 "cab" -> "application/vnd.ms-cab-compressed"
                 "cpio" -> "application/x-cpio"
+
                 else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
                     ?: "application/octet-stream"
             }
         }
+
+        fun getMimeType(name: String, isDirectory: Boolean = false): String =
+            resolveMimeType(name, isDirectory)
 
         fun isImageFile(item: FileItem): Boolean = !item.isDirectory && isImageFile(item.name)
         fun isImageFile(name: String): Boolean = getExtension(name) in IMAGE_EXTENSIONS
@@ -644,7 +820,13 @@ class FileRepository(private val context: Context) {
         fun isZipArchive(item: FileItem): Boolean = isSupportedArchive(item)
         fun isZipArchive(name: String): Boolean = isSupportedArchive(name)
 
-        fun isApkFile(item: FileItem): Boolean = !item.isDirectory && isApkFile(item.name)
+        fun isApkPackage(item: FileItem): Boolean = !item.isDirectory && isApkPackage(item.name)
+        fun isApkPackage(name: String): Boolean = getExtension(name) in APK_PACKAGE_EXTENSIONS
+
+        fun isSplitApkBundle(item: FileItem): Boolean = !item.isDirectory && isSplitApkBundle(item.name)
+        fun isSplitApkBundle(name: String): Boolean = getExtension(name) in SPLIT_APK_EXTENSIONS
+
+        fun isApkFile(item: FileItem): Boolean = isApkPackage(item) || isSplitApkBundle(item)
         fun isApkFile(name: String): Boolean = getExtension(name) in APK_EXTENSIONS
 
         fun isSymlink(file: File): Boolean = try {
@@ -668,39 +850,93 @@ class FileRepository(private val context: Context) {
             return String(chars)
         }
 
-        fun toFileItem(file: File, includeChildCount: Boolean = true): FileItem {
+        private fun toFileItemFast(parentPath: String, name: String): FileItem {
+            val fullPath = if (parentPath == "/") "/$name" else "$parentPath/$name"
+            return statToFileItem(fullPath, name, includeChildCount = false)
+        }
+
+        private fun statToFileItem(
+            fullPath: String,
+            name: String,
+            includeChildCount: Boolean,
+        ): FileItem {
+            var isDir = false
             var symlink = false
+            var sizeBytes = 0L
+            var lastModifiedMillis = 0L
             var perms = ""
+            var canRead = true
+            var canWrite = true
+
             try {
-                val st = Os.lstat(file.path)
-                symlink = OsConstants.S_ISLNK(st.st_mode)
-                perms = formatPosixPermissions(st.st_mode)
+                val lst = Os.lstat(fullPath)
+                val lmode = lst.st_mode
+                symlink = OsConstants.S_ISLNK(lmode)
+                if (symlink) {
+                    val target = try {
+                        Os.stat(fullPath)
+                    } catch (_: ErrnoException) {
+                        null
+                    }
+                    if (target != null) {
+                        val tmode = target.st_mode
+                        isDir = OsConstants.S_ISDIR(tmode)
+                        sizeBytes = if (isDir) 0L else target.st_size
+                        lastModifiedMillis = target.st_mtim.tv_sec * 1000L + target.st_mtim.tv_nsec / 1_000_000L
+                        perms = formatPosixPermissions(tmode)
+                        canRead = (tmode and 0b100_100_100) != 0
+                        canWrite = (tmode and 0b010_010_010) != 0
+                    } else {
+                        isDir = false
+                        sizeBytes = lst.st_size
+                        lastModifiedMillis = lst.st_mtim.tv_sec * 1000L + lst.st_mtim.tv_nsec / 1_000_000L
+                        perms = formatPosixPermissions(lmode)
+                    }
+                } else {
+                    isDir = OsConstants.S_ISDIR(lmode)
+                    sizeBytes = if (isDir) 0L else lst.st_size
+                    lastModifiedMillis = lst.st_mtim.tv_sec * 1000L + lst.st_mtim.tv_nsec / 1_000_000L
+                    perms = formatPosixPermissions(lmode)
+                    canRead = (lmode and 0b100_100_100) != 0
+                    canWrite = (lmode and 0b010_010_010) != 0
+                }
             } catch (_: ErrnoException) {
-                // Fallback when lstat fails on restricted paths
+                val file = File(fullPath)
+                isDir = file.isDirectory
+                sizeBytes = if (isDir) 0L else file.length()
+                lastModifiedMillis = file.lastModified()
+                canRead = file.canRead()
+                canWrite = file.canWrite()
             }
-            val isDir = file.isDirectory
-            val name = file.name.ifEmpty { file.absolutePath }
+
             val ext = if (isDir) "" else getExtension(name)
             val children = if (isDir && includeChildCount) {
-                file.list()?.size ?: -1
+                File(fullPath).list()?.size ?: -1
             } else {
                 -1
             }
+
             return FileItem(
-                path = file.absolutePath,
+                path = fullPath,
                 name = name,
                 isDirectory = isDir,
-                sizeBytes = if (isDir) 0L else file.length(),
-                lastModifiedMillis = file.lastModified(),
+                sizeBytes = sizeBytes,
+                lastModifiedMillis = lastModifiedMillis,
                 extension = ext,
-                mimeType = getMimeType(name, isDir),
+                mimeType = resolveMimeType(name, isDir),
                 isHidden = name.startsWith("."),
                 isSymlink = symlink,
                 childCount = children,
                 permissions = perms,
-                canRead = file.canRead(),
-                canWrite = file.canWrite(),
+                canRead = canRead,
+                canWrite = canWrite,
             )
+        }
+
+        fun toFileItem(file: File, includeChildCount: Boolean = false): FileItem {
+            val fullPath = file.absolutePath
+            val name = file.name.ifEmpty { fullPath }
+            return statToFileItem(fullPath, name, includeChildCount = includeChildCount)
         }
 
         fun sortFileItems(

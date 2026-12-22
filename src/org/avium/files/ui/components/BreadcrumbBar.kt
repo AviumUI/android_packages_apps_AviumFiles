@@ -87,6 +87,7 @@ fun ExpressiveBreadcrumbBar(
     currentPath: String,
     onNavigate: (String) -> Unit,
     onVolumePicker: () -> Unit,
+    onJumpToPath: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val crumbs = remember(volumeLabel, volumeRoot, currentPath) {
@@ -100,89 +101,117 @@ fun ExpressiveBreadcrumbBar(
         }
     }
 
-    LazyRow(
-        state = listState,
+    Row(
         modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        item(key = "__volume_picker__") {
-            Surface(
-                onClick = onVolumePicker,
-                shape = ExpressiveShapes.PillShape,
-                color = MaterialTheme.colorScheme.secondaryContainer,
-            ) {
+        LazyRow(
+            state = listState,
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            item(key = "__volume_picker__") {
+                Surface(
+                    onClick = onVolumePicker,
+                    shape = ExpressiveShapes.PillShape,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_storage),
+                            contentDescription = stringResource(R.string.storage_volumes),
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+
+            itemsIndexed(
+                items = crumbs,
+                key = { index, crumb -> "${index}_${crumb.fullPath}" },
+            ) { index, crumb ->
+                val isCurrent = index == crumbs.lastIndex
+                val bgColor by animateColorAsState(
+                    targetValue = if (isCurrent) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
+                    label = "crumbBg",
+                )
+                val fgColor by animateColorAsState(
+                    targetValue = if (isCurrent) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    label = "crumbFg",
+                )
+
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_storage),
-                        contentDescription = stringResource(R.string.storage_volumes),
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.size(16.dp),
-                    )
+                    if (index > 0) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_chevron_right),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.outline,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+
+                    Surface(
+                        onClick = {
+                            if (!isCurrent) {
+                                onNavigate(crumb.fullPath)
+                            } else if (crumb.isRoot) {
+                                onVolumePicker()
+                            } else {
+                                onJumpToPath?.invoke()
+                            }
+                        },
+                        shape = ExpressiveShapes.PillShape,
+                        color = bgColor,
+                    ) {
+                        Text(
+                            text = crumb.label,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                            ),
+                            color = fgColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        )
+                    }
                 }
             }
         }
 
-        itemsIndexed(
-            items = crumbs,
-            key = { index, crumb -> "${index}_${crumb.fullPath}" },
-        ) { index, crumb ->
-            val isCurrent = index == crumbs.lastIndex
-            val bgColor by animateColorAsState(
-                targetValue = if (isCurrent) {
-                    MaterialTheme.colorScheme.primaryContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainerHigh
-                },
-                label = "crumbBg",
-            )
-            val fgColor by animateColorAsState(
-                targetValue = if (isCurrent) {
-                    MaterialTheme.colorScheme.onPrimaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                label = "crumbFg",
-            )
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+        if (onJumpToPath != null) {
+            Surface(
+                onClick = onJumpToPath,
+                shape = ExpressiveShapes.PillShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
             ) {
-                if (index > 0) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_chevron_right),
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.outline,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-
-                Surface(
-                    onClick = {
-                        if (!isCurrent) {
-                            onNavigate(crumb.fullPath)
-                        } else if (crumb.isRoot) {
-                            onVolumePicker()
-                        }
-                    },
-                    shape = ExpressiveShapes.PillShape,
-                    color = bgColor,
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = crumb.label,
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
-                        ),
-                        color = fgColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    Icon(
+                        painter = painterResource(R.drawable.ic_rename),
+                        contentDescription = stringResource(R.string.dialog_go_to_path_title),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
                     )
                 }
             }

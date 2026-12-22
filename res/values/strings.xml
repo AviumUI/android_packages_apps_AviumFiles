@@ -231,4 +231,33 @@
     <string name="msg_saf_granted">Folder access granted via SAF</string>
     <string name="msg_saf_picker_unavailable">System document picker unavailable</string>
     <string name="msg_system_files_unavailable">System Files app not found</string>
+
+    <!-- APK & Split-APK Inspector / Audio Player / Daily-Driver UX -->
+    <string name="apk_title">App package</string>
+    <string name="apk_install">Install app</string>
+    <string name="apk_open_as_archive">Inspect contents (ZIP)</string>
+    <string name="apk_package_name">Package</string>
+    <string name="apk_version">Version</string>
+    <string name="apk_sdk_range">SDK: API %1$d → %2$d</string>
+    <string name="apk_signature_sha256">SHA-256 signature</string>
+    <string name="apk_permissions_count">Permissions (%1$d)</string>
+    <string name="apk_split_entries">Split APKs (%1$d)</string>
+    <string name="apk_status_not_installed">Not installed</string>
+    <string name="apk_status_upgrade">Upgrade from %1$s</string>
+    <string name="apk_status_same">Same version installed</string>
+    <string name="apk_status_downgrade">Downgrade from %1$s</string>
+    <string name="apk_need_unknown_sources">Allow installing unknown apps for AviumFiles first</string>
+    <string name="apk_install_started">Installer opened</string>
+    <string name="apk_install_failed">Install failed: %1$s</string>
+    <string name="apk_split_bundle_badge">Split APK Bundle</string>
+    <string name="audio_player_title">Audio player</string>
+    <string name="audio_play">Play</string>
+    <string name="audio_pause">Pause</string>
+    <string name="audio_open_external">Open with player</string>
+    <string name="action_copy_path">Copy path</string>
+    <string name="msg_path_copied">Path copied</string>
+    <string name="dialog_go_to_path_title">Go to path</string>
+    <string name="dialog_go_to_path_hint">Enter directory path</string>
+    <string name="extract_into_subfolder">Extract to \"%1$s/\" (Recommended)</string>
+    <string name="extract_into_current">Extract directly here</string>
 </resources>

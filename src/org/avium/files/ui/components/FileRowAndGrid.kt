@@ -59,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -74,8 +75,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import org.avium.files.R
 import org.avium.files.data.ClipboardOp
 import org.avium.files.data.ClipboardState
@@ -91,6 +90,9 @@ import org.avium.files.ui.theme.isImageItem
 import org.avium.files.ui.theme.isVideoItem
 import org.avium.files.ui.theme.safeFormatString
 
+private val GridThumbShape = RoundedCornerShape(16.dp)
+private val ClipboardBannerShape = RoundedCornerShape(24.dp)
+
 private fun supportsThumbnail(item: FileItem): Boolean =
     !item.isDirectory && (isImageItem(item) || isVideoItem(item) || isApkItem(item))
 
@@ -98,38 +100,52 @@ private fun supportsThumbnail(item: FileItem): Boolean =
 private fun rememberItemThumbnail(item: FileItem, targetPx: Int): ImageBitmap? {
     val context = LocalContext.current
     val canThumb = supportsThumbnail(item)
+    if (!canThumb) return null
+    val cached = remember(item.path, item.lastModifiedMillis, targetPx) {
+        ThumbnailLoader.getCached(context, item, targetPx)
+    }
     val thumb by produceState<ImageBitmap?>(
-        initialValue = null,
+        initialValue = cached,
         key1 = item.path,
         key2 = item.lastModifiedMillis,
         key3 = targetPx,
     ) {
-        if (canThumb) {
-            value = withContext(Dispatchers.IO) {
-                runCatching { ThumbnailLoader.loadThumbnail(context, item, targetPx) }.getOrNull()
-            }
+        if (value != null && cached != null) return@produceState
+        val hit = ThumbnailLoader.getCached(context, item, targetPx)
+        if (hit != null) {
+            value = hit
+            return@produceState
         }
+        value = null
+        value = runCatching { ThumbnailLoader.loadThumbnail(context, item, targetPx) }.getOrNull()
     }
-    return thumb
+    return cached ?: thumb
 }
 
 @Composable
 private fun itemSubtitle(item: FileItem): String {
-    val date = formatDate(item.lastModifiedMillis)
-    val detail = if (item.isDirectory) {
-        if (item.childCount >= 0) {
-            safeFormatString(
-                resId = R.string.items_count,
-                fallback = "${item.childCount} items",
-                item.childCount,
-            )
+    val context = LocalContext.current
+    return remember(item.isDirectory, item.sizeBytes, item.lastModifiedMillis, item.childCount) {
+        val date = formatDate(item.lastModifiedMillis)
+        val detail = if (item.isDirectory) {
+            if (item.childCount >= 0) {
+                try {
+                    context.getString(R.string.items_count, item.childCount)
+                } catch (_: Exception) {
+                    "${item.childCount} items"
+                }
+            } else {
+                ""
+            }
         } else {
-            ""
+            formatBytes(item.sizeBytes)
         }
-    } else {
-        formatBytes(item.sizeBytes)
+        when {
+            date.isNotEmpty() && detail.isNotEmpty() -> "$date · $detail"
+            date.isNotEmpty() -> date
+            else -> detail
+        }
     }
-    return listOf(date, detail).filter { it.isNotEmpty() }.joinToString(" · ")
 }
 
 @Composable
@@ -143,27 +159,26 @@ fun FileListRow(
     onMoreClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val containerColor by animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerLow
-        },
-        label = "rowContainerColor",
-    )
+    val containerColor = if (selectionMode || selected) {
+        animateColorAsState(
+            targetValue = if (selected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            },
+            label = "rowContainerColor",
+        ).value
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLow
+    }
     val (toneBg, toneFg) = fileToneColors(item)
     val thumbPx = with(LocalDensity.current) { 52.dp.roundToPx() }
     val thumb = rememberItemThumbnail(item, thumbPx)
     val contentAlpha = if (item.isHidden) 0.65f else 1f
+    val subtitleText = itemSubtitle(item)
 
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick,
-            ),
+        modifier = modifier.fillMaxWidth(),
         shape = shape,
         color = containerColor,
         border = if (selected) {
@@ -175,6 +190,10 @@ fun FileListRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = onLongClick,
+                )
                 .padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 11.dp)
                 .alpha(contentAlpha),
             verticalAlignment = Alignment.CenterVertically,
@@ -223,25 +242,27 @@ fun FileListRow(
                     )
                 }
 
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = selected,
-                    enter = fadeIn() + scaleIn(
-                        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
-                    ),
-                    exit = fadeOut() + scaleOut(),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.9f)),
-                        contentAlignment = Alignment.Center,
+                if (selectionMode || selected) {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = selected,
+                        enter = fadeIn() + scaleIn(
+                            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+                        ),
+                        exit = fadeOut() + scaleOut(),
                     ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_check),
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(24.dp),
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.9f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_check),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -264,7 +285,7 @@ fun FileListRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = itemSubtitle(item),
+                        text = subtitleText,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -338,27 +359,41 @@ fun FileGridCard(
     onMoreClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val containerColor by animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerLow
-        },
-        label = "gridCardColor",
-    )
+    val containerColor = if (selectionMode || selected) {
+        animateColorAsState(
+            targetValue = if (selected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            },
+            label = "gridCardColor",
+        ).value
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLow
+    }
     val (toneBg, toneFg) = fileToneColors(item)
     val thumbPx = with(LocalDensity.current) { 180.dp.roundToPx() }
     val thumb = rememberItemThumbnail(item, thumbPx)
     val contentAlpha = if (item.isHidden) 0.65f else 1f
+    val context = LocalContext.current
+    val gridSubtitle = remember(item.isDirectory, item.sizeBytes, item.lastModifiedMillis, item.childCount) {
+        if (item.isDirectory) {
+            if (item.childCount >= 0) {
+                try {
+                    context.getString(R.string.items_count, item.childCount)
+                } catch (_: Exception) {
+                    "${item.childCount} items"
+                }
+            } else {
+                formatDate(item.lastModifiedMillis)
+            }
+        } else {
+            formatBytes(item.sizeBytes)
+        }
+    }
 
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(ExpressiveShapes.GridCardShape)
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick,
-            ),
+        modifier = modifier.fillMaxWidth(),
         shape = ExpressiveShapes.GridCardShape,
         color = containerColor,
         border = if (selected) {
@@ -370,6 +405,10 @@ fun FileGridCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = onLongClick,
+                )
                 .alpha(contentAlpha),
         ) {
             // Media preview banner or expressive icon tile
@@ -378,7 +417,7 @@ fun FileGridCard(
                     .fillMaxWidth()
                     .padding(start = 8.dp, end = 8.dp, top = 8.dp)
                     .aspectRatio(1.22f)
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(GridThumbShape)
                     .background(toneBg),
                 contentAlignment = Alignment.Center,
             ) {
@@ -491,19 +530,7 @@ fun FileGridCard(
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = if (item.isDirectory) {
-                        if (item.childCount >= 0) {
-                            safeFormatString(
-                                resId = R.string.items_count,
-                                fallback = "${item.childCount} items",
-                                item.childCount,
-                            )
-                        } else {
-                            formatDate(item.lastModifiedMillis)
-                        }
-                    } else {
-                        formatBytes(item.sizeBytes)
-                    },
+                    text = gridSubtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -664,7 +691,7 @@ fun ClipboardBanner(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(24.dp),
+        shape = ClipboardBannerShape,
         color = MaterialTheme.colorScheme.secondaryContainer,
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
         tonalElevation = 4.dp,

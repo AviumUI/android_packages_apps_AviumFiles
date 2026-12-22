@@ -32,6 +32,7 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -43,12 +44,12 @@ import androidx.compose.ui.unit.sp
 import org.avium.files.R
 import org.avium.files.data.FileCategory
 import org.avium.files.data.FileItem
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-private val LocalAviumDarkTheme = staticCompositionLocalOf { false }
+val LocalAviumDarkTheme = staticCompositionLocalOf { false }
 
 private val ExpressiveLightColors = lightColorScheme(
     primary = Color(0xFF3E56C4),
@@ -132,29 +133,30 @@ object ExpressiveShapes {
     )
 }
 
+private val GroupedSingle = RoundedCornerShape(24.dp)
+private val GroupedTop = RoundedCornerShape(
+    topStart = 24.dp,
+    topEnd = 24.dp,
+    bottomStart = 6.dp,
+    bottomEnd = 6.dp,
+)
+private val GroupedMiddle = RoundedCornerShape(6.dp)
+private val GroupedBottom = RoundedCornerShape(
+    topStart = 6.dp,
+    topEnd = 6.dp,
+    bottomStart = 24.dp,
+    bottomEnd = 24.dp,
+)
+
 /**
  * Material 3 Expressive grouped card corner geometry:
  * 24dp outer corners, 6dp inner seams between adjacent grouped items.
  */
-fun groupedItemShape(index: Int, count: Int): RoundedCornerShape {
-    val outer = 24.dp
-    val inner = 6.dp
-    return when {
-        count <= 1 -> RoundedCornerShape(outer)
-        index == 0 -> RoundedCornerShape(
-            topStart = outer,
-            topEnd = outer,
-            bottomStart = inner,
-            bottomEnd = inner,
-        )
-        index == count - 1 -> RoundedCornerShape(
-            topStart = inner,
-            topEnd = inner,
-            bottomStart = outer,
-            bottomEnd = outer,
-        )
-        else -> RoundedCornerShape(inner)
-    }
+fun groupedItemShape(index: Int, count: Int): RoundedCornerShape = when {
+    count <= 1 -> GroupedSingle
+    index == 0 -> GroupedTop
+    index == count - 1 -> GroupedBottom
+    else -> GroupedMiddle
 }
 
 private val ExpressiveTypography = Typography(
@@ -275,11 +277,14 @@ fun AviumFilesTheme(
     }
 }
 
+@Immutable
 data class CategoryTone(
     val container: Color,
     val content: Color,
     val accent: Color,
-)
+) {
+    val colorsPair: Pair<Color, Color> = container to content
+}
 
 object CategoryPalette {
     val ImagesAccentLight = Color(0xFF00897B)
@@ -297,71 +302,50 @@ object CategoryPalette {
     val OtherAccentLight = Color(0xFF5C6BC0)
     val OtherAccentDark = Color(0xFF9FA8DA)
 
-    fun folder(dark: Boolean): CategoryTone = if (dark) {
-        CategoryTone(Color(0xFF3D3112), Color(0xFFFFD570), Color(0xFFFFCA28))
-    } else {
-        CategoryTone(Color(0xFFFFF0C2), Color(0xFF6B4F00), Color(0xFFE6A700))
-    }
+    private val FolderDark = CategoryTone(Color(0xFF3D3112), Color(0xFFFFD570), Color(0xFFFFCA28))
+    private val FolderLight = CategoryTone(Color(0xFFFFF0C2), Color(0xFF6B4F00), Color(0xFFE6A700))
 
-    fun images(dark: Boolean): CategoryTone = if (dark) {
-        CategoryTone(Color(0xFF0A3832), Color(0xFF80CBC4), ImagesAccentDark)
-    } else {
-        CategoryTone(Color(0xFFD6F5F0), Color(0xFF004D40), ImagesAccentLight)
-    }
+    private val ImagesDark = CategoryTone(Color(0xFF0A3832), Color(0xFF80CBC4), ImagesAccentDark)
+    private val ImagesLight = CategoryTone(Color(0xFFD6F5F0), Color(0xFF004D40), ImagesAccentLight)
 
-    fun videos(dark: Boolean): CategoryTone = if (dark) {
-        CategoryTone(Color(0xFF462308), Color(0xFFFFCC80), VideosAccentDark)
-    } else {
-        CategoryTone(Color(0xFFFFE5CC), Color(0xFF7A2D00), VideosAccentLight)
-    }
+    private val VideosDark = CategoryTone(Color(0xFF462308), Color(0xFFFFCC80), VideosAccentDark)
+    private val VideosLight = CategoryTone(Color(0xFFFFE5CC), Color(0xFF7A2D00), VideosAccentLight)
 
-    fun audio(dark: Boolean): CategoryTone = if (dark) {
-        CategoryTone(Color(0xFF391645), Color(0xFFE1BEE7), AudioAccentDark)
-    } else {
-        CategoryTone(Color(0xFFF3DBFA), Color(0xFF5E1075), AudioAccentLight)
-    }
+    private val AudioDark = CategoryTone(Color(0xFF391645), Color(0xFFE1BEE7), AudioAccentDark)
+    private val AudioLight = CategoryTone(Color(0xFFF3DBFA), Color(0xFF5E1075), AudioAccentLight)
 
-    fun documents(dark: Boolean): CategoryTone = if (dark) {
-        CategoryTone(Color(0xFF0F2D4A), Color(0xFF90CAF9), DocsAccentDark)
-    } else {
-        CategoryTone(Color(0xFFD8ECFF), Color(0xFF0B4A82), DocsAccentLight)
-    }
+    private val DocumentsDark = CategoryTone(Color(0xFF0F2D4A), Color(0xFF90CAF9), DocsAccentDark)
+    private val DocumentsLight = CategoryTone(Color(0xFFD8ECFF), Color(0xFF0B4A82), DocsAccentLight)
 
-    fun apks(dark: Boolean): CategoryTone = if (dark) {
-        CategoryTone(Color(0xFF14381A), Color(0xFFA5D6A7), ApksAccentDark)
-    } else {
-        CategoryTone(Color(0xFFD9F5DC), Color(0xFF185B20), ApksAccentLight)
-    }
+    private val ApksDark = CategoryTone(Color(0xFF14381A), Color(0xFFA5D6A7), ApksAccentDark)
+    private val ApksLight = CategoryTone(Color(0xFFD9F5DC), Color(0xFF185B20), ApksAccentLight)
 
-    fun archives(dark: Boolean): CategoryTone = if (dark) {
-        CategoryTone(Color(0xFF382722), Color(0xFFD7CCC8), ArchivesAccentDark)
-    } else {
-        CategoryTone(Color(0xFFEFE2DC), Color(0xFF4E342E), ArchivesAccentLight)
-    }
+    private val ArchivesDark = CategoryTone(Color(0xFF382722), Color(0xFFD7CCC8), ArchivesAccentDark)
+    private val ArchivesLight = CategoryTone(Color(0xFFEFE2DC), Color(0xFF4E342E), ArchivesAccentLight)
 
-    fun downloads(dark: Boolean): CategoryTone = if (dark) {
-        CategoryTone(Color(0xFF192852), Color(0xFFB5C4FF), Color(0xFF7986CB))
-    } else {
-        CategoryTone(Color(0xFFDFE6FF), Color(0xFF21367A), Color(0xFF3949AB))
-    }
+    private val DownloadsDark = CategoryTone(Color(0xFF192852), Color(0xFFB5C4FF), Color(0xFF7986CB))
+    private val DownloadsLight = CategoryTone(Color(0xFFDFE6FF), Color(0xFF21367A), Color(0xFF3949AB))
 
-    fun largeFiles(dark: Boolean): CategoryTone = if (dark) {
-        CategoryTone(Color(0xFF4A1826), Color(0xFFFFB2C1), Color(0xFFEF5350))
-    } else {
-        CategoryTone(Color(0xFFFFDCE3), Color(0xFF7E122B), Color(0xFFD32F2F))
-    }
+    private val LargeFilesDark = CategoryTone(Color(0xFF4A1826), Color(0xFFFFB2C1), Color(0xFFEF5350))
+    private val LargeFilesLight = CategoryTone(Color(0xFFFFDCE3), Color(0xFF7E122B), Color(0xFFD32F2F))
 
-    fun recent(dark: Boolean): CategoryTone = if (dark) {
-        CategoryTone(Color(0xFF1A3340), Color(0xFF81D4FA), Color(0xFF29B6F6))
-    } else {
-        CategoryTone(Color(0xFFD9F2FF), Color(0xFF004F70), Color(0xFF0288D1))
-    }
+    private val RecentDark = CategoryTone(Color(0xFF1A3340), Color(0xFF81D4FA), Color(0xFF29B6F6))
+    private val RecentLight = CategoryTone(Color(0xFFD9F2FF), Color(0xFF004F70), Color(0xFF0288D1))
 
-    fun generic(dark: Boolean): CategoryTone = if (dark) {
-        CategoryTone(Color(0xFF2B2D38), Color(0xFFC5C7D6), Color(0xFF9094A6))
-    } else {
-        CategoryTone(Color(0xFFE9EBF5), Color(0xFF434759), Color(0xFF5E637A))
-    }
+    private val GenericDark = CategoryTone(Color(0xFF2B2D38), Color(0xFFC5C7D6), Color(0xFF9094A6))
+    private val GenericLight = CategoryTone(Color(0xFFE9EBF5), Color(0xFF434759), Color(0xFF5E637A))
+
+    fun folder(dark: Boolean): CategoryTone = if (dark) FolderDark else FolderLight
+    fun images(dark: Boolean): CategoryTone = if (dark) ImagesDark else ImagesLight
+    fun videos(dark: Boolean): CategoryTone = if (dark) VideosDark else VideosLight
+    fun audio(dark: Boolean): CategoryTone = if (dark) AudioDark else AudioLight
+    fun documents(dark: Boolean): CategoryTone = if (dark) DocumentsDark else DocumentsLight
+    fun apks(dark: Boolean): CategoryTone = if (dark) ApksDark else ApksLight
+    fun archives(dark: Boolean): CategoryTone = if (dark) ArchivesDark else ArchivesLight
+    fun downloads(dark: Boolean): CategoryTone = if (dark) DownloadsDark else DownloadsLight
+    fun largeFiles(dark: Boolean): CategoryTone = if (dark) LargeFilesDark else LargeFilesLight
+    fun recent(dark: Boolean): CategoryTone = if (dark) RecentDark else RecentLight
+    fun generic(dark: Boolean): CategoryTone = if (dark) GenericDark else GenericLight
 
     fun forCategory(category: FileCategory, dark: Boolean): CategoryTone = when (category) {
         FileCategory.IMAGES -> images(dark)
@@ -476,49 +460,111 @@ fun fileToneColors(item: FileItem): Pair<Color, Color> {
         isDocumentItem(item) -> CategoryPalette.documents(dark)
         else -> CategoryPalette.generic(dark)
     }
-    return tone.container to tone.content
+    return tone.colorsPair
 }
 
 @Composable
 fun categoryToneColors(category: FileCategory): Pair<Color, Color> {
     val dark = LocalAviumDarkTheme.current
-    val tone = CategoryPalette.forCategory(category, dark)
-    return tone.container to tone.content
+    return CategoryPalette.forCategory(category, dark).colorsPair
 }
+
+private val SIZE_UNITS = arrayOf("B", "KB", "MB", "GB", "TB")
 
 fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
-    val units = arrayOf("B", "KB", "MB", "GB", "TB")
+    if (bytes < 1024L) return "$bytes B"
     var value = bytes.toDouble()
     var unitIdx = 0
-    while (value >= 1024.0 && unitIdx < units.lastIndex) {
+    while (value >= 1024.0 && unitIdx < SIZE_UNITS.lastIndex) {
         value /= 1024.0
         unitIdx++
     }
+    val unit = SIZE_UNITS[unitIdx]
     return when {
-        unitIdx == 0 -> "$bytes B"
-        value >= 100.0 -> String.format(Locale.getDefault(), "%.0f %s", value, units[unitIdx])
-        value >= 10.0 -> String.format(Locale.getDefault(), "%.1f %s", value, units[unitIdx])
-        else -> String.format(Locale.getDefault(), "%.2f %s", value, units[unitIdx])
+        value >= 100.0 -> {
+            val rounded = (value + 0.5).toLong()
+            "$rounded $unit"
+        }
+        value >= 10.0 -> {
+            val tenths = (value * 10.0 + 0.5).toLong()
+            val whole = tenths / 10L
+            val frac = tenths % 10L
+            "$whole.$frac $unit"
+        }
+        else -> {
+            val hundredths = (value * 100.0 + 0.5).toLong()
+            val whole = hundredths / 100L
+            val frac = hundredths % 100L
+            if (frac < 10L) "$whole.0$frac $unit" else "$whole.$frac $unit"
+        }
     }
+}
+
+private val TIME_FMT_HH_MM: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val FULL_DATE_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+
+private class DateFormatCache(
+    val zone: ZoneId,
+    val locale: Locale,
+    val startOfTodayMillis: Long,
+    val startOfTomorrowMillis: Long,
+    val startOfYearMillis: Long,
+    val startOfNextYearMillis: Long,
+    val sameYearFmt: DateTimeFormatter,
+    val otherYearFmt: DateTimeFormatter,
+)
+
+@Volatile
+private var cachedDateBounds: DateFormatCache? = null
+
+private fun currentDateFormatCache(): DateFormatCache {
+    val nowMillis = System.currentTimeMillis()
+    val zone = ZoneId.systemDefault()
+    val locale = Locale.getDefault()
+    val existing = cachedDateBounds
+    if (existing != null &&
+        nowMillis >= existing.startOfTodayMillis &&
+        nowMillis < existing.startOfTomorrowMillis &&
+        existing.zone == zone &&
+        existing.locale == locale
+    ) {
+        return existing
+    }
+    val today = Instant.ofEpochMilli(nowMillis).atZone(zone).toLocalDate()
+    val startOfToday = today.atStartOfDay(zone).toInstant().toEpochMilli()
+    val startOfTomorrow = today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+    val firstOfYear = today.withDayOfYear(1)
+    val startOfYear = firstOfYear.atStartOfDay(zone).toInstant().toEpochMilli()
+    val startOfNextYear = firstOfYear.plusYears(1).atStartOfDay(zone).toInstant().toEpochMilli()
+    return DateFormatCache(
+        zone = zone,
+        locale = locale,
+        startOfTodayMillis = startOfToday,
+        startOfTomorrowMillis = startOfTomorrow,
+        startOfYearMillis = startOfYear,
+        startOfNextYearMillis = startOfNextYear,
+        sameYearFmt = DateTimeFormatter.ofPattern("MMM d", locale),
+        otherYearFmt = DateTimeFormatter.ofPattern("MMM d, yyyy", locale),
+    ).also { cachedDateBounds = it }
 }
 
 fun formatDate(millis: Long): String {
     if (millis <= 0L) return ""
-    val now = Calendar.getInstance()
-    val target = Calendar.getInstance().apply { timeInMillis = millis }
-    val pattern = when {
-        now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
-            now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR) -> "HH:mm"
-        now.get(Calendar.YEAR) == target.get(Calendar.YEAR) -> "MMM d"
-        else -> "MMM d, yyyy"
+    val cache = currentDateFormatCache()
+    val zdt = Instant.ofEpochMilli(millis).atZone(cache.zone)
+    val fmt = when {
+        millis >= cache.startOfTodayMillis && millis < cache.startOfTomorrowMillis -> TIME_FMT_HH_MM
+        millis >= cache.startOfYearMillis && millis < cache.startOfNextYearMillis -> cache.sameYearFmt
+        else -> cache.otherYearFmt
     }
-    return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(millis))
+    return fmt.format(zdt)
 }
 
 fun formatFullDateTime(millis: Long): String {
     if (millis <= 0L) return "—"
-    return SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(millis))
+    val zdt = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault())
+    return FULL_DATE_TIME_FMT.format(zdt)
 }
 
 @Composable

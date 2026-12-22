@@ -207,7 +207,7 @@ fun SuperImageViewerDialog(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         // Metadata Summary Hero Card
-                        item(key = "super_summary") {
+                        item(key = "super_summary", contentType = "super_summary") {
                             SuperSummaryCard(
                                 info = info,
                                 selectedSlot = selectedSlot,
@@ -217,13 +217,13 @@ fun SuperImageViewerDialog(
 
                         // Partition Groups Capacity Card
                         if (info.groups.isNotEmpty()) {
-                            item(key = "super_groups") {
+                            item(key = "super_groups", contentType = "super_groups") {
                                 SuperGroupsCard(groups = info.groups)
                             }
                         }
 
                         // Search filter
-                        item(key = "super_search") {
+                        item(key = "super_search", contentType = "super_search") {
                             OutlinedTextField(
                                 value = searchQuery,
                                 onValueChange = { searchQuery = it },
@@ -244,7 +244,7 @@ fun SuperImageViewerDialog(
                         }
 
                         // Logical Partitions List
-                        items(filteredPartitions, key = { it.name }) { part ->
+                        items(filteredPartitions, key = { it.name }, contentType = { "super_partition" }) { part ->
                             SuperPartitionCard(
                                 partition = part,
                                 isSparse = info.format == SuperImageFormat.SPARSE,
@@ -254,7 +254,7 @@ fun SuperImageViewerDialog(
                             )
                         }
 
-                        item(key = "bottom_spacer") {
+                        item(key = "bottom_spacer", contentType = "bottom_spacer") {
                             Spacer(modifier = Modifier.height(24.dp))
                         }
                     }

@@ -12,23 +12,38 @@ import android.os.IBinder
 import android.os.storage.StorageManager
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.avium.mountmanager.IMountManager
+import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 
 enum class RootMethod {
     NONE,
@@ -188,13 +203,255 @@ class PrivilegedBackend(private val context: Context) {
     @Volatile
     private var isBound: Boolean = false
 
+    private val bindMutex = Mutex()
     private val pendingBind = AtomicReference<CompletableDeferred<IMountManager?>?>(null)
+    private val persistentShell = PersistentRootShell()
 
     private val _capabilities = MutableStateFlow(PrivilegedCapabilities())
     val capabilities: StateFlow<PrivilegedCapabilities> = _capabilities.asStateFlow()
 
     private val _activeMounts = MutableStateFlow<List<ActiveImageMount>>(emptyList())
     val activeMounts: StateFlow<List<ActiveImageMount>> = _activeMounts.asStateFlow()
+
+    private data class MountManagerProbe(
+        val available: Boolean = false,
+        val mountns: Boolean = false,
+        val blockd: Boolean = false,
+        val dsu: Boolean = false,
+        val message: String = "",
+    )
+
+    private class PersistentRootShell {
+        private data class Session(
+            val suPath: String,
+            val process: Process,
+            val writer: BufferedWriter,
+            val reader: BufferedReader,
+            val errQueue: LinkedBlockingQueue<String>,
+        )
+
+        private val mutex = Mutex()
+        private val sessionRef = AtomicReference<Session?>(null)
+        private val tokenSeq = AtomicLong(0L)
+
+        fun close() {
+            destroySession(sessionRef.getAndSet(null))
+        }
+
+        private fun destroySession(session: Session?) {
+            if (session == null) return
+            sessionRef.compareAndSet(session, null)
+            runCatching { session.writer.close() }
+            runCatching { session.process.destroyForcibly() }
+            runCatching { session.reader.close() }
+        }
+
+        private fun startSession(suPath: String): Session? {
+            return runCatching {
+                val proc = ProcessBuilder(suPath).start()
+                val writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
+                val reader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
+                val errQueue = LinkedBlockingQueue<String>(4096)
+                Thread {
+                    runCatching {
+                        BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { errReader ->
+                            while (true) {
+                                val line = errReader.readLine() ?: break
+                                if (!errQueue.offer(line)) {
+                                    errQueue.poll()
+                                    errQueue.offer(line)
+                                }
+                            }
+                        }
+                    }
+                    errQueue.offer(ERR_EOF_SENTINEL)
+                }.apply { isDaemon = true; start() }
+
+                val session = Session(suPath, proc, writer, reader, errQueue)
+                val readyToken = "__AVIUM_READY_${tokenSeq.incrementAndGet()}__"
+                val readyDone = AtomicBoolean(false)
+                val handshakeWatchdog = Thread {
+                    try {
+                        Thread.sleep(5000L)
+                        if (!readyDone.get()) {
+                            destroySession(session)
+                        }
+                    } catch (_: InterruptedException) {
+                    }
+                }.apply { isDaemon = true; start() }
+
+                try {
+                    writer.write("printf '%s\\n' '$readyToken'\n")
+                    writer.flush()
+                    var ok = false
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.contains(readyToken)) {
+                            ok = true
+                            break
+                        }
+                    }
+                    readyDone.set(true)
+                    handshakeWatchdog.interrupt()
+                    if (!ok) {
+                        destroySession(session)
+                        return null
+                    }
+                    errQueue.clear()
+                    sessionRef.set(session)
+                    session
+                } catch (_: Throwable) {
+                    readyDone.set(true)
+                    handshakeWatchdog.interrupt()
+                    destroySession(session)
+                    null
+                }
+            }.getOrNull()
+        }
+
+        suspend fun exec(suPath: String, cmd: String, timeoutSec: Long): RootResult? {
+            return mutex.withLock {
+                var attempt = 0
+                while (attempt < 2) {
+                    attempt++
+                    val existing = sessionRef.get()
+                    val reused = existing != null && existing.suPath == suPath && existing.process.isAlive
+                    val session = if (reused) {
+                        existing
+                    } else {
+                        destroySession(existing)
+                        runInterruptible(Dispatchers.IO) { startSession(suPath) } ?: return@withLock null
+                    }
+                    val res = execOnSession(session, cmd, timeoutSec)
+                    if (res != null) return@withLock res
+                    if (!reused) return@withLock null
+                }
+                null
+            }
+        }
+
+        private suspend fun execOnSession(
+            session: Session,
+            cmd: String,
+            timeoutSec: Long,
+        ): RootResult? {
+            val token = "${tokenSeq.incrementAndGet()}_${System.nanoTime()}"
+            val rcPrefix = "__AVIUM_RC_${token}_"
+            val rcSuffix = "__"
+            val errMarker = "__AVIUM_ERR_${token}__"
+            val completed = AtomicBoolean(false)
+            val timedOut = AtomicBoolean(false)
+            val cancelled = AtomicBoolean(false)
+
+            val watchdog = Thread {
+                try {
+                    Thread.sleep(timeoutSec.coerceAtLeast(1L) * 1000L)
+                    if (!completed.get()) {
+                        timedOut.set(true)
+                        destroySession(session)
+                    }
+                } catch (_: InterruptedException) {
+                }
+            }.apply { isDaemon = true; start() }
+
+            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null && !completed.get()) {
+                    cancelled.set(true)
+                    destroySession(session)
+                }
+            }
+
+            try {
+                session.errQueue.clear()
+                val payload = buildString(cmd.length + 160) {
+                    append("(\n")
+                    append(cmd)
+                    if (!cmd.endsWith('\n')) append('\n')
+                    append(")\n")
+                    append("__avium_rc=\$?\n")
+                    append("printf '%s%d%s\\n' '").append(rcPrefix).append("' \"\$__avium_rc\" '").append(rcSuffix).append("'\n")
+                    append("printf '%s\\n' '").append(errMarker).append("' >&2\n")
+                }
+
+                val outSb = StringBuilder()
+                var exitCode = -1
+                var sawMarker = false
+
+                runInterruptible(Dispatchers.IO) {
+                    session.writer.write(payload)
+                    session.writer.flush()
+                    while (true) {
+                        val line = session.reader.readLine() ?: break
+                        val markerIdx = line.indexOf(rcPrefix)
+                        if (markerIdx >= 0) {
+                            val tailStart = markerIdx + rcPrefix.length
+                            val endIdx = line.indexOf(rcSuffix, tailStart)
+                            if (endIdx >= 0) {
+                                if (markerIdx > 0) {
+                                    outSb.append(line, 0, markerIdx)
+                                }
+                                exitCode = line.substring(tailStart, endIdx).toIntOrNull() ?: -1
+                                sawMarker = true
+                                break
+                            }
+                        }
+                        outSb.append(line).append('\n')
+                    }
+                }
+
+                if (cancelled.get()) {
+                    destroySession(session)
+                    throw CancellationException("Root command cancelled")
+                }
+                if (timedOut.get()) {
+                    destroySession(session)
+                    return RootResult(-1, outSb.toString(), "Command timed out after ${timeoutSec}s")
+                }
+                if (!sawMarker) {
+                    destroySession(session)
+                    return null
+                }
+
+                val errSb = StringBuilder()
+                runInterruptible(Dispatchers.IO) {
+                    while (true) {
+                        val errLine = session.errQueue.poll(200L, TimeUnit.MILLISECONDS) ?: break
+                        if (errLine == ERR_EOF_SENTINEL) break
+                        val idx = errLine.indexOf(errMarker)
+                        if (idx >= 0) {
+                            if (idx > 0) errSb.append(errLine, 0, idx)
+                            break
+                        }
+                        errSb.append(errLine).append('\n')
+                    }
+                }
+
+                return RootResult(
+                    exitCode = exitCode,
+                    stdout = outSb.toString(),
+                    stderr = errSb.toString(),
+                )
+            } catch (ce: CancellationException) {
+                destroySession(session)
+                throw ce
+            } catch (_: Throwable) {
+                destroySession(session)
+                if (cancelled.get()) throw CancellationException("Root command cancelled")
+                if (timedOut.get()) {
+                    return RootResult(-1, "", "Command timed out after ${timeoutSec}s")
+                }
+                return null
+            } finally {
+                completed.set(true)
+                watchdog.interrupt()
+                cancelHandle?.dispose()
+            }
+        }
+
+        companion object {
+            private const val ERR_EOF_SENTINEL = "\u0000__AVIUM_ERR_EOF__\u0000"
+        }
+    }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -209,16 +466,30 @@ class PrivilegedBackend(private val context: Context) {
 
         override fun onBindingDied(name: ComponentName?) {
             mountService = null
+            isBound = false
+            pendingBind.getAndSet(null)?.complete(null)
         }
 
         override fun onNullBinding(name: ComponentName?) {
             mountService = null
+            isBound = false
             pendingBind.getAndSet(null)?.complete(null)
         }
     }
 
+    private fun isMountManagerInstalled(): Boolean {
+        val intent = Intent().setComponent(ComponentName(MM_PACKAGE, MM_SERVICE_CLASS))
+        return runCatching {
+            context.packageManager.resolveService(intent, 0) != null
+        }.getOrDefault(false)
+    }
+
     fun bindMountManager(): Boolean {
         if (isBound && mountService != null) return true
+        if (!isMountManagerInstalled()) {
+            isBound = false
+            return false
+        }
         val intent = Intent().setComponent(ComponentName(MM_PACKAGE, MM_SERVICE_CLASS))
         val ok = runCatching {
             context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
@@ -228,6 +499,7 @@ class PrivilegedBackend(private val context: Context) {
     }
 
     fun unbind() {
+        persistentShell.close()
         if (isBound) {
             runCatching { context.unbindService(connection) }
             isBound = false
@@ -238,63 +510,75 @@ class PrivilegedBackend(private val context: Context) {
 
     private suspend fun ensureMountManager(timeoutMs: Long = 1500L): IMountManager? {
         mountService?.let { return it }
-        val deferred = CompletableDeferred<IMountManager?>()
-        pendingBind.set(deferred)
-        val ok = bindMountManager()
-        if (!ok) {
-            pendingBind.compareAndSet(deferred, null)
-            return null
+        if (!isMountManagerInstalled()) return null
+        return bindMutex.withLock {
+            mountService?.let { return@withLock it }
+            if (!isMountManagerInstalled()) return@withLock null
+            val deferred = CompletableDeferred<IMountManager?>()
+            pendingBind.set(deferred)
+            val ok = bindMountManager()
+            if (!ok) {
+                pendingBind.compareAndSet(deferred, null)
+                return@withLock null
+            }
+            mountService?.let {
+                pendingBind.compareAndSet(deferred, null)
+                return@withLock it
+            }
+            val bound = withTimeoutOrNull(timeoutMs) { deferred.await() } ?: mountService
+            if (bound == null) {
+                pendingBind.compareAndSet(deferred, null)
+            }
+            bound
         }
-        mountService?.let {
-            pendingBind.compareAndSet(deferred, null)
-            return it
-        }
-        return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: mountService
     }
 
     suspend fun detectCapabilities(): PrivilegedCapabilities = withContext(Dispatchers.IO) {
         val blockdBin = File(BLOCKD_BIN_PATH).exists()
 
-        // 1. Probe MountManager / BlockD via AIDL
-        var mmAvailable = false
-        var mountnsOk = false
-        var blockdOk = false
-        var dsuOk = false
-        var mmMessage = ""
-
-        val svc = ensureMountManager(timeoutMs = 1500L)
-        if (svc != null) {
-            runCatching { svc.getState() }
-                .onSuccess { st ->
-                    if (st != null) {
-                        mmAvailable = true
-                        mountnsOk = st.mountnsAvailable
-                        blockdOk = st.blockdAvailable
-                        dsuOk = st.dsuAvailable
-                        mmMessage = st.message.orEmpty()
-                    }
+        val (mmProbe, rootInfo) = coroutineScope {
+            val mmDeferred = async {
+                val svc = ensureMountManager(timeoutMs = 1500L)
+                if (svc != null) {
+                    runCatching { svc.getState() }
+                        .getOrNull()
+                        ?.let { st ->
+                            MountManagerProbe(
+                                available = true,
+                                mountns = st.mountnsAvailable,
+                                blockd = st.blockdAvailable,
+                                dsu = st.dsuAvailable,
+                                message = st.message.orEmpty(),
+                            )
+                        }
+                        ?: MountManagerProbe()
+                } else {
+                    MountManagerProbe()
                 }
+            }
+            val rootDeferred = async {
+                detectRootInternal()
+            }
+            mmDeferred.await() to rootDeferred.await()
         }
 
-        // 2. Probe Root (KernelSU / Magisk / APatch / generic su)
-        val (rootMethod, rootPath, rootVersion) = detectRootInternal()
-
+        val (rootMethod, rootPath, rootVersion) = rootInfo
         val caps = PrivilegedCapabilities(
-            mountManagerAvailable = mmAvailable,
-            mountnsAvailable = mountnsOk,
-            blockdAvailable = blockdOk,
-            dsuAvailable = dsuOk,
+            mountManagerAvailable = mmProbe.available,
+            mountnsAvailable = mmProbe.mountns,
+            blockdAvailable = mmProbe.blockd,
+            dsuAvailable = mmProbe.dsu,
             blockdBinaryInstalled = blockdBin,
             rootMethod = rootMethod,
             rootBinaryPath = rootPath,
             rootVersion = rootVersion,
-            mountManagerMessage = mmMessage,
+            mountManagerMessage = mmProbe.message,
         )
         _capabilities.value = caps
         caps
     }
 
-    private fun detectRootInternal(): Triple<RootMethod, String?, String> {
+    private suspend fun detectRootInternal(): Triple<RootMethod, String?, String> {
         val candidates = ArrayList<String>()
         for (p in SU_CANDIDATE_PATHS) {
             val f = File(p)
@@ -305,10 +589,14 @@ class PrivilegedBackend(private val context: Context) {
         candidates.add("su")
 
         for (candidate in candidates.distinct()) {
-            val idRes = execCommand(listOf(candidate, "-c", "id"), timeoutSec = 5L)
-            if (idRes.exitCode == 0 && idRes.stdout.contains("uid=0")) {
-                val verRes = execCommand(listOf(candidate, "-v"), timeoutSec = 3L)
-                val verStr = verRes.combinedOutput.trim()
+            val qCand = shellQuote(candidate)
+            val probe = "id; echo '__AVIUM_SEP__'; $qCand -v </dev/null 2>&1 || true; echo '__AVIUM_SEP__'; " +
+                "[ -d /data/adb/ksu ] && echo KSU; [ -d /data/adb/ap ] && echo APATCH; [ -d /data/adb/magisk ] && echo MAGISK; true"
+            val probeRes = execCommandCancellable(listOf(candidate, "-c", probe), timeoutSec = 5L)
+            if (probeRes.exitCode == 0 && probeRes.stdout.contains("uid=0")) {
+                val sections = probeRes.stdout.split("__AVIUM_SEP__")
+                val verStr = sections.getOrNull(1)?.trim().orEmpty()
+                val dirHints = sections.getOrNull(2).orEmpty()
                 val upper = verStr.uppercase(Locale.ROOT)
                 val method = when {
                     candidate.contains("/ksu/") || upper.contains("KERNELSU") || upper.contains("KSU") ->
@@ -316,22 +604,10 @@ class PrivilegedBackend(private val context: Context) {
                     candidate.contains("/ap/") || upper.contains("APATCH") || upper.contains("APD") ->
                         RootMethod.APATCH
                     upper.contains("MAGISK") -> RootMethod.MAGISK
-                    else -> {
-                        val ksuCheck = execCommand(
-                            listOf(
-                                candidate,
-                                "-c",
-                                "test -d /data/adb/ksu && echo KSU; test -d /data/adb/ap && echo APATCH; test -d /data/adb/magisk && echo MAGISK",
-                            ),
-                            timeoutSec = 3L,
-                        ).stdout
-                        when {
-                            ksuCheck.contains("KSU") -> RootMethod.KERNELSU
-                            ksuCheck.contains("APATCH") -> RootMethod.APATCH
-                            ksuCheck.contains("MAGISK") -> RootMethod.MAGISK
-                            else -> RootMethod.SU
-                        }
-                    }
+                    dirHints.contains("KSU") -> RootMethod.KERNELSU
+                    dirHints.contains("APATCH") -> RootMethod.APATCH
+                    dirHints.contains("MAGISK") -> RootMethod.MAGISK
+                    else -> RootMethod.SU
                 }
                 return Triple(method, candidate, verStr)
             }
@@ -351,7 +627,7 @@ class PrivilegedBackend(private val context: Context) {
                 return@runCatching "avium_blockd already running (PID ${check.stdout.trim()})"
             }
             val launch = runRoot(
-                "mkdir -p /data/avium/blockd/images /mnt/avium_blockd && nohup $BLOCKD_BIN_PATH >/dev/null 2>&1 & sleep 1; pidof avium_blockd || true",
+                "mkdir -p /data/avium/blockd/images /mnt/avium_blockd && nohup $BLOCKD_BIN_PATH </dev/null >/dev/null 2>&1 & sleep 1; pidof avium_blockd || true",
                 timeoutSec = 10L,
             )
             detectCapabilities()
@@ -362,38 +638,68 @@ class PrivilegedBackend(private val context: Context) {
 
     suspend fun runRoot(cmd: String, timeoutSec: Long = 120L): RootResult = withContext(Dispatchers.IO) {
         val suPath = _capabilities.value.rootBinaryPath ?: "su"
-        execCommand(listOf(suPath, "-c", cmd), timeoutSec = timeoutSec)
+        if (timeoutSec <= 30L) {
+            persistentShell.exec(suPath, cmd, timeoutSec)?.let { return@withContext it }
+        }
+        execCommandCancellable(listOf(suPath, "-c", cmd), timeoutSec = timeoutSec)
     }
 
-    private fun execCommand(args: List<String>, timeoutSec: Long): RootResult {
-        return try {
-            val proc = ProcessBuilder(args).start()
-            val outBuf = ByteArrayOutputStream()
-            val errBuf = ByteArrayOutputStream()
-
-            val tOut = Thread {
-                runCatching { proc.inputStream.copyTo(outBuf) }
-            }.apply { isDaemon = true; start() }
-            val tErr = Thread {
-                runCatching { proc.errorStream.copyTo(errBuf) }
-            }.apply { isDaemon = true; start() }
-
-            val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
-            if (!finished) {
-                proc.destroyForcibly()
-                tOut.join(500L)
-                tErr.join(500L)
-                return RootResult(-1, outBuf.toString("UTF-8"), "Command timed out after ${timeoutSec}s")
+    private suspend fun execCommandCancellable(args: List<String>, timeoutSec: Long): RootResult {
+        var proc: Process? = null
+        val completed = AtomicBoolean(false)
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null && !completed.get()) {
+                runCatching { proc?.destroyForcibly() }
             }
-            tOut.join(2000L)
-            tErr.join(2000L)
-            RootResult(
-                exitCode = proc.exitValue(),
-                stdout = outBuf.toString("UTF-8"),
-                stderr = errBuf.toString("UTF-8"),
-            )
+        }
+        return try {
+            runInterruptible(Dispatchers.IO) {
+                val p = ProcessBuilder(args).start()
+                proc = p
+                val outBuf = ByteArrayOutputStream()
+                val errBuf = ByteArrayOutputStream()
+
+                val tOut = Thread {
+                    runCatching { p.inputStream.copyTo(outBuf) }
+                }.apply { isDaemon = true; start() }
+                val tErr = Thread {
+                    runCatching { p.errorStream.copyTo(errBuf) }
+                }.apply { isDaemon = true; start() }
+
+                try {
+                    val finished = p.waitFor(timeoutSec, TimeUnit.SECONDS)
+                    if (!finished) {
+                        p.destroyForcibly()
+                        tOut.join(500L)
+                        tErr.join(500L)
+                        return@runInterruptible RootResult(
+                            -1,
+                            outBuf.toString("UTF-8"),
+                            "Command timed out after ${timeoutSec}s",
+                        )
+                    }
+                    tOut.join(2000L)
+                    tErr.join(2000L)
+                    RootResult(
+                        exitCode = p.exitValue(),
+                        stdout = outBuf.toString("UTF-8"),
+                        stderr = errBuf.toString("UTF-8"),
+                    )
+                } finally {
+                    if (p.isAlive) {
+                        p.destroyForcibly()
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            runCatching { proc?.destroyForcibly() }
+            throw ce
         } catch (t: Throwable) {
+            runCatching { proc?.destroyForcibly() }
             RootResult(-1, "", t.message ?: t.javaClass.simpleName)
+        } finally {
+            completed.set(true)
+            cancelHandle?.dispose()
         }
     }
 
@@ -414,46 +720,54 @@ class PrivilegedBackend(private val context: Context) {
 
             if (caps.hasRoot) {
                 val qPath = shellQuote(cleanPath)
+                val targetPath = if (cleanPath == "/") "/" else "$cleanPath/"
+                val qTarget = shellQuote(targetPath)
                 val script = """
                     d=$qPath
                     if [ ! -d "${'$'}d" ]; then
                       echo "__ERR_NOT_DIR__"
                       exit 2
                     fi
-                    for p in "${'$'}d"/* "${'$'}d"/.*; do
-                      [ -e "${'$'}p" ] || [ -L "${'$'}p" ] || continue
-                      n="${'$'}{p##*/}"
-                      [ "${'$'}n" = "." ] || [ "${'$'}n" = ".." ] && continue
-                      t=f; [ -d "${'$'}p" ] && t=d
-                      l=0; [ -L "${'$'}p" ] && l=1
-                      st=$(stat -c '%s|%Y|%A' "${'$'}p" 2>/dev/null || echo '0|0|----------')
-                      printf '%s|%s|%s|%s\n' "${'$'}t" "${'$'}l" "${'$'}st" "${'$'}n"
-                    done
+                    find $qTarget -maxdepth 1 -mindepth 1 -type l -exec sh -c 'for p; do [ -d "${'$'}p" ] && printf "D|%s\n" "${'$'}p"; done' _ {} + 2>/dev/null
+                    find $qTarget -maxdepth 1 -mindepth 1 -exec stat -c 'E|%F|%s|%Y|%A|%n' {} + 2>/dev/null
+                    true
                 """.trimIndent()
                 val res = runRoot(script, timeoutSec = 20L)
                 if (res.stdout.contains("__ERR_NOT_DIR__")) {
                     throw IllegalArgumentException("Not a directory: $cleanPath")
                 }
+                val dirSymlinkNames = HashSet<String>()
                 val items = ArrayList<FileItem>()
+                val mimeMap = MimeTypeMap.getSingleton()
                 for (line in res.stdout.lineSequence()) {
                     if (line.isBlank()) continue
+                    if (line.startsWith("D|")) {
+                        val symName = line.substring(2).trimEnd('/').substringAfterLast('/')
+                        if (symName.isNotEmpty()) dirSymlinkNames.add(symName)
+                        continue
+                    }
+                    if (!line.startsWith("E|")) continue
                     val parts = line.split('|', limit = 6)
                     if (parts.size < 6) continue
-                    val isDir = parts[0] == "d"
-                    val isLink = parts[1] == "1"
+                    val typeStr = parts[1]
                     val size = parts[2].toLongOrNull() ?: 0L
                     val mtimeSec = parts[3].toLongOrNull() ?: 0L
                     val perms = parts[4]
-                    val name = parts[5]
-                    if (name.isEmpty()) continue
+                    val rawPath = parts[5].trimEnd('/')
+                    val name = rawPath.substringAfterLast('/')
+                    if (name.isEmpty() || name == "." || name == "..") continue
                     val hidden = name.startsWith(".")
                     if (!showHidden && hidden) continue
+                    val isLink = typeStr.contains("link", ignoreCase = true) || perms.startsWith("l")
+                    val isDir = typeStr.equals("directory", ignoreCase = true) ||
+                        perms.startsWith("d") ||
+                        (isLink && name in dirSymlinkNames)
                     val fullPath = if (cleanPath == "/") "/$name" else "$cleanPath/$name"
                     val ext = if (isDir) "" else name.substringAfterLast('.', "").lowercase(Locale.ROOT)
                     val mime = if (isDir) {
                         "vnd.android.document/directory"
                     } else {
-                        MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                        mimeMap.getMimeTypeFromExtension(ext) ?: "application/octet-stream"
                     }
                     items.add(
                         FileItem(
@@ -605,21 +919,45 @@ class PrivilegedBackend(private val context: Context) {
             if (caps.hasRoot) {
                 val script = """
                     scan_dir() {
-                      dir="$1"; kind="$2"
+                      dir="${'$'}1"; kind="${'$'}2"
                       [ -d "${'$'}dir" ] || return
-                      for p in "${'$'}dir"/*; do
-                        [ -e "${'$'}p" ] || continue
-                        n="${'$'}{p##*/}"
-                        real=$(readlink -f "${'$'}p" 2>/dev/null || echo "${'$'}p")
+                      ls -l "${'$'}dir/" 2>/dev/null | while IFS= read -r line; do
+                        case "${'$'}line" in
+                          l*|b*) ;;
+                          *) continue ;;
+                        esac
+                        case "${'$'}line" in
+                          *" -> "*)
+                            target="${'$'}{line##* -> }"
+                            left="${'$'}{line% -> *}"
+                            n="${'$'}{left##* }"
+                            case "${'$'}target" in
+                              /*) real="${'$'}target" ;;
+                              ../*) real="/dev/block/${'$'}{target#../}" ;;
+                              *) real="${'$'}dir/${'$'}target" ;;
+                            esac
+                            ;;
+                          *)
+                            n="${'$'}{line##* }"
+                            real="${'$'}dir/${'$'}n"
+                            ;;
+                        esac
+                        [ -n "${'$'}n" ] || continue
+                        [ "${'$'}n" = "control" ] && continue
                         base="${'$'}{real##*/}"
-                        sz=0
-                        if [ -r "/sys/class/block/${'$'}base/size" ]; then
-                          sec=$(cat "/sys/class/block/${'$'}base/size" 2>/dev/null || echo 0)
-                          sz=$((sec * 512))
+                        sz="B0"
+                        if [ -r "/sys/class/block/${'$'}base/size" ] && read sec < "/sys/class/block/${'$'}base/size" 2>/dev/null; then
+                          sz="S${'$'}sec"
                         else
-                          sz=$(blockdev --getsize64 "${'$'}real" 2>/dev/null || echo 0)
+                          real=$(readlink -f "${'$'}dir/${'$'}n" 2>/dev/null || echo "${'$'}real")
+                          base="${'$'}{real##*/}"
+                          if [ -r "/sys/class/block/${'$'}base/size" ] && read sec < "/sys/class/block/${'$'}base/size" 2>/dev/null; then
+                            sz="S${'$'}sec"
+                          else
+                            sz="B$(blockdev --getsize64 "${'$'}real" 2>/dev/null || echo 0)"
+                          fi
                         fi
-                        printf '%s|%s|%s|%s|%s\n' "${'$'}kind" "${'$'}n" "${'$'}p" "${'$'}real" "${'$'}sz"
+                        printf '%s|%s|%s/%s|%s|%s\n' "${'$'}kind" "${'$'}n" "${'$'}dir" "${'$'}n" "${'$'}real" "${'$'}sz"
                       done
                     }
                     scan_dir /dev/block/by-name p
@@ -633,7 +971,12 @@ class PrivilegedBackend(private val context: Context) {
                     val name = parts[1]
                     val devPath = parts[2]
                     val realPath = parts[3]
-                    val size = parts[4].toLongOrNull() ?: 0L
+                    val rawSize = parts[4].trim()
+                    val size = when {
+                        rawSize.startsWith("S") -> (rawSize.substring(1).trim().toLongOrNull() ?: 0L) * 512L
+                        rawSize.startsWith("B") -> rawSize.substring(1).trim().toLongOrNull() ?: 0L
+                        else -> rawSize.toLongOrNull() ?: 0L
+                    }
                     if (name == "control") continue
                     val key = "${parts[0]}:$name"
                     val existing = resultMap[key]
@@ -1126,31 +1469,119 @@ class PrivilegedBackend(private val context: Context) {
 
             if (caps.hasRoot) {
                 val script = """
-                    for p in /dev/block/mapper/*_gsi*; do
-                      [ -e "${'$'}p" ] || continue
-                      n="${'$'}{p##*/}"
-                      real=$(readlink -f "${'$'}p" 2>/dev/null || echo "${'$'}p")
-                      sz=$(blockdev --getsize64 "${'$'}real" 2>/dev/null || echo 0)
-                      fs=$(blkid -s TYPE -o value "${'$'}real" 2>/dev/null || echo "")
-                      mnt=$(grep -F "${'$'}real " /proc/mounts 2>/dev/null | head -n1 | cut -d' ' -f2)
-                      printf '%s|%s|%s|%s|%s\n' "${'$'}n" "${'$'}p" "${'$'}sz" "${'$'}fs" "${'$'}mnt"
+                    set -- /dev/block/mapper/*_gsi*
+                    if [ ! -e "${'$'}1" ]; then
+                      exit 0
+                    fi
+                    ls -l /dev/block/mapper/ 2>/dev/null | while IFS= read -r line; do
+                      case "${'$'}line" in
+                        *"_gsi"*) ;;
+                        *) continue ;;
+                      esac
+                      case "${'$'}line" in
+                        l*|b*) ;;
+                        *) continue ;;
+                      esac
+                      case "${'$'}line" in
+                        *" -> "*)
+                          target="${'$'}{line##* -> }"
+                          left="${'$'}{line% -> *}"
+                          n="${'$'}{left##* }"
+                          case "${'$'}target" in
+                            /*) real="${'$'}target" ;;
+                            ../*) real="/dev/block/${'$'}{target#../}" ;;
+                            *) real="/dev/block/mapper/${'$'}target" ;;
+                          esac
+                          ;;
+                        *)
+                          n="${'$'}{line##* }"
+                          real="/dev/block/mapper/${'$'}n"
+                          ;;
+                      esac
+                      base="${'$'}{real##*/}"
+                      sz="B0"
+                      if [ -r "/sys/class/block/${'$'}base/size" ] && read sec < "/sys/class/block/${'$'}base/size" 2>/dev/null; then
+                        sz="S${'$'}sec"
+                      else
+                        sz="B$(blockdev --getsize64 "${'$'}real" 2>/dev/null || echo 0)"
+                      fi
+                      printf 'P|%s|/dev/block/mapper/%s|%s|%s\n' "${'$'}n" "${'$'}n" "${'$'}real" "${'$'}sz"
                     done
+                    echo '__AVIUM_BLKID__'
+                    blkid "${'$'}@" 2>/dev/null || true
+                    echo '__AVIUM_MOUNTS__'
+                    cat /proc/mounts 2>/dev/null || true
                 """.trimIndent()
                 val res = runRoot(script, timeoutSec = 15L)
-                val parts = ArrayList<DsuPartitionUi>()
+                val rawDevs = ArrayList<Array<String>>()
+                val fsByDev = HashMap<String, String>()
+                val mountByDev = HashMap<String, String>()
+                val typeRegex = Regex("""TYPE="([^"]+)"""")
+                var section = 0
                 for (line in res.stdout.lineSequence()) {
-                    val cols = line.split('|')
-                    if (cols.size < 5) continue
+                    when (line) {
+                        "__AVIUM_BLKID__" -> {
+                            section = 1
+                            continue
+                        }
+                        "__AVIUM_MOUNTS__" -> {
+                            section = 2
+                            continue
+                        }
+                    }
+                    when (section) {
+                        0 -> {
+                            if (!line.startsWith("P|")) continue
+                            val cols = line.split('|')
+                            if (cols.size >= 5) {
+                                rawDevs.add(arrayOf(cols[1], cols[2], cols[3], cols[4]))
+                            }
+                        }
+                        1 -> {
+                            val colonIdx = line.indexOf(':')
+                            if (colonIdx > 0) {
+                                val dev = line.substring(0, colonIdx).trim()
+                                val fs = typeRegex.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                                if (fs.isNotEmpty()) {
+                                    fsByDev[dev] = fs
+                                    fsByDev[dev.substringAfterLast('/')] = fs
+                                }
+                            }
+                        }
+                        2 -> {
+                            val sp1 = line.indexOf(' ')
+                            if (sp1 <= 0) continue
+                            val sp2 = line.indexOf(' ', sp1 + 1)
+                            if (sp2 <= sp1 + 1) continue
+                            val dev = line.substring(0, sp1)
+                            val mnt = line.substring(sp1 + 1, sp2)
+                            mountByDev.putIfAbsent(dev, mnt)
+                        }
+                    }
+                }
+                val parts = ArrayList<DsuPartitionUi>(rawDevs.size)
+                for (row in rawDevs) {
+                    val name = row[0]
+                    val blockDev = row[1]
+                    val realDev = row[2]
+                    val rawSize = row[3].trim()
+                    val size = when {
+                        rawSize.startsWith("S") -> (rawSize.substring(1).trim().toLongOrNull() ?: 0L) * 512L
+                        rawSize.startsWith("B") -> rawSize.substring(1).trim().toLongOrNull() ?: 0L
+                        else -> rawSize.toLongOrNull() ?: 0L
+                    }
+                    val fs = fsByDev[blockDev] ?: fsByDev[realDev] ?: fsByDev[name] ?: ""
+                    val mnt = mountByDev[realDev] ?: mountByDev[blockDev] ?: ""
                     parts.add(
                         DsuPartitionUi(
                             slot = "gsi",
-                            name = cols[0],
+                            name = name,
                             mapped = true,
-                            blockDevice = cols[1],
+                            blockDevice = blockDev,
                             verityDevice = "",
-                            mountPath = cols[4],
-                            fsType = cols[3],
-                            sizeBytes = cols[2].toLongOrNull() ?: 0L,
+                            mountPath = mnt,
+                            fsType = fs,
+                            sizeBytes = size,
                             readOnly = true,
                             hasAvbHashtree = false,
                             inUseByRunningDsu = false,

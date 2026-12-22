@@ -4,6 +4,7 @@
 package org.avium.files.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Environment
 import org.json.JSONArray
 import org.json.JSONObject
@@ -11,13 +12,17 @@ import java.io.File
 
 class BookmarkStore(context: Context) {
 
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext: Context = context.applicationContext
 
-    init {
-        ensureDefaultsSeeded()
+    private val prefs: SharedPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
+    @Volatile
+    private var defaultsEnsured: Boolean = false
+
     fun getBookmarks(): List<BookmarkItem> {
+        ensureDefaultBookmarks()
         val raw = prefs.getString(KEY_BOOKMARKS, null) ?: return emptyList()
         return runCatching {
             val array = JSONArray(raw)
@@ -70,23 +75,29 @@ class BookmarkStore(context: Context) {
         }
     }
 
-    private fun ensureDefaultsSeeded() {
-        if (prefs.getBoolean(KEY_INITIALIZED, false)) return
-        val root = Environment.getExternalStorageDirectory()
-        val defaults = listOf(
-            Environment.DIRECTORY_DOWNLOADS,
-            Environment.DIRECTORY_DCIM,
-            Environment.DIRECTORY_DOCUMENTS,
-        ).mapNotNull { dirName ->
-            val dir = File(root, dirName)
-            if (dir.exists() && dir.isDirectory) {
-                BookmarkItem(path = dir.absolutePath, label = dir.name)
-            } else {
-                null
+    private fun ensureDefaultBookmarks() {
+        if (defaultsEnsured) return
+        synchronized(this) {
+            if (defaultsEnsured) return
+            if (!prefs.getBoolean(KEY_INITIALIZED, false)) {
+                val root = Environment.getExternalStorageDirectory()
+                val defaults = listOf(
+                    Environment.DIRECTORY_DOWNLOADS,
+                    Environment.DIRECTORY_DCIM,
+                    Environment.DIRECTORY_DOCUMENTS,
+                ).mapNotNull { dirName ->
+                    val dir = File(root, dirName)
+                    if (dir.exists() && dir.isDirectory) {
+                        BookmarkItem(path = dir.absolutePath, label = dir.name)
+                    } else {
+                        null
+                    }
+                }
+                saveBookmarks(defaults)
+                prefs.edit().putBoolean(KEY_INITIALIZED, true).apply()
             }
+            defaultsEnsured = true
         }
-        saveBookmarks(defaults)
-        prefs.edit().putBoolean(KEY_INITIALIZED, true).apply()
     }
 
     private fun saveBookmarks(items: List<BookmarkItem>) {

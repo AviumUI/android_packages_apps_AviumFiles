@@ -84,6 +84,8 @@ private val QuickCategories = listOf(
     FileCategory.LARGE_FILES,
 )
 
+private val QuickCategoryRows = QuickCategories.chunked(2)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
@@ -109,7 +111,7 @@ fun HomeScreen(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             if (!state.hasAllFilesAccess) {
-                item(key = "permission_banner") {
+                item(key = "permission_banner", contentType = "permission_banner") {
                     PermissionOnboardingCard(
                         onGrantClick = onRequestAllFilesAccess,
                         modifier = Modifier.padding(horizontal = 16.dp),
@@ -118,7 +120,7 @@ fun HomeScreen(
             }
 
             // Storage Volumes Carousel
-            item(key = "storage_header") {
+            item(key = "storage_header", contentType = "section_header") {
                 SectionHeader(
                     title = stringResource(R.string.storage_volumes),
                     trailing = if (state.volumes.size > 1) "${state.volumes.size}" else null,
@@ -126,7 +128,7 @@ fun HomeScreen(
                 )
             }
 
-            item(key = "storage_carousel") {
+            item(key = "storage_carousel", contentType = "storage_carousel") {
                 when {
                     state.volumes.isEmpty() && state.isLoading -> {
                         ExpressiveLoadingView(
@@ -196,7 +198,7 @@ fun HomeScreen(
             }
 
             if (state.capabilities.canBrowseRoot) {
-                item(key = "root_fs_card") {
+                item(key = "root_fs_card", contentType = "root_fs_card") {
                     RootDirectoryShortcutCard(
                         onClick = onOpenRootDirectory,
                         modifier = Modifier.padding(horizontal = 16.dp),
@@ -205,21 +207,21 @@ fun HomeScreen(
             }
 
             // Quick Categories 2-Column Expressive Grid
-            item(key = "categories_header") {
+            item(key = "categories_header", contentType = "section_header") {
                 SectionHeader(
                     title = stringResource(R.string.quick_categories),
                     modifier = Modifier.padding(horizontal = 20.dp),
                 )
             }
 
-            item(key = "categories_grid") {
+            item(key = "categories_grid", contentType = "categories_grid") {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    QuickCategories.chunked(2).forEach { rowItems ->
+                    QuickCategoryRows.forEach { rowItems ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -241,7 +243,7 @@ fun HomeScreen(
             }
 
             // Favorites / Bookmarks Pill Strip
-            item(key = "favorites_header") {
+            item(key = "favorites_header", contentType = "section_header") {
                 SectionHeader(
                     title = stringResource(R.string.favorites),
                     trailing = if (state.bookmarks.isNotEmpty()) "${state.bookmarks.size}" else null,
@@ -249,7 +251,7 @@ fun HomeScreen(
                 )
             }
 
-            item(key = "favorites_strip") {
+            item(key = "favorites_strip", contentType = "favorites_strip") {
                 if (state.bookmarks.isEmpty()) {
                     EmptyHintCard(
                         iconRes = R.drawable.ic_bookmark,
@@ -261,7 +263,11 @@ fun HomeScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(state.bookmarks, key = { it.path }) { bookmark ->
+                        items(
+                            items = state.bookmarks,
+                            key = { it.path },
+                            contentType = { "bookmark_pill" },
+                        ) { bookmark ->
                             BookmarkPill(
                                 bookmark = bookmark,
                                 onClick = { onOpenBookmark(bookmark) },
@@ -272,7 +278,7 @@ fun HomeScreen(
             }
 
             // Recent Files Grouped List
-            item(key = "recent_header") {
+            item(key = "recent_header", contentType = "section_header") {
                 SectionHeader(
                     title = stringResource(R.string.recent_files),
                     trailing = if (state.recentFiles.isNotEmpty()) "${state.recentFiles.size}" else null,
@@ -281,7 +287,7 @@ fun HomeScreen(
             }
 
             if (state.recentFiles.isEmpty()) {
-                item(key = "recent_empty") {
+                item(key = "recent_empty", contentType = "empty_hint") {
                     EmptyHintCard(
                         iconRes = R.drawable.ic_history,
                         text = stringResource(R.string.no_recent_files),
@@ -292,6 +298,7 @@ fun HomeScreen(
                 itemsIndexed(
                     items = state.recentFiles,
                     key = { _, item -> "recent_${item.path}" },
+                    contentType = { _, item -> if (item.isDirectory) "dir_row" else "file_row" },
                 ) { index, item ->
                     val topGap = if (index == 0) 0.dp else 2.dp
                     Box(

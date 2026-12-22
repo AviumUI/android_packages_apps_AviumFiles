@@ -21,15 +21,14 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -42,11 +41,20 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -57,15 +65,20 @@ import org.avium.files.data.StorageBreakdown
 import org.avium.files.data.StorageVolumeItem
 import org.avium.files.ui.theme.CategoryPalette
 import org.avium.files.ui.theme.ExpressiveShapes
+import org.avium.files.ui.theme.LocalAviumDarkTheme
 import org.avium.files.ui.theme.formatBytes
 import org.avium.files.ui.theme.safeFormatString
 import kotlin.math.roundToInt
 
+@Immutable
 private data class StorageSegment(
     val label: String,
     val bytes: Long,
     val color: Color,
 )
+
+private val StorageBadgeIconShape = RoundedCornerShape(16.dp)
+private val VolumeChipShape = RoundedCornerShape(18.dp)
 
 @Composable
 private fun volumeIconRes(volume: StorageVolumeItem): Int = when {
@@ -88,27 +101,111 @@ private fun volumeBadgeLabel(volume: StorageVolumeItem): String = when {
 }
 
 @Composable
+private fun StorageUsageProgressBar(
+    segments: List<StorageSegment>,
+    totalBytes: Long,
+    rawRatio: Float,
+    isNearlyFull: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+    val fallbackBarColor = if (isNearlyFull) {
+        MaterialTheme.colorScheme.error
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
+
+    var revealed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { revealed = true }
+
+    val hasSegments = segments.isNotEmpty() && totalBytes > 0L
+    val targetProgress = when {
+        !revealed -> 0f
+        hasSegments -> 1f
+        rawRatio > 0f -> rawRatio.coerceAtLeast(0.02f)
+        else -> 0f
+    }
+    val progressAnim = animateFloatAsState(
+        targetValue = targetProgress,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessLow,
+        ),
+        label = "storageUsageProgress",
+    )
+
+    val segmentFractions = remember(segments, totalBytes) {
+        if (totalBytes <= 0L || segments.isEmpty()) {
+            emptyList()
+        } else {
+            val totalF = totalBytes.toFloat()
+            segments.map { seg ->
+                (seg.bytes.toFloat() / totalF).coerceIn(0f, 1f) to seg.color
+            }
+        }
+    }
+
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(14.dp)
+            .clip(CircleShape),
+    ) {
+        drawRect(color = trackColor)
+        val progress = progressAnim.value
+        val w = size.width
+        val h = size.height
+        if (progress <= 0f || w <= 0f || h <= 0f) return@Canvas
+
+        if (segmentFractions.isNotEmpty()) {
+            val gapPx = 2.dp.toPx()
+            val cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+            val minSegPx = (w * 0.015f).coerceAtLeast(2.dp.toPx())
+            var x = 0f
+            for (i in segmentFractions.indices) {
+                val (frac, color) = segmentFractions[i]
+                val rawSegW = (w * frac).coerceAtLeast(minSegPx) * progress
+                val clampedW = rawSegW.coerceAtMost((w - x).coerceAtLeast(0f))
+                if (clampedW > 0.5f) {
+                    drawRoundRect(
+                        color = color,
+                        topLeft = Offset(x, 0f),
+                        size = Size(clampedW, h),
+                        cornerRadius = cornerRadius,
+                    )
+                    x += clampedW + gapPx
+                    if (x >= w) break
+                }
+            }
+        } else {
+            val barW = (w * progress).coerceIn(0f, w)
+            if (barW > 0.5f) {
+                drawRoundRect(
+                    color = fallbackBarColor,
+                    topLeft = Offset.Zero,
+                    size = Size(barW, h),
+                    cornerRadius = CornerRadius(h / 2f, h / 2f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun StorageHeroCard(
     volume: StorageVolumeItem,
     breakdown: StorageBreakdown?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val dark = isSystemInDarkTheme()
+    val dark = LocalAviumDarkTheme.current
+    val context = LocalContext.current
     val rawRatio = if (volume.totalBytes > 0L) {
         (volume.usedBytes.toFloat() / volume.totalBytes.toFloat()).coerceIn(0f, 1f)
     } else {
         0f
     }
-    val animatedRatio by animateFloatAsState(
-        targetValue = rawRatio,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessLow,
-        ),
-        label = "storageUsageRatio",
-    )
-    val usagePercent = (animatedRatio * 100f).roundToInt()
+    val usagePercent = (rawRatio * 100f).roundToInt()
     val isNearlyFull = rawRatio >= 0.90f
 
     val badgeContainer = when {
@@ -122,73 +219,75 @@ fun StorageHeroCard(
         else -> MaterialTheme.colorScheme.onSecondaryContainer
     }
 
-    val segments = buildList {
-        if (breakdown != null && volume.totalBytes > 0L) {
-            if (breakdown.imagesBytes > 0L) {
-                add(
-                    StorageSegment(
-                        label = stringResource(R.string.cat_images),
-                        bytes = breakdown.imagesBytes,
-                        color = if (dark) CategoryPalette.ImagesAccentDark else CategoryPalette.ImagesAccentLight,
+    val segments = remember(breakdown, volume.totalBytes, volume.usedBytes, dark) {
+        buildList {
+            if (breakdown != null && volume.totalBytes > 0L) {
+                if (breakdown.imagesBytes > 0L) {
+                    add(
+                        StorageSegment(
+                            label = context.getString(R.string.cat_images),
+                            bytes = breakdown.imagesBytes,
+                            color = if (dark) CategoryPalette.ImagesAccentDark else CategoryPalette.ImagesAccentLight,
+                        )
                     )
-                )
-            }
-            if (breakdown.videosBytes > 0L) {
-                add(
-                    StorageSegment(
-                        label = stringResource(R.string.cat_videos),
-                        bytes = breakdown.videosBytes,
-                        color = if (dark) CategoryPalette.VideosAccentDark else CategoryPalette.VideosAccentLight,
+                }
+                if (breakdown.videosBytes > 0L) {
+                    add(
+                        StorageSegment(
+                            label = context.getString(R.string.cat_videos),
+                            bytes = breakdown.videosBytes,
+                            color = if (dark) CategoryPalette.VideosAccentDark else CategoryPalette.VideosAccentLight,
+                        )
                     )
-                )
-            }
-            if (breakdown.audioBytes > 0L) {
-                add(
-                    StorageSegment(
-                        label = stringResource(R.string.cat_audio),
-                        bytes = breakdown.audioBytes,
-                        color = if (dark) CategoryPalette.AudioAccentDark else CategoryPalette.AudioAccentLight,
+                }
+                if (breakdown.audioBytes > 0L) {
+                    add(
+                        StorageSegment(
+                            label = context.getString(R.string.cat_audio),
+                            bytes = breakdown.audioBytes,
+                            color = if (dark) CategoryPalette.AudioAccentDark else CategoryPalette.AudioAccentLight,
+                        )
                     )
-                )
-            }
-            if (breakdown.docsBytes > 0L) {
-                add(
-                    StorageSegment(
-                        label = stringResource(R.string.cat_documents),
-                        bytes = breakdown.docsBytes,
-                        color = if (dark) CategoryPalette.DocsAccentDark else CategoryPalette.DocsAccentLight,
+                }
+                if (breakdown.docsBytes > 0L) {
+                    add(
+                        StorageSegment(
+                            label = context.getString(R.string.cat_documents),
+                            bytes = breakdown.docsBytes,
+                            color = if (dark) CategoryPalette.DocsAccentDark else CategoryPalette.DocsAccentLight,
+                        )
                     )
-                )
-            }
-            if (breakdown.apksBytes > 0L) {
-                add(
-                    StorageSegment(
-                        label = stringResource(R.string.cat_apks),
-                        bytes = breakdown.apksBytes,
-                        color = if (dark) CategoryPalette.ApksAccentDark else CategoryPalette.ApksAccentLight,
+                }
+                if (breakdown.apksBytes > 0L) {
+                    add(
+                        StorageSegment(
+                            label = context.getString(R.string.cat_apks),
+                            bytes = breakdown.apksBytes,
+                            color = if (dark) CategoryPalette.ApksAccentDark else CategoryPalette.ApksAccentLight,
+                        )
                     )
-                )
-            }
-            if (breakdown.archivesBytes > 0L) {
-                add(
-                    StorageSegment(
-                        label = stringResource(R.string.cat_archives),
-                        bytes = breakdown.archivesBytes,
-                        color = if (dark) CategoryPalette.ArchivesAccentDark else CategoryPalette.ArchivesAccentLight,
+                }
+                if (breakdown.archivesBytes > 0L) {
+                    add(
+                        StorageSegment(
+                            label = context.getString(R.string.cat_archives),
+                            bytes = breakdown.archivesBytes,
+                            color = if (dark) CategoryPalette.ArchivesAccentDark else CategoryPalette.ArchivesAccentLight,
+                        )
                     )
-                )
-            }
-            val knownSum = breakdown.imagesBytes + breakdown.videosBytes + breakdown.audioBytes +
-                breakdown.docsBytes + breakdown.apksBytes + breakdown.archivesBytes
-            val otherBytes = (volume.usedBytes - knownSum).coerceAtLeast(0L)
-            if (otherBytes > 0L) {
-                add(
-                    StorageSegment(
-                        label = "Other",
-                        bytes = otherBytes,
-                        color = if (dark) CategoryPalette.OtherAccentDark else CategoryPalette.OtherAccentLight,
+                }
+                val knownSum = breakdown.imagesBytes + breakdown.videosBytes + breakdown.audioBytes +
+                    breakdown.docsBytes + breakdown.apksBytes + breakdown.archivesBytes
+                val otherBytes = (volume.usedBytes - knownSum).coerceAtLeast(0L)
+                if (otherBytes > 0L) {
+                    add(
+                        StorageSegment(
+                            label = "Other",
+                            bytes = otherBytes,
+                            color = if (dark) CategoryPalette.OtherAccentDark else CategoryPalette.OtherAccentLight,
+                        )
                     )
-                )
+                }
             }
         }
     }
@@ -215,7 +314,7 @@ fun StorageHeroCard(
                 Box(
                     modifier = Modifier
                         .size(48.dp)
-                        .clip(RoundedCornerShape(16.dp))
+                        .clip(StorageBadgeIconShape)
                         .background(badgeContainer),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -295,62 +394,12 @@ fun StorageHeroCard(
 
             Spacer(Modifier.height(18.dp))
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(14.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-            ) {
-                if (segments.isNotEmpty() && volume.totalBytes > 0L) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .fillMaxHeight(),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        val totalF = volume.totalBytes.toFloat()
-                        var allocated = 0f
-                        segments.forEach { seg ->
-                            val targetFraction = (seg.bytes.toFloat() / totalF).coerceIn(0f, 1f)
-                            val animFrac by animateFloatAsState(
-                                targetValue = targetFraction,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                    stiffness = Spring.StiffnessLow,
-                                ),
-                                label = "seg_${seg.label}",
-                            )
-                            val weight = animFrac.coerceAtLeast(0.015f)
-                            allocated += targetFraction
-                            Box(
-                                modifier = Modifier
-                                    .weight(weight)
-                                    .fillMaxHeight()
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(seg.color),
-                            )
-                        }
-                        val freeWeight = (1f - allocated).coerceAtLeast(0f)
-                        if (freeWeight > 0.01f) {
-                            Spacer(modifier = Modifier.weight(freeWeight))
-                        }
-                    }
-                } else {
-                    val barColor = if (isNearlyFull) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.primary
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(animatedRatio.coerceAtLeast(0.02f))
-                            .fillMaxHeight()
-                            .clip(CircleShape)
-                            .background(barColor),
-                    )
-                }
-            }
+            StorageUsageProgressBar(
+                segments = segments,
+                totalBytes = volume.totalBytes,
+                rawRatio = rawRatio,
+                isNearlyFull = isNearlyFull,
+            )
 
             Spacer(Modifier.height(12.dp))
 
@@ -359,8 +408,8 @@ fun StorageHeroCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val usedStr = formatBytes(volume.usedBytes)
-                val totalStr = formatBytes(volume.totalBytes)
+                val usedStr = remember(volume.usedBytes) { formatBytes(volume.usedBytes) }
+                val totalStr = remember(volume.totalBytes) { formatBytes(volume.totalBytes) }
                 Text(
                     text = safeFormatString(
                         resId = R.string.storage_used_of,
@@ -372,7 +421,7 @@ fun StorageHeroCard(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
 
-                val freeStr = formatBytes(volume.freeBytes)
+                val freeStr = remember(volume.freeBytes) { formatBytes(volume.freeBytes) }
                 Text(
                     text = safeFormatString(
                         resId = R.string.storage_free,
@@ -443,7 +492,7 @@ fun CompactVolumeChip(
     Surface(
         onClick = onClick,
         modifier = modifier,
-        shape = RoundedCornerShape(18.dp),
+        shape = VolumeChipShape,
         color = containerColor,
         border = if (selected) {
             BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
@@ -470,7 +519,7 @@ fun CompactVolumeChip(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val freeStr = formatBytes(volume.freeBytes)
+                val freeStr = remember(volume.freeBytes) { formatBytes(volume.freeBytes) }
                 Text(
                     text = safeFormatString(
                         resId = R.string.storage_free,

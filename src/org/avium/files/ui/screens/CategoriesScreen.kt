@@ -129,7 +129,11 @@ fun CategoriesScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                items(CategoryChips, key = { it.name }) { category ->
+                items(
+                    items = CategoryChips,
+                    key = { it.name },
+                    contentType = { "category_chip" },
+                ) { category ->
                     val selected = !state.showingEmptyFolders && state.activeCategory == category
                     val label = if (category == FileCategory.LARGE_FILES) {
                         "${stringResource(categoryLabelRes(category))} > 50MB"
@@ -151,7 +155,7 @@ fun CategoriesScreen(
                     )
                 }
 
-                item(key = "EMPTY_FOLDERS") {
+                item(key = "EMPTY_FOLDERS", contentType = "category_chip") {
                     FilterChip(
                         selected = state.showingEmptyFolders,
                         onClick = onSelectEmptyFolders,
@@ -307,6 +311,7 @@ fun CategoriesScreen(
                                         itemsIndexed(
                                             items = items,
                                             key = { _, item -> item.path },
+                                            contentType = { _, item -> if (item.isDirectory) "dir_row" else "file_row" },
                                         ) { index, item ->
                                             val isSelected = item.path in state.selectedPaths
                                             FileListRow(
@@ -344,6 +349,7 @@ fun CategoriesScreen(
                                         items(
                                             items = items,
                                             key = { it.path },
+                                            contentType = { item -> if (item.isDirectory) "dir_grid" else "file_grid" },
                                         ) { item ->
                                             val isSelected = item.path in state.selectedPaths
                                             FileGridCard(

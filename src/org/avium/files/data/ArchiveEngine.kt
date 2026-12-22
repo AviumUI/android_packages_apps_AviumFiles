@@ -28,9 +28,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.ArrayDeque
-import java.util.GregorianCalendar
 import java.util.Locale
-import java.util.TimeZone
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -67,6 +65,7 @@ object ArchiveEngine {
     private const val IO_BUFFER_SIZE = 64 * 1024
     private const val ISO_SECTOR_SIZE = 2048
     private const val MAX_MANIFEST_BYTES = 128L * 1024L * 1024L
+    private const val PROGRESS_THROTTLE_MS = 80L
 
     fun detectArchiveFormat(path: String): ArchiveFormat {
         val file = File(path)
@@ -265,21 +264,22 @@ object ArchiveEngine {
             if (!dest.exists() && !dest.mkdirs()) {
                 throw IllegalStateException("Cannot create destination folder: $destDir")
             }
+            val throttledProgress = throttleProgress(onProgress)
             val format = detectArchiveFormat(archivePath)
             if (format == ArchiveFormat.UNKNOWN) {
                 if (NativeArchiveBridge.available) {
-                    return@runCatching extractWithNative7z(file, dest, singleEntryName, onProgress)
+                    return@runCatching extractWithNative7z(file, dest, singleEntryName, throttledProgress)
                 }
                 throw IllegalArgumentException("Unsupported or unrecognized archive format")
             }
             when (format) {
-                ArchiveFormat.ZIP -> extractZipInternal(file, dest, singleEntryName, onProgress)
+                ArchiveFormat.ZIP -> extractZipInternal(file, dest, singleEntryName, throttledProgress)
                 ArchiveFormat.SEVEN_Z -> {
-                    val attempt = runCatching { extractSevenZInternal(file, dest, singleEntryName, onProgress) }
+                    val attempt = runCatching { extractSevenZInternal(file, dest, singleEntryName, throttledProgress) }
                     if (attempt.isSuccess) {
                         attempt.getOrThrow()
                     } else if (NativeArchiveBridge.available) {
-                        extractWithNative7z(file, dest, singleEntryName, onProgress)
+                        extractWithNative7z(file, dest, singleEntryName, throttledProgress)
                     } else {
                         throw attempt.exceptionOrNull()!!
                     }
@@ -290,20 +290,20 @@ object ArchiveEngine {
                 ArchiveFormat.TAR_XZ,
                 ArchiveFormat.TAR_LZMA,
                 ArchiveFormat.TAR_LZ4,
-                ArchiveFormat.TAR_ZST -> extractTarInternal(file, format, dest, singleEntryName, onProgress)
+                ArchiveFormat.TAR_ZST -> extractTarInternal(file, format, dest, singleEntryName, throttledProgress)
                 ArchiveFormat.GZIP,
                 ArchiveFormat.BZIP2,
                 ArchiveFormat.XZ,
                 ArchiveFormat.LZMA,
                 ArchiveFormat.LZ4,
-                ArchiveFormat.ZSTD -> extractSingleStreamInternal(file, format, dest, onProgress)
-                ArchiveFormat.CPIO -> extractCpioInternal(file, dest, singleEntryName, onProgress)
+                ArchiveFormat.ZSTD -> extractSingleStreamInternal(file, format, dest, throttledProgress)
+                ArchiveFormat.CPIO -> extractCpioInternal(file, dest, singleEntryName, throttledProgress)
                 ArchiveFormat.ISO -> {
-                    val attempt = runCatching { extractIsoInternal(file, dest, singleEntryName, onProgress) }
+                    val attempt = runCatching { extractIsoInternal(file, dest, singleEntryName, throttledProgress) }
                     if (attempt.isSuccess && attempt.getOrThrow() > 0) {
                         attempt.getOrThrow()
                     } else if (NativeArchiveBridge.available) {
-                        extractWithNative7z(file, dest, singleEntryName, onProgress)
+                        extractWithNative7z(file, dest, singleEntryName, throttledProgress)
                     } else {
                         attempt.getOrThrow()
                     }
@@ -314,14 +314,14 @@ object ArchiveEngine {
                     if (!NativeArchiveBridge.available) {
                         throw UnsupportedOperationException("Native archive library unavailable for ${format.displayName}")
                     }
-                    extractWithNative7z(file, dest, singleEntryName, onProgress)
+                    extractWithNative7z(file, dest, singleEntryName, throttledProgress)
                 }
-                ArchiveFormat.PAYLOAD_BIN -> extractPayloadBinInternal(file, dest, singleEntryName, onProgress)
+                ArchiveFormat.PAYLOAD_BIN -> extractPayloadBinInternal(file, dest, singleEntryName, throttledProgress)
                 ArchiveFormat.WIM -> {
                     if (NativeArchiveBridge.available) {
-                        extractWithNative7z(file, dest, singleEntryName, onProgress)
+                        extractWithNative7z(file, dest, singleEntryName, throttledProgress)
                     } else {
-                        extractWimInternal(file, dest, singleEntryName, onProgress)
+                        extractWimInternal(file, dest, singleEntryName, throttledProgress)
                     }
                 }
                 ArchiveFormat.UNKNOWN -> throw IllegalArgumentException("Unsupported archive format")
@@ -375,12 +375,13 @@ object ArchiveEngine {
             outputFile.parentFile?.mkdirs()
             val total = workItems.size.coerceAtLeast(1)
             val buffer = ByteArray(IO_BUFFER_SIZE)
+            val throttledProgress = throttleOperationProgress(onProgress)
 
             ZipOutputStream(BufferedOutputStream(FileOutputStream(outputFile))).use { zos ->
                 for ((index, pair) in workItems.withIndex()) {
                     coroutineContext.ensureActive()
                     val (file, entryName) = pair
-                    onProgress(
+                    throttledProgress(
                         OperationProgress(
                             label = "compress",
                             current = index,
@@ -430,6 +431,7 @@ object ArchiveEngine {
             outputFile.parentFile?.mkdirs()
             val total = workItems.size.coerceAtLeast(1)
             val buffer = ByteArray(IO_BUFFER_SIZE)
+            val throttledProgress = throttleProgress(onProgress)
 
             FileOutputStream(outputFile).use { fos ->
                 BufferedOutputStream(fos).use { bos ->
@@ -441,7 +443,7 @@ object ArchiveEngine {
                             for ((index, pair) in workItems.withIndex()) {
                                 coroutineContext.ensureActive()
                                 val (file, entryName) = pair
-                                onProgress(index, total, file.name)
+                                throttledProgress(index, total, file.name)
                                 val tarName = if (file.isDirectory && !entryName.endsWith("/")) {
                                     "$entryName/"
                                 } else {
@@ -501,6 +503,7 @@ object ArchiveEngine {
         onProgress: (Int, Int, String) -> Unit,
     ): Int {
         val buffer = ByteArray(IO_BUFFER_SIZE)
+        val destCanonical = destDir.canonicalPath
         var extracted = 0
         ZipFile(file).use { zip ->
             val targetEntries = ArrayList<ZipEntry>()
@@ -514,7 +517,7 @@ object ArchiveEngine {
             val total = targetEntries.size.coerceAtLeast(1)
             for ((index, entry) in targetEntries.withIndex()) {
                 coroutineContext.ensureActive()
-                val outFile = guardDestFile(destDir, entry.name)
+                val outFile = guardDestFile(destDir, entry.name, destCanonical)
                 onProgress(index, total, entry.name.substringAfterLast('/'))
                 if (entry.isDirectory) {
                     outFile.mkdirs()
@@ -567,6 +570,7 @@ object ArchiveEngine {
         onProgress: (Int, Int, String) -> Unit,
     ): Int {
         val buffer = ByteArray(IO_BUFFER_SIZE)
+        val destCanonical = destDir.canonicalPath
         var extracted = 0
         SevenZFile(file).use { sz ->
             val total = sz.entries.count { entry ->
@@ -580,7 +584,7 @@ object ArchiveEngine {
                 val entry = sz.nextEntry ?: break
                 val name = entry.name ?: continue
                 if (!matchesSingleTarget(name, singleEntryName)) continue
-                val outFile = guardDestFile(destDir, name)
+                val outFile = guardDestFile(destDir, name, destCanonical)
                 onProgress(index, total, name.substringAfterLast('/'))
                 if (entry.isDirectory) {
                     outFile.mkdirs()
@@ -644,6 +648,7 @@ object ArchiveEngine {
         onProgress: (Int, Int, String) -> Unit,
     ): Int {
         val buffer = ByteArray(IO_BUFFER_SIZE)
+        val destCanonical = destDir.canonicalPath
         var extracted = 0
         openDecompressedStream(file, format) { stream ->
             TarArchiveInputStream(stream).use { tis ->
@@ -651,7 +656,7 @@ object ArchiveEngine {
                     coroutineContext.ensureActive()
                     val entry = tis.nextTarEntry ?: break
                     if (!matchesSingleTarget(entry.name, singleEntryName)) continue
-                    val outFile = guardDestFile(destDir, entry.name)
+                    val outFile = guardDestFile(destDir, entry.name, destCanonical)
                     onProgress(extracted, 0, entry.name.substringAfterLast('/'))
                     if (entry.isDirectory) {
                         outFile.mkdirs()
@@ -772,6 +777,7 @@ object ArchiveEngine {
         onProgress: (Int, Int, String) -> Unit,
     ): Int {
         val buffer = ByteArray(IO_BUFFER_SIZE)
+        val destCanonical = destDir.canonicalPath
         var extracted = 0
         BufferedInputStream(FileInputStream(file)).use { bis ->
             CpioArchiveInputStream(bis).use { cis ->
@@ -779,7 +785,7 @@ object ArchiveEngine {
                     coroutineContext.ensureActive()
                     val entry = cis.nextCPIOEntry ?: break
                     if (!matchesSingleTarget(entry.name, singleEntryName)) continue
-                    val outFile = guardDestFile(destDir, entry.name)
+                    val outFile = guardDestFile(destDir, entry.name, destCanonical)
                     onProgress(extracted, 0, entry.name.substringAfterLast('/'))
                     if (entry.isDirectory) {
                         outFile.mkdirs()
@@ -936,17 +942,32 @@ object ArchiveEngine {
     }
 
     private fun parseIsoRecordingDate(buf: ByteArray, offset: Int): Long {
-        return runCatching {
-            val year = 1900 + (buf[offset].toInt() and 0xFF)
-            val month = (buf[offset + 1].toInt() and 0xFF).coerceIn(1, 12) - 1
-            val day = (buf[offset + 2].toInt() and 0xFF).coerceIn(1, 31)
-            val hour = (buf[offset + 3].toInt() and 0xFF).coerceIn(0, 23)
-            val minute = (buf[offset + 4].toInt() and 0xFF).coerceIn(0, 59)
-            val second = (buf[offset + 5].toInt() and 0xFF).coerceIn(0, 59)
-            val cal = GregorianCalendar(TimeZone.getTimeZone("UTC"))
-            cal.set(year, month, day, hour, minute, second)
-            cal.timeInMillis
-        }.getOrDefault(0L)
+        val year = 1900 + (buf[offset].toInt() and 0xFF)
+        val month = (buf[offset + 1].toInt() and 0xFF).coerceIn(1, 12)
+        val day = (buf[offset + 2].toInt() and 0xFF).coerceIn(1, 31)
+        val hour = (buf[offset + 3].toInt() and 0xFF).coerceIn(0, 23)
+        val minute = (buf[offset + 4].toInt() and 0xFF).coerceIn(0, 59)
+        val second = (buf[offset + 5].toInt() and 0xFF).coerceIn(0, 59)
+        return utcEpochMillis(year, month, day, hour, minute, second)
+    }
+
+    private fun utcEpochMillis(
+        year: Int,
+        month: Int,
+        day: Int,
+        hour: Int,
+        minute: Int,
+        second: Int,
+    ): Long {
+        val y = if (month <= 2) year - 1 else year
+        val era = if (y >= 0) y / 400 else (y - 399) / 400
+        val yoe = y - era * 400
+        val mAdj = if (month > 2) month - 3 else month + 9
+        val doy = (153 * mAdj + 2) / 5 + day - 1
+        val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        val daysSinceEpoch = era.toLong() * 146097L + doe.toLong() - 719468L
+        val totalSeconds = daysSinceEpoch * 86400L + hour * 3600L + minute * 60L + second
+        return totalSeconds * 1000L
     }
 
     private suspend fun listIsoInternal(file: File): List<ZipEntryItem> {
@@ -973,13 +994,14 @@ object ArchiveEngine {
         onProgress: (Int, Int, String) -> Unit,
     ): Int {
         val buffer = ByteArray(IO_BUFFER_SIZE)
+        val destCanonical = destDir.canonicalPath
         var extracted = 0
         RandomAccessFile(file, "r").use { raf ->
             val targets = parseIsoTree(raf).filter { matchesSingleTarget(it.path, singleEntryName) }
             val total = targets.size.coerceAtLeast(1)
             for ((index, entry) in targets.withIndex()) {
                 coroutineContext.ensureActive()
-                val outFile = guardDestFile(destDir, entry.path)
+                val outFile = guardDestFile(destDir, entry.path, destCanonical)
                 onProgress(index, total, entry.path.trimEnd('/').substringAfterLast('/'))
                 if (entry.isDirectory) {
                     outFile.mkdirs()
@@ -1231,6 +1253,7 @@ object ArchiveEngine {
         onProgress: (Int, Int, String) -> Unit,
     ): Int {
         var extracted = 0
+        val destCanonical = destDir.canonicalPath
         RandomAccessFile(file, "r").use { raf ->
             val manifest = parsePayloadManifest(raf)
             val targets = manifest.partitions.filter { part ->
@@ -1243,7 +1266,7 @@ object ArchiveEngine {
             for ((index, part) in targets.withIndex()) {
                 coroutineContext.ensureActive()
                 val imgName = "${part.name}.img"
-                val outFile = guardDestFile(destDir, imgName)
+                val outFile = guardDestFile(destDir, imgName, destCanonical)
                 outFile.parentFile?.mkdirs()
                 onProgress(index, total, imgName)
 
@@ -1595,6 +1618,7 @@ object ArchiveEngine {
         singleEntryName: String?,
         onProgress: (Int, Int, String) -> Unit,
     ): Int {
+        val destCanonical = destDir.canonicalPath
         RandomAccessFile(file, "r").use { raf ->
             val info = parseWimInfo(raf)
             var extracted = 0
@@ -1603,7 +1627,7 @@ object ArchiveEngine {
 
             if (singleEntryName == null || singleEntryName == "[WIM_INFO].xml") {
                 onProgress(0, 1, "[WIM_INFO].xml")
-                val xmlOut = guardDestFile(destDir, "[WIM_INFO].xml")
+                val xmlOut = guardDestFile(destDir, "[WIM_INFO].xml", destCanonical)
                 xmlOut.parentFile?.mkdirs()
                 FileOutputStream(xmlOut).use { it.write(info.xmlBytesUtf8) }
                 extracted++
@@ -1632,7 +1656,7 @@ object ArchiveEngine {
                     }
                     continue
                 }
-                val outFile = guardDestFile(destDir, entry.displayName)
+                val outFile = guardDestFile(destDir, entry.displayName, destCanonical)
                 outFile.parentFile?.mkdirs()
                 onProgress(index, total, entry.displayName.substringAfterLast('/'))
                 raf.seek(entry.hdr.offset)
@@ -1808,17 +1832,47 @@ object ArchiveEngine {
         }
     }
 
-    private fun guardDestFile(destDir: File, entryName: String): File {
+    private fun throttleProgress(
+        onProgress: (Int, Int, String) -> Unit,
+    ): (Int, Int, String) -> Unit {
+        var lastEmitMs = 0L
+        return { current, total, name ->
+            val now = System.currentTimeMillis()
+            val isFinal = total > 0 && current >= total
+            if (isFinal || lastEmitMs == 0L || now - lastEmitMs >= PROGRESS_THROTTLE_MS) {
+                lastEmitMs = now
+                onProgress(current, total, name)
+            }
+        }
+    }
+
+    private fun throttleOperationProgress(
+        onProgress: (OperationProgress) -> Unit,
+    ): (OperationProgress) -> Unit {
+        var lastEmitMs = 0L
+        return { progress ->
+            val now = System.currentTimeMillis()
+            val isFinal = progress.total > 0 && progress.current >= progress.total
+            if (isFinal || lastEmitMs == 0L || now - lastEmitMs >= PROGRESS_THROTTLE_MS) {
+                lastEmitMs = now
+                onProgress(progress)
+            }
+        }
+    }
+
+    private fun guardDestFile(
+        destDir: File,
+        entryName: String,
+        destCanonical: String = destDir.canonicalPath,
+    ): File {
         val cleaned = entryName.replace('\\', '/').trimStart('/')
         if (cleaned.isEmpty()) {
             throw SecurityException("Empty archive entry path")
         }
-        val destCanonical = destDir.canonicalPath
         val outFile = File(destDir, cleaned)
         val outCanonical = outFile.canonicalPath
-        if (outCanonical != destCanonical &&
-            !outCanonical.startsWith(destCanonical + File.separator)
-        ) {
+        val prefix = if (destCanonical.endsWith(File.separator)) destCanonical else destCanonical + File.separator
+        if (outCanonical != destCanonical && !outCanonical.startsWith(prefix)) {
             throw SecurityException("Blocked unsafe archive entry path: $entryName")
         }
         return outFile

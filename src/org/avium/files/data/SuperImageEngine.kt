@@ -335,6 +335,7 @@ object SuperImageEngine {
     private const val F2FS_SUPER_MAGIC = 0xF2F52010.toInt()
     private const val EXT_SUPER_MAGIC = 0xEF53
     private const val SQUASHFS_MAGIC = 0x73717368 // "hsqs" LE
+    private const val PROGRESS_THROTTLE_MS = 100L
 
     fun isSuperImageFile(path: String): Boolean {
         val f = File(path)
@@ -391,21 +392,36 @@ object SuperImageEngine {
             }
             val tmpFile = File(context.cacheDir, "live_super_meta.bin")
             val qTmp = PrivilegedBackend.shellQuote(tmpFile.absolutePath)
-            val ddRes = backend.runRoot(
-                "if [ ! -e $LIVE_SUPER_BLOCK_DEV ]; then echo 'NO_SUPER'; exit 2; fi; " +
-                    "dd if=$LIVE_SUPER_BLOCK_DEV of=$qTmp bs=4096 count=512 status=none && chmod 644 $qTmp",
-                timeoutSec = 20L,
-            )
+            val metaScript = """
+                if [ ! -e $LIVE_SUPER_BLOCK_DEV ]; then echo 'NO_SUPER'; exit 2; fi
+                dd if=$LIVE_SUPER_BLOCK_DEV of=$qTmp bs=4096 count=512 status=none && chmod 644 $qTmp || exit 3
+                real=$(readlink -f $LIVE_SUPER_BLOCK_DEV 2>/dev/null || echo $LIVE_SUPER_BLOCK_DEV)
+                base="${'$'}{real##*/}"
+                if [ -r "/sys/class/block/${'$'}base/size" ] && read sec < "/sys/class/block/${'$'}base/size" 2>/dev/null; then
+                  printf 'SZ_SEC:%s\n' "${'$'}sec"
+                else
+                  printf 'SZ_BYTES:%s\n' "$(blockdev --getsize64 "${'$'}real" 2>/dev/null || echo 0)"
+                fi
+            """.trimIndent()
+            val ddRes = backend.runRoot(metaScript, timeoutSec = 20L)
             if (!ddRes.isSuccess) {
                 throw IllegalStateException(
                     if (ddRes.stdout.contains("NO_SUPER")) "This device does not have a /dev/block/by-name/super partition"
                     else "Failed to read live super metadata: ${ddRes.combinedOutput}",
                 )
             }
-            val superSize = backend.runRoot(
-                "real=$(readlink -f $LIVE_SUPER_BLOCK_DEV 2>/dev/null || echo $LIVE_SUPER_BLOCK_DEV); blockdev --getsize64 \"${'$'}real\" 2>/dev/null || echo 0",
-                timeoutSec = 10L,
-            ).stdout.trim().toLongOrNull() ?: 0L
+            var superSize = 0L
+            for (line in ddRes.stdout.lineSequence()) {
+                when {
+                    line.startsWith("SZ_SEC:") -> {
+                        val sec = line.removePrefix("SZ_SEC:").trim().toLongOrNull() ?: 0L
+                        superSize = sec * LP_SECTOR_SIZE
+                    }
+                    line.startsWith("SZ_BYTES:") -> {
+                        superSize = line.removePrefix("SZ_BYTES:").trim().toLongOrNull() ?: 0L
+                    }
+                }
+            }
 
             try {
                 val parsed = RandomAccessFile(tmpFile, "r").use { raf ->
@@ -419,13 +435,13 @@ object SuperImageEngine {
                         probeFsFromSource = false,
                     )
                 }
-                // Probe FS type for live partitions via /dev/block/mapper/<name> or dd
+                // Batch-probe FS type across ALL live partitions in 1 single root shell script
+                val fsMap = probeLivePartitionsFsBatch(parsed.partitions, backend)
                 val probedPartitions = parsed.partitions.map { part ->
                     if (part.extents.isEmpty() || part.sizeBytes == 0L) {
                         part.copy(detectedFs = "EMPTY")
                     } else {
-                        val fs = probeLivePartitionFs(part, backend)
-                        part.copy(detectedFs = fs)
+                        part.copy(detectedFs = fsMap[part.name] ?: "RAW")
                     }
                 }
                 parsed.copy(
@@ -438,30 +454,107 @@ object SuperImageEngine {
         }
     }
 
-    private suspend fun probeLivePartitionFs(part: LpPartitionInfo, backend: PrivilegedBackend): String {
-        val mapperDev = "/dev/block/mapper/${part.name}"
-        val qMapper = PrivilegedBackend.shellQuote(mapperDev)
-        val blkidRes = backend.runRoot(
-            "if [ -e $qMapper ]; then blkid -s TYPE -o value $qMapper 2>/dev/null || true; fi",
-            timeoutSec = 5L,
-        )
-        val detected = blkidRes.stdout.trim().uppercase(Locale.ROOT)
-        if (detected.isNotBlank()) return detected
+    private suspend fun probeLivePartitionsFsBatch(
+        partitions: List<LpPartitionInfo>,
+        backend: PrivilegedBackend,
+    ): Map<String, String> {
+        val nonEmpty = partitions.filter { it.sizeBytes > 0L && it.extents.isNotEmpty() }
+        if (nonEmpty.isEmpty()) return emptyMap()
 
-        val firstLinear = part.extents.firstOrNull { it.isLinear } ?: return "EMPTY"
-        val offsetBytes = firstLinear.targetData * LP_SECTOR_SIZE
-        val hexRes = backend.runRoot(
-            "dd if=$LIVE_SUPER_BLOCK_DEV bs=4096 skip=${offsetBytes / 4096L} count=1 status=none 2>/dev/null | od -An -tx1 -v | tr -d ' \\n'",
-            timeoutSec = 5L,
-        )
-        val hex = hexRes.stdout.trim()
-        if (hex.length >= 8192) {
-            val bytes = ByteArray(4096) { i ->
-                hex.substring(i * 2, i * 2 + 2).toIntOrNull(16)?.toByte() ?: 0
+        val result = HashMap<String, String>(nonEmpty.size)
+        val probeTargets = ArrayList<Pair<LpPartitionInfo, LpExtentInfo>>(nonEmpty.size)
+        for (part in nonEmpty) {
+            val firstLinear = part.extents.firstOrNull { it.isLinear }
+            if (firstLinear == null) {
+                result[part.name] = "EMPTY"
+            } else {
+                probeTargets.add(part to firstLinear)
             }
-            return detectFsFromHeader(bytes)
         }
-        return "RAW"
+        if (probeTargets.isEmpty()) return result
+
+        val script = buildString {
+            append("blkid_typed=\"|\"\n")
+            append("set --\n")
+            for ((part, _) in probeTargets) {
+                val qMapper = PrivilegedBackend.shellQuote("/dev/block/mapper/${part.name}")
+                append("[ -e ").append(qMapper).append(" ] && set -- \"\$@\" ").append(qMapper).append('\n')
+            }
+            append("if [ \"\$#\" -gt 0 ]; then\n")
+            append("  blkid_out=\$(blkid \"\$@\" 2>/dev/null || true)\n")
+            append("  OLD_IFS=\"\$IFS\"\n")
+            append("  IFS='\n'\n")
+            append("  for l in \$blkid_out; do\n")
+            append("    [ -n \"\$l\" ] || continue\n")
+            append("    printf 'B|%s\\n' \"\$l\"\n")
+            append("    case \"\$l\" in\n")
+            append("      *\"TYPE=\"*)\n")
+            append("        dev=\"\${l%%:*}\"\n")
+            append("        blkid_typed=\"\${blkid_typed}\${dev##*/}|\"\n")
+            append("        ;;\n")
+            append("    esac\n")
+            append("  done\n")
+            append("  IFS=\"\$OLD_IFS\"\n")
+            append("fi\n")
+            append("probe_hdr() {\n")
+            append("  name=\"\$1\"; bs=\"\$2\"; sk=\"\$3\"; cnt=\"\$4\"\n")
+            append("  case \"\$blkid_typed\" in\n")
+            append("    *\"|\${name}|\"*) return ;;\n")
+            append("  esac\n")
+            append("  hex=\$(dd if=").append(LIVE_SUPER_BLOCK_DEV)
+                .append(" bs=\"\$bs\" skip=\"\$sk\" count=\"\$cnt\" status=none 2>/dev/null | od -An -tx1 -v | tr -d ' \\n')\n")
+            append("  printf 'H|%s|%s\\n' \"\$name\" \"\$hex\"\n")
+            append("}\n")
+            for ((part, firstLinear) in probeTargets) {
+                val offsetBytes = firstLinear.targetData * LP_SECTOR_SIZE
+                val qName = PrivilegedBackend.shellQuote(part.name)
+                if (offsetBytes % 4096L == 0L) {
+                    append("probe_hdr ").append(qName).append(" 4096 ").append(offsetBytes / 4096L).append(" 1\n")
+                } else {
+                    append("probe_hdr ").append(qName).append(" 512 ").append(firstLinear.targetData).append(" 8\n")
+                }
+            }
+            append("true\n")
+        }
+
+        val res = backend.runRoot(script, timeoutSec = 20L)
+        val typeRegex = Regex("""TYPE="([^"]+)"""")
+        val headerBuf = ByteArray(4096)
+
+        for (line in res.stdout.lineSequence()) {
+            when {
+                line.startsWith("B|") -> {
+                    val body = line.substring(2)
+                    val colonIdx = body.indexOf(':')
+                    if (colonIdx <= 0) continue
+                    val devPath = body.substring(0, colonIdx).trim()
+                    val name = devPath.substringAfterLast('/')
+                    val typeMatch = typeRegex.find(body)
+                    val fs = typeMatch?.groupValues?.getOrNull(1)?.trim()?.uppercase(Locale.ROOT)
+                    if (!fs.isNullOrBlank()) {
+                        result[name] = fs
+                    }
+                }
+                line.startsWith("H|") -> {
+                    val parts = line.split('|', limit = 3)
+                    if (parts.size < 3) continue
+                    val name = parts[1]
+                    if (result.containsKey(name)) continue
+                    val hex = parts[2].trim()
+                    if (hex.length >= 8192) {
+                        for (i in 0 until 4096) {
+                            val hi = Character.digit(hex[i * 2], 16)
+                            val lo = Character.digit(hex[i * 2 + 1], 16)
+                            headerBuf[i] = if (hi >= 0 && lo >= 0) ((hi shl 4) or lo).toByte() else 0
+                        }
+                        result[name] = detectFsFromHeader(headerBuf)
+                    } else {
+                        result[name] = "RAW"
+                    }
+                }
+            }
+        }
+        return result
     }
 
     private fun parseLpMetadata(
@@ -695,6 +788,15 @@ object SuperImageEngine {
                 val buf = ByteArray(1024 * 1024)
                 val zeroBuf = ByteArray(1024 * 1024)
                 var written = 0L
+                var lastProgressMs = 0L
+
+                fun emitProgress(cur: Long, force: Boolean = false) {
+                    val now = System.currentTimeMillis()
+                    if (force || lastProgressMs == 0L || now - lastProgressMs >= PROGRESS_THROTTLE_MS) {
+                        lastProgressMs = now
+                        onProgress(cur, total)
+                    }
+                }
 
                 FileOutputStream(destFile).use { out ->
                     for (ext in partition.extents) {
@@ -707,7 +809,7 @@ object SuperImageEngine {
                                 out.write(zeroBuf, 0, chunk)
                                 written += chunk
                                 rem -= chunk
-                                onProgress(written, total)
+                                emitProgress(written)
                             }
                         } else {
                             var srcOff = ext.targetData * LP_SECTOR_SIZE
@@ -722,13 +824,13 @@ object SuperImageEngine {
                                 srcOff += chunk
                                 written += chunk
                                 rem -= chunk
-                                onProgress(written, total)
+                                emitProgress(written)
                             }
                         }
                     }
                     out.flush()
                 }
-                onProgress(total, total)
+                emitProgress(total, force = true)
                 destFile
             }
         }
@@ -746,10 +848,17 @@ object SuperImageEngine {
         val qMapper = PrivilegedBackend.shellQuote(mapperDev)
 
         val progressJob = launch(Dispatchers.IO) {
+            var lastReported = -1L
+            var lastEmitMs = 0L
             while (isActive) {
                 val cur = runCatching { destFile.length() }.getOrDefault(0L)
-                onProgress(cur, total)
-                delay(300L)
+                val now = System.currentTimeMillis()
+                if (cur != lastReported && (lastEmitMs == 0L || now - lastEmitMs >= PROGRESS_THROTTLE_MS)) {
+                    lastReported = cur
+                    lastEmitMs = now
+                    onProgress(cur, total)
+                }
+                delay(200L)
             }
         }
         try {

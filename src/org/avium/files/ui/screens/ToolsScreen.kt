@@ -149,7 +149,7 @@ fun ToolsScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             // 1. Privileged Environment Status Header
-            item(key = "status_header") {
+            item(key = "status_header", contentType = "status_header") {
                 PrivilegedStatusCard(
                     caps = caps,
                     onRedetect = onRedetectCapabilities,
@@ -159,7 +159,7 @@ fun ToolsScreen(
             }
 
             // 2. External Storage Disks, Partitions & Multi-FS Check/Repair
-            item(key = "external_disks_section") {
+            item(key = "external_disks_section", contentType = "section_header") {
                 ToolsSectionHeader(
                     title = stringResource(R.string.tools_external_disks_title),
                     subtitle = stringResource(R.string.tools_external_disks_subtitle),
@@ -168,11 +168,15 @@ fun ToolsScreen(
             }
 
             if (state.externalDisks.isEmpty()) {
-                item(key = "external_disks_empty") {
+                item(key = "external_disks_empty", contentType = "empty_card") {
                     ToolsEmptyCard(text = stringResource(R.string.tools_no_external_disks))
                 }
             } else {
-                items(state.externalDisks, key = { "disk_${it.id}" }) { disk ->
+                items(
+                    items = state.externalDisks,
+                    key = { "disk_${it.id}" },
+                    contentType = { "external_disk_card" },
+                ) { disk ->
                     ExternalDiskCard(
                         disk = disk,
                         hasRoot = caps.hasRoot,
@@ -210,7 +214,7 @@ fun ToolsScreen(
 
             // Multi-Filesystem Check & Repair Card
             if (caps.canRepairFilesystems) {
-                item(key = "fs_repair_card") {
+                item(key = "fs_repair_card", contentType = "fs_repair_card") {
                     FsRepairSummaryCard(
                         lastResult = state.lastFsRepairResult,
                         isBusy = state.isFsRepairRunning,
@@ -225,7 +229,7 @@ fun ToolsScreen(
             }
 
             // 3. Mounted Images & super.img Quick Tools
-            item(key = "images_section") {
+            item(key = "images_section", contentType = "section_header") {
                 ToolsSectionHeader(
                     title = stringResource(R.string.tools_images_title),
                     subtitle = stringResource(R.string.tools_images_subtitle),
@@ -233,7 +237,7 @@ fun ToolsScreen(
                 )
             }
 
-            item(key = "images_actions") {
+            item(key = "images_actions", contentType = "images_actions") {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(22.dp),
@@ -300,7 +304,7 @@ fun ToolsScreen(
 
             // 4. DSU Partition Manager
             if (caps.canManageDsu) {
-                item(key = "dsu_section") {
+                item(key = "dsu_section", contentType = "section_header") {
                     ToolsSectionHeader(
                         title = stringResource(R.string.tools_dsu_title),
                         subtitle = stringResource(R.string.tools_dsu_subtitle),
@@ -309,11 +313,15 @@ fun ToolsScreen(
                 }
 
                 if (state.dsuSlots.isEmpty()) {
-                    item(key = "dsu_empty") {
+                    item(key = "dsu_empty", contentType = "empty_card") {
                         ToolsEmptyCard(text = stringResource(R.string.tools_no_dsu_slots))
                     }
                 } else {
-                    items(state.dsuSlots, key = { "dsu_${it.slot}" }) { slot ->
+                    items(
+                        items = state.dsuSlots,
+                        key = { "dsu_${it.slot}" },
+                        contentType = { "dsu_slot_card" },
+                    ) { slot ->
                         DsuSlotCard(
                             slot = slot,
                             onMap = { p -> onMapDsuPartition(slot.slot, p.name, false, true) },
@@ -332,7 +340,7 @@ fun ToolsScreen(
 
             // 5. Partition Dumper
             if (caps.canDumpPartitions) {
-                item(key = "dumper_section") {
+                item(key = "dumper_section", contentType = "section_header_action") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -353,7 +361,7 @@ fun ToolsScreen(
                     }
                 }
 
-                item(key = "dumper_controls") {
+                item(key = "dumper_controls", contentType = "dumper_controls") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = partitionSearch,
@@ -391,11 +399,15 @@ fun ToolsScreen(
                 }
 
                 if (filteredPartitions.isEmpty()) {
-                    item(key = "dumper_empty") {
+                    item(key = "dumper_empty", contentType = "empty_card") {
                         ToolsEmptyCard(text = stringResource(R.string.tools_dumper_empty))
                     }
                 } else {
-                    items(filteredPartitions.take(120), key = { "part_${it.devPath}" }) { part ->
+                    items(
+                        items = filteredPartitions,
+                        key = { "part_${it.devPath}" },
+                        contentType = { "partition_row" },
+                    ) { part ->
                         DevicePartitionRow(
                             part = part,
                             canDump = caps.hasRoot,

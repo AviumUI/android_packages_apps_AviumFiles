@@ -18,6 +18,8 @@ package org.avium.files.ui
 
 import android.Manifest
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -63,9 +65,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.avium.files.R
+import org.avium.files.data.ApkInspector
 import org.avium.files.data.ClipboardOp
 import org.avium.files.data.FileItem
 import org.avium.files.data.FsRepairMode
@@ -74,6 +82,7 @@ import org.avium.files.data.SuperImageEngine
 import org.avium.files.data.ViewMode
 import org.avium.files.ui.components.CompressDialog
 import org.avium.files.ui.components.ConfirmDeleteDialog
+import org.avium.files.ui.components.ExtractDestinationDialog
 import org.avium.files.ui.components.FileItemMenuSheet
 import org.avium.files.ui.components.FilePropertiesSheet
 import org.avium.files.ui.components.OperationProgressDialog
@@ -85,6 +94,8 @@ import org.avium.files.ui.screens.CategoriesScreen
 import org.avium.files.ui.screens.HomeScreen
 import org.avium.files.ui.screens.ToolsScreen
 import org.avium.files.ui.theme.AviumFilesTheme
+import org.avium.files.ui.viewers.ApkInspectDialog
+import org.avium.files.ui.viewers.AudioPlayerDialog
 import org.avium.files.ui.viewers.ImageViewerDialog
 import org.avium.files.ui.viewers.SuperImageViewerDialog
 import org.avium.files.ui.viewers.TextEditorDialog
@@ -113,6 +124,7 @@ class FilesActivity : ComponentActivity() {
     private val viewModel: FilesViewModel by viewModels()
     private val pendingIntentAction = MutableStateFlow<IncomingAction?>(null)
     private var mediaReceiverRegistered = false
+    private var mediaVolumeDebounceJob: Job? = null
 
     private val legacyStoragePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -133,8 +145,12 @@ class FilesActivity : ComponentActivity() {
 
     private val mediaVolumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            viewModel.refreshAll()
-            viewModel.refreshToolsData()
+            mediaVolumeDebounceJob?.cancel()
+            mediaVolumeDebounceJob = lifecycleScope.launch {
+                delay(300L)
+                viewModel.refreshAll()
+                viewModel.refreshToolsData()
+            }
         }
     }
 
@@ -152,6 +168,8 @@ class FilesActivity : ComponentActivity() {
                     onRequestAllFilesAccess = ::openAllFilesAccessSettings,
                     onRequestSafTree = ::launchSafTreePicker,
                     onOpenSystemFiles = ::openInSystemFilesApp,
+                    onOpenUnknownSourcesSettings = ::openUnknownSourcesSettings,
+                    onCopyPath = ::copyPathToClipboard,
                 )
             }
         }
@@ -184,6 +202,8 @@ class FilesActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        mediaVolumeDebounceJob?.cancel()
+        mediaVolumeDebounceJob = null
         if (mediaReceiverRegistered) {
             runCatching { unregisterReceiver(mediaVolumeReceiver) }
             mediaReceiverRegistered = false
@@ -234,27 +254,41 @@ class FilesActivity : ComponentActivity() {
         }
     }
 
+    private fun openUnknownSourcesSettings() {
+        runCatching {
+            startActivity(ApkInspector.buildUnknownSourcesIntent(this))
+        }
+    }
+
+    private fun copyPathToClipboard(path: String) {
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText("path", path))
+        viewModel.emitUserMessage(getString(R.string.msg_path_copied))
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null || intent.action != Intent.ACTION_VIEW) return
         val uri = intent.data ?: return
         val mime = intent.type.orEmpty()
 
-        val directFile = resolveDirectFile(uri)
-        if (directFile != null) {
-            if (directFile.isDirectory || mime == "resource/folder") {
-                pendingIntentAction.value = IncomingAction.OpenFolder(directFile.absolutePath)
-                return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val directFile = resolveDirectFile(uri)
+            if (directFile != null) {
+                if (directFile.isDirectory || mime == "resource/folder") {
+                    pendingIntentAction.value = IncomingAction.OpenFolder(directFile.absolutePath)
+                    return@launch
+                }
+                if (directFile.isFile) {
+                    pendingIntentAction.value = IncomingAction.OpenArchive(fileToItem(directFile, mime))
+                    return@launch
+                }
             }
-            if (directFile.isFile) {
-                pendingIntentAction.value = IncomingAction.OpenArchive(fileToItem(directFile, mime))
-                return
-            }
-        }
 
-        if (uri.scheme == "content") {
-            val copied = copyContentUriToCache(uri)
-            if (copied != null) {
-                pendingIntentAction.value = IncomingAction.OpenArchive(fileToItem(copied, mime))
+            if (uri.scheme == "content") {
+                val copied = copyContentUriToCache(uri)
+                if (copied != null) {
+                    pendingIntentAction.value = IncomingAction.OpenArchive(fileToItem(copied, mime))
+                }
             }
         }
     }
@@ -315,6 +349,8 @@ private fun FilesAppRoot(
     onRequestAllFilesAccess: () -> Unit,
     onRequestSafTree: (String) -> Unit,
     onOpenSystemFiles: (String) -> Unit,
+    onOpenUnknownSourcesSettings: () -> Unit,
+    onCopyPath: (String) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val incomingAction by incomingActionFlow.collectAsStateWithLifecycle()
@@ -332,6 +368,10 @@ private fun FilesAppRoot(
     var renameTarget by remember { mutableStateOf<FileItem?>(null) }
     var compressTargetPaths by remember { mutableStateOf<List<String>?>(null) }
     var deleteTargets by remember { mutableStateOf<List<FileItem>?>(null) }
+    var showJumpToPathDialog by remember { mutableStateOf(false) }
+    var extractTargetItem by remember { mutableStateOf<FileItem?>(null) }
+    var apkViewerItem by remember { mutableStateOf<FileItem?>(null) }
+    var audioViewerItem by remember { mutableStateOf<FileItem?>(null) }
     var imageViewerState by remember { mutableStateOf<Pair<List<FileItem>, Int>?>(null) }
     var textEditorItem by remember { mutableStateOf<FileItem?>(null) }
     var archiveViewerItem by remember { mutableStateOf<FileItem?>(null) }
@@ -353,7 +393,11 @@ private fun FilesAppRoot(
 
             is IncomingAction.OpenArchive -> {
                 currentTab = FilesTab.FILES
-                archiveViewerItem = action.item
+                if (viewModel.isApkFile(action.item)) {
+                    apkViewerItem = action.item
+                } else {
+                    archiveViewerItem = action.item
+                }
                 onConsumeIncomingAction()
             }
 
@@ -398,11 +442,31 @@ private fun FilesAppRoot(
                 }
             }
 
+            viewModel.isApkFile(item) -> {
+                apkViewerItem = item
+            }
+
             viewModel.isImageFile(item) -> {
-                val siblingImages = contextList.filter { viewModel.isImageFile(it) }
-                val images = siblingImages.ifEmpty { listOf(item) }
-                val index = images.indexOfFirst { it.path == item.path }.coerceAtLeast(0)
-                imageViewerState = images to index
+                if (contextList.size > 200) {
+                    coroutineScope.launch {
+                        val resolved = withContext(Dispatchers.Default) {
+                            val siblingImages = contextList.filter { viewModel.isImageFile(it) }
+                            val images = siblingImages.ifEmpty { listOf(item) }
+                            val index = images.indexOfFirst { it.path == item.path }.coerceAtLeast(0)
+                            images to index
+                        }
+                        imageViewerState = resolved
+                    }
+                } else {
+                    val siblingImages = contextList.filter { viewModel.isImageFile(it) }
+                    val images = siblingImages.ifEmpty { listOf(item) }
+                    val index = images.indexOfFirst { it.path == item.path }.coerceAtLeast(0)
+                    imageViewerState = images to index
+                }
+            }
+
+            viewModel.isAudioFile(item) -> {
+                audioViewerItem = item
             }
 
             viewModel.isSupportedArchive(item) -> {
@@ -535,7 +599,7 @@ private fun FilesAppRoot(
                     onClick = {
                         viewModel.clearSelection()
                         currentTab = FilesTab.TOOLS
-                        viewModel.refreshToolsData()
+                        viewModel.ensureToolsLoaded(force = false)
                     },
                     icon = {
                         Icon(
@@ -622,7 +686,7 @@ private fun FilesAppRoot(
                             onCopySelected = { paths -> viewModel.stageClipboard(paths, ClipboardOp.COPY) },
                             onMoveSelected = { paths -> viewModel.stageClipboard(paths, ClipboardOp.MOVE) },
                             onCompressSelected = { paths -> compressTargetPaths = paths },
-                            onExtractSelected = { archive -> viewModel.extractArchive(archive, null) },
+                            onExtractSelected = { archive -> extractTargetItem = archive },
                             onShareSelected = { items -> viewModel.shareItems(items) },
                             onDeleteSelected = { items -> deleteTargets = items },
                             onPasteClipboard = { viewModel.pasteClipboard() },
@@ -632,6 +696,7 @@ private fun FilesAppRoot(
                             onRequestSafTree = onRequestSafTree,
                             onOpenSystemFiles = onOpenSystemFiles,
                             loadInstalledApps = { viewModel.listInstalledPackagesForAndroidData() },
+                            onRequestJumpToPath = { showJumpToPathDialog = true },
                         )
                     }
 
@@ -670,7 +735,7 @@ private fun FilesAppRoot(
                                 currentTab = FilesTab.FILES
                             },
                             onCompressSelected = { paths -> compressTargetPaths = paths },
-                            onExtractSelected = { archive -> viewModel.extractArchive(archive, null) },
+                            onExtractSelected = { archive -> extractTargetItem = archive },
                             onShareSelected = { items -> viewModel.shareItems(items) },
                             onDeleteSelected = { items -> deleteTargets = items },
                             onCleanAllEmptyFolders = { folders -> deleteTargets = folders },
@@ -774,7 +839,7 @@ private fun FilesAppRoot(
         val canRepair = state.capabilities.canRepairFilesystems && viewModel.isImgFile(item)
         FileItemMenuSheet(
             item = item,
-            isBookmarked = viewModel.isBookmarked(item.path),
+            isBookmarked = state.bookmarks.any { it.path == item.path },
             isZip = viewModel.isSupportedArchive(item),
             isText = viewModel.isTextEditable(item),
             canMountImage = canMount,
@@ -832,11 +897,15 @@ private fun FilesAppRoot(
             },
             onExtract = {
                 menuItem = null
-                viewModel.extractArchive(item, null)
+                extractTargetItem = item
             },
             onToggleBookmark = {
                 menuItem = null
                 viewModel.toggleBookmark(item.path, item.name)
+            },
+            onCopyPath = {
+                menuItem = null
+                onCopyPath(item.path)
             },
             onProperties = {
                 menuItem = null
@@ -935,6 +1004,37 @@ private fun FilesAppRoot(
         )
     }
 
+    if (showJumpToPathDialog) {
+        TextInputDialog(
+            title = stringResource(R.string.dialog_go_to_path_title),
+            label = stringResource(R.string.dialog_go_to_path_hint),
+            initialValue = state.currentPath.ifBlank { "/storage/emulated/0" },
+            confirmText = stringResource(R.string.action_confirm),
+            allowSlash = true,
+            onConfirm = { targetPath ->
+                showJumpToPathDialog = false
+                viewModel.navigateTo(targetPath)
+            },
+            onDismiss = { showJumpToPathDialog = false },
+        )
+    }
+
+    extractTargetItem?.let { item ->
+        ExtractDestinationDialog(
+            item = item,
+            subfolderName = viewModel.suggestedExtractSubfolderName(item.name),
+            onExtractSubfolder = {
+                extractTargetItem = null
+                viewModel.extractArchive(item, singleEntryName = null, intoSubfolder = true)
+            },
+            onExtractHere = {
+                extractTargetItem = null
+                viewModel.extractArchive(item, singleEntryName = null, intoSubfolder = false)
+            },
+            onDismiss = { extractTargetItem = null },
+        )
+    }
+
     state.progress?.let { progress ->
         OperationProgressDialog(progress = progress)
     }
@@ -966,16 +1066,47 @@ private fun FilesAppRoot(
         )
     }
 
+    apkViewerItem?.let { item ->
+        ApkInspectDialog(
+            item = item,
+            resolveReadablePath = { viewModel.resolveReadablePath(it) },
+            onInstall = { path ->
+                apkViewerItem = null
+                viewModel.installApk(path) { onOpenUnknownSourcesSettings() }
+            },
+            onOpenAsArchive = {
+                val cur = apkViewerItem
+                apkViewerItem = null
+                archiveViewerItem = cur
+            },
+            onShare = { viewModel.shareItems(listOf(item)) },
+            onDismiss = { apkViewerItem = null },
+        )
+    }
+
+    audioViewerItem?.let { item ->
+        AudioPlayerDialog(
+            item = item,
+            resolveReadablePath = { viewModel.resolveReadablePath(it) },
+            onOpenExternal = {
+                audioViewerItem = null
+                viewModel.openExternally(item, chooser = true)
+            },
+            onShare = { viewModel.shareItems(listOf(item)) },
+            onDismiss = { audioViewerItem = null },
+        )
+    }
+
     archiveViewerItem?.let { item ->
         ZipViewerDialog(
             item = item,
             loadArchive = { path -> viewModel.listArchiveEntries(path) },
             onExtractAll = {
                 archiveViewerItem = null
-                viewModel.extractArchive(item, null)
+                extractTargetItem = item
             },
             onExtractEntry = { entry ->
-                viewModel.extractArchive(item, entry.name)
+                viewModel.extractArchive(item, singleEntryName = entry.name, intoSubfolder = false)
             },
             onDismiss = { archiveViewerItem = null },
         )

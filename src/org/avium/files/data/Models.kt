@@ -3,6 +3,8 @@
 
 package org.avium.files.data
 
+import androidx.compose.runtime.Immutable
+
 enum class FileCategory {
     IMAGES,
     VIDEOS,
@@ -48,6 +50,7 @@ enum class VolumeKind {
     MOUNTED_IMAGE,
 }
 
+@Immutable
 data class StorageVolumeItem(
     val id: String,
     val label: String,
@@ -73,6 +76,7 @@ data class StorageVolumeItem(
         }
 }
 
+@Immutable
 data class StorageBreakdown(
     val imagesBytes: Long = 0L,
     val imagesCount: Int = 0,
@@ -95,6 +99,7 @@ data class StorageBreakdown(
     val docsCount: Int get() = documentsCount
 }
 
+@Immutable
 data class FileItem(
     val path: String,
     val name: String,
@@ -113,6 +118,7 @@ data class FileItem(
     val parentPath: String get() = java.io.File(path).parent ?: ""
 }
 
+@Immutable
 data class ZipEntryItem(
     val name: String,
     val isDirectory: Boolean,
@@ -123,6 +129,7 @@ data class ZipEntryItem(
     val compressedBytes: Long get() = compressedSizeBytes
 }
 
+@Immutable
 data class ClipboardState(
     val op: ClipboardOp,
     val paths: List<String>,
@@ -131,6 +138,7 @@ data class ClipboardState(
     val count: Int get() = paths.size
 }
 
+@Immutable
 data class OperationProgress(
     val label: String,
     val current: Int,
@@ -144,6 +152,7 @@ data class OperationProgress(
         get() = if (total > 0) (current.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
 }
 
+@Immutable
 data class BookmarkItem(
     val path: String,
     val label: String,

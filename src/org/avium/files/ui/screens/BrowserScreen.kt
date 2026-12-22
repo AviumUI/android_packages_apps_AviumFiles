@@ -46,8 +46,10 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AssistChip
@@ -58,6 +60,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -68,12 +71,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -133,6 +139,7 @@ fun BrowserScreen(
     onRequestSafTree: (String) -> Unit,
     onOpenSystemFiles: (String) -> Unit,
     loadInstalledApps: suspend () -> List<Pair<String, String>>,
+    onRequestJumpToPath: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
@@ -149,6 +156,74 @@ fun BrowserScreen(
         selectedItems.singleOrNull()?.takeIf { isArchiveItem(it) }
     }
 
+    val listScrollPositions = remember { mutableMapOf<String, Pair<Int, Int>>() }
+    val gridScrollPositions = remember { mutableMapOf<String, Pair<Int, Int>>() }
+    val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
+    val scrollKey = if (state.searchQuery.isNotBlank()) "__search__" else state.currentPath
+    var restoredListKey by remember { mutableStateOf<String?>(null) }
+    var restoredGridKey by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(scrollKey) {
+        onDispose {
+            if (scrollKey.isNotBlank() && scrollKey != "__search__") {
+                if (restoredListKey == scrollKey) {
+                    listScrollPositions[scrollKey] =
+                        listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                }
+                if (restoredGridKey == scrollKey) {
+                    gridScrollPositions[scrollKey] =
+                        gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(scrollKey, state.viewMode, displayedItems.isNotEmpty()) {
+        if (displayedItems.isEmpty()) return@LaunchedEffect
+        when (state.viewMode) {
+            ViewMode.LIST -> {
+                if (restoredListKey != scrollKey) {
+                    val (savedIdx, savedOff) = listScrollPositions[scrollKey] ?: (0 to 0)
+                    val clampedIdx = savedIdx.coerceIn(0, (displayedItems.size - 1).coerceAtLeast(0))
+                    listState.scrollToItem(clampedIdx, if (clampedIdx == savedIdx) savedOff else 0)
+                    restoredListKey = scrollKey
+                }
+            }
+
+            ViewMode.GRID -> {
+                if (restoredGridKey != scrollKey) {
+                    val (savedIdx, savedOff) = gridScrollPositions[scrollKey] ?: (0 to 0)
+                    val clampedIdx = savedIdx.coerceIn(0, (displayedItems.size - 1).coerceAtLeast(0))
+                    gridState.scrollToItem(clampedIdx, if (clampedIdx == savedIdx) savedOff else 0)
+                    restoredGridKey = scrollKey
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(scrollKey, state.viewMode, restoredListKey, restoredGridKey) {
+        if (scrollKey.isBlank() || scrollKey == "__search__") return@LaunchedEffect
+        if (state.viewMode == ViewMode.LIST && restoredListKey == scrollKey) {
+            snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+                .collect { pos -> listScrollPositions[scrollKey] = pos }
+        } else if (state.viewMode == ViewMode.GRID && restoredGridKey == scrollKey) {
+            snapshotFlow { gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset }
+                .collect { pos -> gridScrollPositions[scrollKey] = pos }
+        }
+    }
+
+    var showDelayedSpinner by remember { mutableStateOf(false) }
+    val isWaitingEmpty = (state.isLoading || state.isSearching) && displayedItems.isEmpty()
+    LaunchedEffect(isWaitingEmpty) {
+        if (isWaitingEmpty) {
+            delay(180L)
+            showDelayedSpinner = true
+        } else {
+            showDelayedSpinner = false
+        }
+    }
+
     Box(modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
             // Multi-volume quick switcher strip
@@ -158,7 +233,11 @@ fun BrowserScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    items(state.volumes, key = { it.id }) { vol ->
+                    items(
+                        items = state.volumes,
+                        key = { it.id },
+                        contentType = { "volume_chip" },
+                    ) { vol ->
                         CompactVolumeChip(
                             volume = vol,
                             selected = vol.id == state.activeVolume?.id,
@@ -181,6 +260,7 @@ fun BrowserScreen(
                         state.activeVolume?.let { onNavigateTo(it.path) }
                     }
                 },
+                onJumpToPath = onRequestJumpToPath,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp),
@@ -329,9 +409,21 @@ fun BrowserScreen(
                 )
             }
 
+            // Subtle non-blocking streaming / background refresh progress bar
+            if (state.isStreamingMore || (state.isRefreshingSubtle && displayedItems.isNotEmpty())) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp),
+                )
+            }
+
             // Directory / Search Content inside PullToRefreshBox
             PullToRefreshBox(
-                isRefreshing = (state.isLoading || state.isSearching) && displayedItems.isNotEmpty(),
+                isRefreshing = (state.isLoading || state.isSearching) &&
+                    displayedItems.isNotEmpty() &&
+                    !state.isRefreshingSubtle &&
+                    !state.isStreamingMore,
                 onRefresh = onRefresh,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -339,7 +431,11 @@ fun BrowserScreen(
             ) {
                 when {
                     (state.isLoading || state.isSearching) && displayedItems.isEmpty() -> {
-                        ExpressiveLoadingView(modifier = Modifier.fillMaxSize())
+                        if (showDelayedSpinner) {
+                            ExpressiveLoadingView(modifier = Modifier.fillMaxSize())
+                        } else {
+                            Box(modifier = Modifier.fillMaxSize())
+                        }
                     }
 
                     state.needsAndroidDataSafAccess && state.searchQuery.isBlank() -> {
@@ -370,6 +466,7 @@ fun BrowserScreen(
                             when (mode) {
                                 ViewMode.LIST -> {
                                     LazyColumn(
+                                        state = listState,
                                         modifier = Modifier.fillMaxSize(),
                                         contentPadding = PaddingValues(
                                             start = 16.dp,
@@ -382,6 +479,7 @@ fun BrowserScreen(
                                         itemsIndexed(
                                             items = displayedItems,
                                             key = { _, item -> item.path },
+                                            contentType = { _, item -> if (item.isDirectory) "dir_row" else "file_row" },
                                         ) { index, item ->
                                             val isSelected = item.path in state.selectedPaths
                                             FileListRow(
@@ -405,6 +503,7 @@ fun BrowserScreen(
 
                                 ViewMode.GRID -> {
                                     LazyVerticalGrid(
+                                        state = gridState,
                                         columns = GridCells.Adaptive(minSize = 148.dp),
                                         modifier = Modifier.fillMaxSize(),
                                         contentPadding = PaddingValues(
@@ -419,6 +518,7 @@ fun BrowserScreen(
                                         items(
                                             items = displayedItems,
                                             key = { it.path },
+                                            contentType = { item -> if (item.isDirectory) "dir_grid" else "file_grid" },
                                         ) { item ->
                                             val isSelected = item.path in state.selectedPaths
                                             FileGridCard(
@@ -715,7 +815,7 @@ private fun AndroidDataSafAccessCard(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item(key = "saf_card") {
+        item(key = "saf_card", contentType = "saf_card") {
             Surface(
                 shape = RoundedCornerShape(28.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -819,7 +919,7 @@ private fun AndroidDataSafAccessCard(
         }
 
         if (authorizedSubdirs.isNotEmpty()) {
-            item(key = "saf_authorized_header") {
+            item(key = "saf_authorized_header", contentType = "saf_header") {
                 Text(
                     text = stringResource(R.string.saf_authorized_subdirs),
                     style = MaterialTheme.typography.titleSmall,
@@ -828,7 +928,11 @@ private fun AndroidDataSafAccessCard(
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                 )
             }
-            itemsIndexed(authorizedSubdirs, key = { _, p -> p }) { index, subdirPath ->
+            itemsIndexed(
+                items = authorizedSubdirs,
+                key = { _, p -> p },
+                contentType = { _, _ -> "saf_subdir" },
+            ) { index, subdirPath ->
                 val shape = groupedItemShape(index, authorizedSubdirs.size)
                 val folderName = subdirPath.substringAfterLast('/')
                 Surface(
@@ -985,7 +1089,11 @@ private fun AndroidDataAppPickerDialog(
                                 .heightIn(max = 360.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            itemsIndexed(filtered, key = { _, pair -> pair.first }) { idx, (pkg, label) ->
+                            itemsIndexed(
+                                items = filtered,
+                                key = { _, pair -> pair.first },
+                                contentType = { _, _ -> "app_row" },
+                            ) { idx, (pkg, label) ->
                                 val itemShape = groupedItemShape(idx, filtered.size)
                                 Surface(
                                     shape = itemShape,

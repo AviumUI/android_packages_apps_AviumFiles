@@ -20,6 +20,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -68,14 +69,18 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -92,12 +97,16 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.avium.files.R
@@ -106,15 +115,21 @@ import org.avium.files.data.ZipEntryItem
 import org.avium.files.ui.components.ExpressiveLoadingView
 import org.avium.files.ui.theme.CategoryPalette
 import org.avium.files.ui.theme.ExpressiveShapes
+import org.avium.files.ui.theme.LocalAviumDarkTheme
 import org.avium.files.ui.theme.formatBytes
 import org.avium.files.ui.theme.formatDate
 import org.avium.files.ui.theme.groupedItemShape
 import org.avium.files.ui.theme.safeFormatString
+import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-private fun decodeSampledImage(path: String, maxDim: Int = 2048): ImageBitmap? {
-    return runCatching {
+private const val MAX_EDITABLE_TEXT_CHARS = 128 * 1024
+private val ZipEntryIconShape = RoundedCornerShape(12.dp)
+
+private suspend fun decodeSampledImage(path: String, maxDim: Int = 2048): ImageBitmap? {
+    return try {
+        coroutineContext.ensureActive()
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -124,41 +139,53 @@ private fun decodeSampledImage(path: String, maxDim: Int = 2048): ImageBitmap? {
             sampleSize *= 2
         }
 
+        coroutineContext.ensureActive()
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val decoded = BitmapFactory.decodeFile(path, decodeOpts) ?: return null
 
-        val orientation = runCatching {
-            ExifInterface(path).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL,
+        try {
+            coroutineContext.ensureActive()
+            val orientation = runCatching {
+                ExifInterface(path).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                else -> return decoded.asImageBitmap()
+            }
+
+            coroutineContext.ensureActive()
+            val rotated = Bitmap.createBitmap(
+                decoded,
+                0,
+                0,
+                decoded.width,
+                decoded.height,
+                matrix,
+                true,
             )
-        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-
-        val matrix = Matrix()
-        when (orientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
-            else -> return decoded.asImageBitmap()
+            if (rotated !== decoded) decoded.recycle()
+            rotated.asImageBitmap()
+        } catch (ce: CancellationException) {
+            if (!decoded.isRecycled) decoded.recycle()
+            throw ce
         }
-
-        val rotated = Bitmap.createBitmap(
-            decoded,
-            0,
-            0,
-            decoded.width,
-            decoded.height,
-            matrix,
-            true,
-        )
-        if (rotated !== decoded) decoded.recycle()
-        rotated.asImageBitmap()
-    }.getOrNull()
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        null
+    }
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -176,6 +203,13 @@ fun ImageViewerDialog(
     val pagerState = rememberPagerState(initialPage = safeInitial, pageCount = { images.size })
     var showChrome by remember { mutableStateOf(true) }
     var currentPageZoomed by remember { mutableStateOf(false) }
+
+    val imageCache = remember { LruCache<String, ImageBitmap>(3) }
+    DisposableEffect(Unit) {
+        onDispose {
+            imageCache.evictAll()
+        }
+    }
 
     LaunchedEffect(pagerState.currentPage) {
         currentPageZoomed = false
@@ -203,6 +237,7 @@ fun ImageViewerDialog(
                 val imageItem = images[page]
                 ZoomableImagePage(
                     item = imageItem,
+                    imageCache = imageCache,
                     resolveReadablePath = resolveReadablePath,
                     onTap = { showChrome = !showChrome },
                     onZoomChanged = { isZoomed ->
@@ -305,27 +340,42 @@ fun ImageViewerDialog(
 @Composable
 private fun ZoomableImagePage(
     item: FileItem,
+    imageCache: LruCache<String, ImageBitmap>,
     resolveReadablePath: suspend (String) -> String,
     onTap: () -> Unit,
     onZoomChanged: (Boolean) -> Unit,
 ) {
+    val cacheKey = "${item.path}:${item.lastModifiedMillis}"
+    val cachedBitmap = remember(cacheKey) { imageCache.get(cacheKey) }
     val bitmapState by produceState<Pair<Boolean, ImageBitmap?>>(
-        initialValue = true to null,
-        key1 = item.path,
-        key2 = item.lastModifiedMillis,
+        initialValue = if (cachedBitmap != null) false to cachedBitmap else true to null,
+        key1 = cacheKey,
     ) {
+        val hit = imageCache.get(cacheKey)
+        if (hit != null) {
+            value = false to hit
+            return@produceState
+        }
+        value = true to null
         val loaded = withContext(Dispatchers.IO) {
+            coroutineContext.ensureActive()
             val readable = resolveReadablePath(item.path)
             decodeSampledImage(readable)
+        }
+        if (loaded != null) {
+            imageCache.put(cacheKey, loaded)
         }
         value = false to loaded
     }
 
     var scale by remember(item.path) { mutableFloatStateOf(1f) }
     var offset by remember(item.path) { mutableStateOf(Offset.Zero) }
+    val latestOnZoomChanged by rememberUpdatedState(onZoomChanged)
 
-    LaunchedEffect(scale) {
-        onZoomChanged(scale > 1.02f)
+    LaunchedEffect(item.path) {
+        snapshotFlow { scale > 1.02f }
+            .distinctUntilChanged()
+            .collect { latestOnZoomChanged(it) }
     }
 
     Box(
@@ -375,11 +425,11 @@ private fun ZoomableImagePage(
         contentAlignment = Alignment.Center,
     ) {
         val (loading, bitmap) = bitmapState
+        val resolvedBitmap = cachedBitmap ?: bitmap
         when {
-            loading -> ContainedLoadingIndicator()
-            bitmap != null -> {
+            resolvedBitmap != null -> {
                 Image(
-                    bitmap = bitmap,
+                    bitmap = resolvedBitmap,
                     contentDescription = item.name,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
@@ -392,6 +442,7 @@ private fun ZoomableImagePage(
                         },
                 )
             }
+            loading -> ContainedLoadingIndicator()
             else -> {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -431,23 +482,30 @@ fun TextEditorDialog(
     var loading by remember(item.path) { mutableStateOf(true) }
     var loadError by remember(item.path) { mutableStateOf<String?>(null) }
     var textContent by remember(item.path) { mutableStateOf("") }
-    var originalContent by remember(item.path) { mutableStateOf("") }
+    var lines by remember(item.path) { mutableStateOf<List<String>>(emptyList()) }
+    var lineCount by remember(item.path) { mutableIntStateOf(0) }
     var truncated by remember(item.path) { mutableStateOf(false) }
-    var editable by remember(item.path) { mutableStateOf(true) }
+    var isEditing by remember(item.path) { mutableStateOf(false) }
+    var isDirty by remember(item.path) { mutableStateOf(false) }
     var saving by remember(item.path) { mutableStateOf(false) }
 
-    val isDirty = textContent != originalContent && !truncated
+    val canEdit = !truncated && textContent.length <= MAX_EDITABLE_TEXT_CHARS
 
     LaunchedEffect(item.path) {
         loading = true
         loadError = null
+        isEditing = false
+        isDirty = false
         val result = loadText(item.path)
         result.fold(
             onSuccess = { (content, isTruncated) ->
+                val splitLines = withContext(Dispatchers.Default) {
+                    if (content.isEmpty()) emptyList() else content.split('\n')
+                }
                 textContent = content
-                originalContent = content
+                lines = splitLines
+                lineCount = splitLines.size
                 truncated = isTruncated
-                editable = !isTruncated
             },
             onFailure = { err ->
                 loadError = err.message ?: fallbackError
@@ -492,10 +550,11 @@ fun TextEditorDialog(
                                 text = buildString {
                                     append(formatBytes(item.sizeBytes))
                                     if (isDirty) append(" · Edited")
-                                    else if (truncated) append(" · Read-only")
+                                    else if (isEditing) append(" · Editing")
+                                    else if (truncated || !canEdit) append(" · Read-only")
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (isDirty) {
+                                color = if (isDirty || isEditing) {
                                     MaterialTheme.colorScheme.primary
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -504,51 +563,93 @@ fun TextEditorDialog(
                         }
                     },
                     actions = {
-                        if (!truncated && !loading && loadError == null) {
-                            IconButton(onClick = { editable = !editable }) {
-                                Icon(
-                                    painter = painterResource(
-                                        if (editable) R.drawable.ic_visibility else R.drawable.ic_rename,
-                                    ),
-                                    contentDescription = null,
-                                    tint = if (editable) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                )
-                            }
-                            FilledTonalButton(
-                                onClick = {
-                                    if (!saving && isDirty) {
-                                        saving = true
-                                        scope.launch {
-                                            val res = saveText(item.path, textContent)
-                                            saving = false
-                                            res.fold(
-                                                onSuccess = {
-                                                    originalContent = textContent
-                                                    onSaved()
-                                                    snackbarHostState.showSnackbar(savedMsg)
-                                                },
-                                                onFailure = { e ->
-                                                    snackbarHostState.showSnackbar(e.message ?: fallbackError)
-                                                },
-                                            )
-                                        }
+                        if (!loading && loadError == null) {
+                            if (canEdit || isEditing) {
+                                if (!isEditing && !isDirty) {
+                                    FilledTonalButton(
+                                        onClick = { isEditing = true },
+                                        shape = ExpressiveShapes.PillShape,
+                                        modifier = Modifier.padding(end = 8.dp),
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_rename),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Edit")
                                     }
-                                },
-                                enabled = isDirty && !saving,
-                                shape = ExpressiveShapes.PillShape,
-                                modifier = Modifier.padding(end = 8.dp),
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_save),
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(stringResource(R.string.action_save))
+                                } else {
+                                    IconButton(
+                                        onClick = {
+                                            if (isEditing) {
+                                                isEditing = false
+                                                val snapshot = textContent
+                                                scope.launch {
+                                                    val updatedLines = withContext(Dispatchers.Default) {
+                                                        if (snapshot.isEmpty()) emptyList() else snapshot.split('\n')
+                                                    }
+                                                    lines = updatedLines
+                                                    lineCount = updatedLines.size
+                                                }
+                                            } else if (canEdit) {
+                                                isEditing = true
+                                            }
+                                        },
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(
+                                                if (isEditing) R.drawable.ic_visibility else R.drawable.ic_rename,
+                                            ),
+                                            contentDescription = null,
+                                            tint = if (isEditing) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            if ((isEditing || isDirty) && !truncated) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        if (!saving && isDirty) {
+                                            saving = true
+                                            val contentToSave = textContent
+                                            scope.launch {
+                                                val res = saveText(item.path, contentToSave)
+                                                saving = false
+                                                res.fold(
+                                                    onSuccess = {
+                                                        isDirty = false
+                                                        val updatedLines = withContext(Dispatchers.Default) {
+                                                            if (contentToSave.isEmpty()) emptyList() else contentToSave.split('\n')
+                                                        }
+                                                        lines = updatedLines
+                                                        lineCount = updatedLines.size
+                                                        onSaved()
+                                                        snackbarHostState.showSnackbar(savedMsg)
+                                                    },
+                                                    onFailure = { e ->
+                                                        snackbarHostState.showSnackbar(e.message ?: fallbackError)
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    },
+                                    enabled = isDirty && !saving,
+                                    shape = ExpressiveShapes.PillShape,
+                                    modifier = Modifier.padding(end = 8.dp),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_save),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(stringResource(R.string.action_save))
+                                }
                             }
                         }
                     },
@@ -611,6 +712,17 @@ fun TextEditorDialog(
                         }
                     }
                     else -> {
+                        val onSurfaceColor = MaterialTheme.colorScheme.onSurface
+                        val onSurfaceVariantColor = MaterialTheme.colorScheme.onSurfaceVariant
+                        val monoStyle = remember(onSurfaceColor) {
+                            TextStyle(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                lineHeight = 20.sp,
+                                color = onSurfaceColor,
+                            )
+                        }
+
                         Surface(
                             modifier = Modifier
                                 .weight(1f)
@@ -619,29 +731,68 @@ fun TextEditorDialog(
                             shape = RoundedCornerShape(20.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerLowest,
                         ) {
-                            val vScroll = rememberScrollState()
-                            BasicTextField(
-                                value = textContent,
-                                onValueChange = { if (editable) textContent = it },
-                                readOnly = !editable,
-                                textStyle = TextStyle(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 13.sp,
-                                    lineHeight = 20.sp,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                ),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(vScroll)
-                                    .padding(16.dp),
-                            )
+                            if (isEditing) {
+                                val vScroll = rememberScrollState()
+                                BasicTextField(
+                                    value = textContent,
+                                    onValueChange = { updated ->
+                                        textContent = updated
+                                        if (!isDirty) isDirty = true
+                                    },
+                                    textStyle = monoStyle,
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(vScroll)
+                                        .padding(16.dp),
+                                )
+                            } else {
+                                val gutterStyle = remember(onSurfaceVariantColor) {
+                                    TextStyle(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        lineHeight = 20.sp,
+                                        color = onSurfaceVariantColor.copy(alpha = 0.65f),
+                                        textAlign = TextAlign.End,
+                                    )
+                                }
+                                val gutterWidth = remember(lines.size) {
+                                    val digits = max(2, lines.size.toString().length)
+                                    (digits * 8 + 14).dp
+                                }
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                                ) {
+                                    itemsIndexed(
+                                        items = lines,
+                                        key = { index, _ -> index },
+                                        contentType = { _, _ -> "line" },
+                                    ) { index, line ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.Top,
+                                        ) {
+                                            Text(
+                                                text = "${index + 1}",
+                                                style = gutterStyle,
+                                                maxLines = 1,
+                                                modifier = Modifier
+                                                    .width(gutterWidth)
+                                                    .padding(end = 10.dp),
+                                            )
+                                            Text(
+                                                text = line,
+                                                style = monoStyle,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
 
-                        // Compact status bar
-                        val lineCount = remember(textContent) {
-                            if (textContent.isEmpty()) 0 else textContent.count { it == '\n' } + 1
-                        }
+                        // Compact status bar (zero per-keystroke newline scans)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -649,12 +800,16 @@ fun TextEditorDialog(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = "$lineCount lines · ${textContent.length} chars",
+                                text = if (isEditing && isDirty) {
+                                    "${textContent.length} chars"
+                                } else {
+                                    "$lineCount lines · ${textContent.length} chars"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = if (editable) "Editable" else "Read-only",
+                                text = if (isEditing) "Editing" else "Read-only",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -687,10 +842,7 @@ fun ZipViewerDialog(
         loadArchive(item.path).fold(
             onSuccess = { (fmt, list) ->
                 formatLabel = fmt.ifBlank { item.extension.orEmpty().uppercase().ifBlank { "ARCHIVE" } }
-                entries = list.sortedWith(
-                    compareByDescending<ZipEntryItem> { it.isDirectory }
-                        .thenBy { it.name.lowercase() },
-                )
+                entries = list
             },
             onFailure = { e ->
                 loadError = e.message?.takeIf { it.isNotBlank() } ?: unsupportedFallback
@@ -860,7 +1012,7 @@ fun ZipViewerDialog(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
-                        item(key = "__zip_summary__") {
+                        item(key = "__zip_summary__", contentType = "zip_summary") {
                             Surface(
                                 shape = ExpressiveShapes.TileShape,
                                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.68f),
@@ -939,6 +1091,7 @@ fun ZipViewerDialog(
                         itemsIndexed(
                             items = entries,
                             key = { idx, entry -> "${idx}_${entry.name}" },
+                            contentType = { _, entry -> if (entry.isDirectory) "zip_dir" else "zip_file" },
                         ) { index, entry ->
                             ZipEntryRow(
                                 entry = entry,
@@ -959,7 +1112,7 @@ private fun ZipEntryRow(
     shape: RoundedCornerShape,
     onExtractEntry: () -> Unit,
 ) {
-    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+    val dark = LocalAviumDarkTheme.current
     val tone = if (entry.isDirectory) CategoryPalette.folder(dark) else CategoryPalette.archives(dark)
     val ratio = if (!entry.isDirectory && entry.sizeBytes > 0L && entry.compressedBytes in 1L until entry.sizeBytes) {
         (((entry.sizeBytes - entry.compressedBytes).toFloat() / entry.sizeBytes.toFloat()) * 100f)
@@ -967,6 +1120,24 @@ private fun ZipEntryRow(
             .coerceIn(0, 99)
     } else {
         0
+    }
+    val metaText = remember(entry.isDirectory, entry.sizeBytes, entry.compressedBytes, entry.lastModifiedMillis) {
+        if (entry.isDirectory) {
+            ""
+        } else {
+            buildString {
+                append(formatBytes(entry.sizeBytes))
+                if (entry.compressedBytes > 0L && entry.compressedBytes != entry.sizeBytes) {
+                    append(" (")
+                    append(formatBytes(entry.compressedBytes))
+                    append(")")
+                }
+                if (entry.lastModifiedMillis > 0L) {
+                    append(" · ")
+                    append(formatDate(entry.lastModifiedMillis))
+                }
+            }
+        }
     }
 
     Surface(
@@ -982,7 +1153,7 @@ private fun ZipEntryRow(
             Box(
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(ZipEntryIconShape)
                     .background(tone.container),
                 contentAlignment = Alignment.Center,
             ) {
@@ -1013,18 +1184,7 @@ private fun ZipEntryRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = buildString {
-                                append(formatBytes(entry.sizeBytes))
-                                if (entry.compressedBytes > 0L && entry.compressedBytes != entry.sizeBytes) {
-                                    append(" (")
-                                    append(formatBytes(entry.compressedBytes))
-                                    append(")")
-                                }
-                                if (entry.lastModifiedMillis > 0L) {
-                                    append(" · ")
-                                    append(formatDate(entry.lastModifiedMillis))
-                                }
-                            },
+                            text = metaText,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,

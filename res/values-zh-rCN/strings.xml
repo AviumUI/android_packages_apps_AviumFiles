@@ -231,4 +231,33 @@
     <string name="msg_saf_granted">已通过系统 SAF 获得目录访问权限</string>
     <string name="msg_saf_picker_unavailable">无法打开系统文件授权界面</string>
     <string name="msg_system_files_unavailable">未找到系统文件应用</string>
+
+    <!-- 安装包详情 / 音频播放 / 日常体验 -->
+    <string name="apk_title">安装包详情</string>
+    <string name="apk_install">安装应用</string>
+    <string name="apk_open_as_archive">以压缩包查看内容</string>
+    <string name="apk_package_name">包名</string>
+    <string name="apk_version">版本</string>
+    <string name="apk_sdk_range">SDK：API %1$d → %2$d</string>
+    <string name="apk_signature_sha256">SHA-256 签名指纹</string>
+    <string name="apk_permissions_count">声明权限（%1$d）</string>
+    <string name="apk_split_entries">拆分包文件（%1$d）</string>
+    <string name="apk_status_not_installed">未安装</string>
+    <string name="apk_status_upgrade">升级自 %1$s</string>
+    <string name="apk_status_same">已安装相同版本</string>
+    <string name="apk_status_downgrade">低于已安装版本 %1$s</string>
+    <string name="apk_need_unknown_sources">请先允许 AviumFiles 安装未知应用</string>
+    <string name="apk_install_started">已调起系统安装器</string>
+    <string name="apk_install_failed">安装失败：%1$s</string>
+    <string name="apk_split_bundle_badge">拆分安装包</string>
+    <string name="audio_player_title">音频播放</string>
+    <string name="audio_play">播放</string>
+    <string name="audio_pause">暂停</string>
+    <string name="audio_open_external">用外部播放器打开</string>
+    <string name="action_copy_path">复制路径</string>
+    <string name="msg_path_copied">路径已复制</string>
+    <string name="dialog_go_to_path_title">跳转到路径</string>
+    <string name="dialog_go_to_path_hint">输入目录路径</string>
+    <string name="extract_into_subfolder">解压到同名文件夹「%1$s/」（推荐）</string>
+    <string name="extract_into_current">直接解压到当前目录</string>
 </resources>

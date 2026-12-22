@@ -106,12 +106,17 @@ fun TextInputDialog(
     label: String,
     initialValue: String = "",
     confirmText: String,
+    allowSlash: Boolean = false,
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val initialSelectionEnd = remember(initialValue) {
-        val dot = initialValue.lastIndexOf('.')
-        if (dot > 0) dot else initialValue.length
+    val initialSelectionEnd = remember(initialValue, allowSlash) {
+        if (allowSlash) {
+            initialValue.length
+        } else {
+            val dot = initialValue.lastIndexOf('.')
+            if (dot > 0) dot else initialValue.length
+        }
     }
     var fieldValue by remember(initialValue) {
         mutableStateOf(
@@ -123,7 +128,11 @@ fun TextInputDialog(
     }
     val focusRequester = remember { FocusRequester() }
     val trimmed = fieldValue.text.trim()
-    val isValid = trimmed.isNotEmpty() && !trimmed.contains('/') && trimmed != "." && trimmed != ".."
+    val isValid = if (allowSlash) {
+        trimmed.isNotEmpty()
+    } else {
+        trimmed.isNotEmpty() && !trimmed.contains('/') && trimmed != "." && trimmed != ".."
+    }
 
     LaunchedEffect(Unit) {
         focusRequester.requestFocus()
@@ -522,6 +531,119 @@ fun CompressDialog(
 }
 
 @Composable
+fun ExtractDestinationDialog(
+    item: FileItem,
+    subfolderName: String,
+    onExtractSubfolder: () -> Unit,
+    onExtractHere: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val subfolderLabel = safeFormatString(
+        resId = R.string.extract_into_subfolder,
+        fallback = "Extract to \"$subfolderName/\" (Recommended)",
+        subfolderName,
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = ExpressiveShapes.DialogShape,
+        icon = {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_unarchive),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+        },
+        title = {
+            Text(
+                text = stringResource(R.string.dialog_extract_title),
+                style = MaterialTheme.typography.headlineSmall,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = item.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                Surface(
+                    onClick = onExtractSubfolder,
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_create_new_folder),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Text(
+                            text = subfolderLabel,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = onExtractHere,
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_folder_open),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.extract_into_current),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
 fun ConfirmDeleteDialog(
     count: Int,
     firstName: String?,
@@ -868,6 +990,7 @@ fun FileItemMenuSheet(
     onCompress: () -> Unit,
     onExtract: () -> Unit,
     onToggleBookmark: () -> Unit,
+    onCopyPath: () -> Unit = {},
     onProperties: () -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
@@ -1068,6 +1191,13 @@ fun FileItemMenuSheet(
                         ),
                         iconRes = if (isBookmarked) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark,
                         onClick = onToggleBookmark,
+                    ),
+                )
+                add(
+                    MenuActionItem(
+                        label = stringResource(R.string.action_copy_path),
+                        iconRes = R.drawable.ic_copy,
+                        onClick = onCopyPath,
                     ),
                 )
                 add(
@@ -1308,13 +1438,14 @@ fun FilePropertiesSheet(
                 add(Triple(stringResource(R.string.prop_permissions), perms, false))
             }
 
+            val pathCopiedMsg = stringResource(R.string.msg_path_copied)
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 rows.forEachIndexed { index, (label, value, copyable) ->
                     Surface(
                         shape = groupedItemShape(index, rows.size),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         modifier = if (copyable) {
-                            Modifier.clickable { copyToClipboard(label, value) }
+                            Modifier.clickable { copyToClipboard(pathCopiedMsg, value) }
                         } else {
                             Modifier
                         },
@@ -1324,15 +1455,46 @@ fun FilePropertiesSheet(
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                         ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (copyable) {
+                                    Surface(
+                                        onClick = { copyToClipboard(pathCopiedMsg, value) },
+                                        shape = ExpressiveShapes.PillShape,
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_copy),
+                                                contentDescription = stringResource(R.string.action_copy_path),
+                                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.size(13.dp),
+                                            )
+                                            Text(
+                                                text = stringResource(R.string.action_copy_path),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 text = value,
-                                style = if (label == stringResource(R.string.prop_permissions)) {
+                                style = if (label == stringResource(R.string.prop_permissions) || copyable) {
                                     MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace)
                                 } else {
                                     MaterialTheme.typography.bodyMedium
