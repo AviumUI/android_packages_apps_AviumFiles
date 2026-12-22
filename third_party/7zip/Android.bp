@@ -5,6 +5,9 @@
 
 cc_library_static {
     name: "lib7zip_format7zf",
+    sdk_version: "current",
+    min_sdk_version: "29",
+    stl: "c++_static",
     system_ext_specific: true,
     c_std: "gnu11",
     cpp_std: "c++17",

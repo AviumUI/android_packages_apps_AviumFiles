@@ -36,6 +36,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -48,19 +51,24 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,8 +82,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
 import org.avium.files.R
 import org.avium.files.data.FileItem
+import org.avium.files.data.SafAccessHelper
 import org.avium.files.data.SortField
 import org.avium.files.data.StorageVolumeItem
 import org.avium.files.data.ViewMode
@@ -120,11 +130,15 @@ fun BrowserScreen(
     onCancelClipboard: () -> Unit,
     onRequestNewFolder: () -> Unit,
     onRequestNewFile: () -> Unit,
+    onRequestSafTree: (String) -> Unit,
+    onOpenSystemFiles: (String) -> Unit,
+    loadInstalledApps: suspend () -> List<Pair<String, String>>,
     modifier: Modifier = Modifier,
 ) {
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
     var fabExpanded by remember { mutableStateOf(false) }
     var showVolumePicker by remember { mutableStateOf(false) }
+    var showSafAppPicker by remember { mutableStateOf(false) }
 
     val displayedItems = if (state.searchQuery.isNotBlank()) state.searchResults else state.entries
     val selectionMode = state.selectedPaths.isNotEmpty()
@@ -328,6 +342,18 @@ fun BrowserScreen(
                         ExpressiveLoadingView(modifier = Modifier.fillMaxSize())
                     }
 
+                    state.needsAndroidDataSafAccess && state.searchQuery.isBlank() -> {
+                        AndroidDataSafAccessCard(
+                            currentPath = state.currentPath,
+                            authorizedSubdirs = state.authorizedAndroidDataSubdirs,
+                            onAuthorizeCurrentFolder = { onRequestSafTree(state.currentPath) },
+                            onPickAppSubfolder = { showSafAppPicker = true },
+                            onOpenSystemFiles = { onOpenSystemFiles(state.currentPath) },
+                            onOpenAuthorizedSubdir = onNavigateTo,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
                     displayedItems.isEmpty() -> {
                         BrowserEmptyState(
                             isSearch = state.searchQuery.isNotBlank(),
@@ -464,7 +490,7 @@ fun BrowserScreen(
 
         // Expressive Expandable Create FAB (New Folder / New File)
         AnimatedVisibility(
-            visible = !selectionMode && state.clipboard == null && state.currentPath.isNotBlank(),
+            visible = !selectionMode && state.clipboard == null && state.currentPath.isNotBlank() && !state.needsAndroidDataSafAccess,
             enter = scaleIn() + fadeIn(),
             exit = scaleOut() + fadeOut(),
             modifier = Modifier
@@ -655,6 +681,362 @@ fun BrowserScreen(
                                 )
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSafAppPicker) {
+        val baseDir = SafAccessHelper.androidDataBaseDirFor(state.currentPath)
+        AndroidDataAppPickerDialog(
+            loadInstalledApps = loadInstalledApps,
+            onSelectPackage = { pkg ->
+                showSafAppPicker = false
+                onRequestSafTree("$baseDir/$pkg")
+            },
+            onDismiss = { showSafAppPicker = false },
+        )
+    }
+}
+
+@Composable
+private fun AndroidDataSafAccessCard(
+    currentPath: String,
+    authorizedSubdirs: List<String>,
+    onAuthorizeCurrentFolder: () -> Unit,
+    onPickAppSubfolder: () -> Unit,
+    onOpenSystemFiles: () -> Unit,
+    onOpenAuthorizedSubdir: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item(key = "saf_card") {
+            Surface(
+                shape = RoundedCornerShape(28.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.size(52.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_shield),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(26.dp),
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.saf_android_data_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = currentPath,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = stringResource(R.string.saf_android_data_desc),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Button(
+                            onClick = onAuthorizeCurrentFolder,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_folder_open),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.saf_action_grant_current))
+                        }
+
+                        FilledTonalButton(
+                            onClick = onPickAppSubfolder,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_android_apk),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.saf_action_pick_app))
+                        }
+
+                        OutlinedButton(
+                            onClick = onOpenSystemFiles,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_open_in_new),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.saf_action_open_system_files))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (authorizedSubdirs.isNotEmpty()) {
+            item(key = "saf_authorized_header") {
+                Text(
+                    text = stringResource(R.string.saf_authorized_subdirs),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+            itemsIndexed(authorizedSubdirs, key = { _, p -> p }) { index, subdirPath ->
+                val shape = groupedItemShape(index, authorizedSubdirs.size)
+                val folderName = subdirPath.substringAfterLast('/')
+                Surface(
+                    shape = shape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(shape)
+                        .clickable { onOpenAuthorizedSubdir(subdirPath) },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_folder),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = folderName,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = subdirPath,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(
+                            painter = painterResource(R.drawable.ic_chevron_right),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AndroidDataAppPickerDialog(
+    loadInstalledApps: suspend () -> List<Pair<String, String>>,
+    onSelectPackage: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    var apps by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
+
+    LaunchedEffect(Unit) {
+        apps = loadInstalledApps()
+    }
+
+    val filtered = remember(apps, query) {
+        val list = apps ?: emptyList()
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) {
+            list
+        } else {
+            list.filter { (pkg, label) ->
+                label.lowercase().contains(q) || pkg.lowercase().contains(q)
+            }
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.saf_app_picker_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text(stringResource(R.string.saf_app_picker_search_hint)) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(20.dp),
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_search),
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
+                    trailingIcon = {
+                        if (query.isNotEmpty()) {
+                            IconButton(onClick = { query = "" }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_close),
+                                    contentDescription = stringResource(R.string.action_clear),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                when {
+                    apps == null -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(220.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            ExpressiveLoadingView()
+                        }
+                    }
+
+                    filtered.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.saf_app_picker_empty),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 360.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            itemsIndexed(filtered, key = { _, pair -> pair.first }) { idx, (pkg, label) ->
+                                val itemShape = groupedItemShape(idx, filtered.size)
+                                Surface(
+                                    shape = itemShape,
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(itemShape)
+                                        .clickable { onSelectPackage(pkg) },
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_android_apk),
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = pkg,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(stringResource(R.string.action_cancel))
                     }
                 }
             }

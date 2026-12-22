@@ -9,9 +9,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.Environment
 import android.os.IBinder
-import android.os.storage.DiskInfo
 import android.os.storage.StorageManager
-import android.os.storage.VolumeInfo
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CompletableDeferred
@@ -1266,87 +1264,152 @@ class PrivilegedBackend(private val context: Context) {
     // 5. External Storage Disks & Partition Table (Non-Root + Root Enhanced)
     // =========================================================================
 
+    private fun reflectField(obj: Any, name: String): Any? = runCatching {
+        obj.javaClass.getField(name).get(obj)
+    }.getOrNull()
+
+    private fun reflectCall(obj: Any, name: String): Any? = runCatching {
+        obj.javaClass.getMethod(name).invoke(obj)
+    }.getOrNull()
+
+    private fun reflectStorageCall(methodName: String, vararg args: Any) {
+        val sm = storageManager ?: throw IllegalStateException("StorageManager unavailable")
+        val paramTypes = args.map {
+            when (it) {
+                is Int -> Int::class.javaPrimitiveType!!
+                else -> it.javaClass
+            }
+        }.toTypedArray()
+        try {
+            sm.javaClass.getMethod(methodName, *paramTypes).invoke(sm, *args)
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            throw (e.targetException ?: e)
+        }
+    }
+
     suspend fun listExternalDisks(): List<ExternalDiskInfo> = withContext(Dispatchers.IO) {
         val sm = storageManager ?: return@withContext emptyList()
-        val disks: List<DiskInfo> = runCatching { sm.getDisks() }.getOrDefault(emptyList())
-        val allVolumes: List<VolumeInfo> = runCatching { sm.getVolumes() }.getOrDefault(emptyList())
+        val disks: List<Any> = runCatching {
+            @Suppress("UNCHECKED_CAST")
+            (sm.javaClass.getMethod("getDisks").invoke(sm) as? List<Any>).orEmpty()
+        }.getOrDefault(emptyList())
+        val allVolumes: List<Any> = runCatching {
+            @Suppress("UNCHECKED_CAST")
+            (sm.javaClass.getMethod("getVolumes").invoke(sm) as? List<Any>).orEmpty()
+        }.getOrDefault(emptyList())
 
-        disks.map { disk ->
-            val diskId = disk.id.orEmpty()
-            val childVols = allVolumes.filter { it.diskId == diskId }.map { vol ->
-                val bestLabel = runCatching { sm.getBestVolumeDescription(vol) }.getOrNull()
-                    ?.takeIf { it.isNotBlank() }
-                    ?: vol.fsLabel?.takeIf { it.isNotBlank() }
-                    ?: vol.id.orEmpty()
-                ExternalVolumeEntry(
-                    id = vol.id.orEmpty(),
-                    diskId = diskId,
-                    label = bestLabel,
-                    fsLabel = vol.fsLabel.orEmpty(),
-                    fsUuid = vol.fsUuid.orEmpty(),
-                    fsType = vol.fsType.orEmpty(),
-                    state = vol.state,
-                    stateLabel = volumeStateLabel(vol.state),
-                    path = vol.getPath()?.absolutePath.orEmpty(),
-                    internalPath = vol.getInternalPath()?.absolutePath.orEmpty(),
-                    isMounted = vol.state == VolumeInfo.STATE_MOUNTED || vol.state == VolumeInfo.STATE_MOUNTED_READ_ONLY,
-                    isPublic = vol.type == VolumeInfo.TYPE_PUBLIC,
+        if (disks.isNotEmpty()) {
+            val bestDescMethod = runCatching {
+                val volCls = Class.forName("android.os.storage.VolumeInfo")
+                sm.javaClass.getMethod("getBestVolumeDescription", volCls)
+            }.getOrNull()
+
+            return@withContext disks.map { disk ->
+                val diskId = (reflectField(disk, "id") as? String).orEmpty()
+                val childVols = allVolumes.filter { (reflectField(it, "diskId") as? String) == diskId }.map { vol ->
+                    val volId = (reflectField(vol, "id") as? String).orEmpty()
+                    val fsLabel = (reflectField(vol, "fsLabel") as? String).orEmpty()
+                    val bestLabel = runCatching {
+                        bestDescMethod?.invoke(sm, vol) as? String
+                    }.getOrNull()?.takeIf { it.isNotBlank() }
+                        ?: fsLabel.takeIf { it.isNotBlank() }
+                        ?: volId
+                    val state = (reflectField(vol, "state") as? Int) ?: 0
+                    val type = (reflectField(vol, "type") as? Int) ?: -1
+                    val pathFile = reflectCall(vol, "getPath") as? File
+                    val internalFile = reflectCall(vol, "getInternalPath") as? File
+                    ExternalVolumeEntry(
+                        id = volId,
+                        diskId = diskId,
+                        label = bestLabel,
+                        fsLabel = fsLabel,
+                        fsUuid = (reflectField(vol, "fsUuid") as? String).orEmpty(),
+                        fsType = (reflectField(vol, "fsType") as? String).orEmpty(),
+                        state = state,
+                        stateLabel = volumeStateLabel(state),
+                        path = pathFile?.absolutePath.orEmpty(),
+                        internalPath = internalFile?.absolutePath.orEmpty(),
+                        isMounted = state == VOL_STATE_MOUNTED || state == VOL_STATE_MOUNTED_READ_ONLY,
+                        isPublic = type == VOL_TYPE_PUBLIC,
+                    )
+                }
+                val sysPath = (reflectField(disk, "sysPath") as? String).orEmpty()
+                val desc = (reflectCall(disk, "getDescription") as? String)?.takeIf { it.isNotBlank() }
+                    ?: (reflectField(disk, "label") as? String)?.takeIf { it.isNotBlank() }
+                    ?: diskId
+                ExternalDiskInfo(
+                    id = diskId,
+                    description = desc,
+                    sizeBytes = ((reflectField(disk, "size") as? Long) ?: 0L).coerceAtLeast(0L),
+                    sysPath = sysPath,
+                    blockDevPath = resolveDiskBlockDev(sysPath, diskId),
+                    isSd = (reflectCall(disk, "isSd") as? Boolean) == true,
+                    isUsb = (reflectCall(disk, "isUsb") as? Boolean) == true,
+                    isAdoptable = (reflectCall(disk, "isAdoptable") as? Boolean) == true,
+                    volumes = childVols,
                 )
             }
+        }
+
+        // Public-SDK fallback for standalone non-privileged APK installations
+        sm.storageVolumes.filter { !it.isPrimary }.mapNotNull { sv ->
+            val dir = StorageVolumeRepository.getVolumeDirectory(sv) ?: return@mapNotNull null
+            val uuid = sv.uuid.orEmpty()
+            val desc = runCatching { sv.getDescription(context) }.getOrNull().orEmpty().ifBlank { dir.name }
+            val total = runCatching {
+                val st = android.os.StatFs(dir.absolutePath)
+                st.blockCountLong * st.blockSizeLong
+            }.getOrDefault(0L)
+            val volEntry = ExternalVolumeEntry(
+                id = uuid.ifBlank { dir.name },
+                diskId = "public:${uuid.ifBlank { dir.name }}",
+                label = desc,
+                fsLabel = desc,
+                fsUuid = uuid,
+                fsType = "",
+                state = VOL_STATE_MOUNTED,
+                stateLabel = volumeStateLabel(VOL_STATE_MOUNTED),
+                path = dir.absolutePath,
+                internalPath = dir.absolutePath,
+                isMounted = true,
+                isPublic = true,
+            )
             ExternalDiskInfo(
-                id = diskId,
-                description = disk.description?.takeIf { it.isNotBlank() } ?: diskId,
-                sizeBytes = disk.size.coerceAtLeast(0L),
-                sysPath = disk.sysPath.orEmpty(),
-                blockDevPath = resolveDiskBlockDev(disk.sysPath.orEmpty(), diskId),
-                isSd = disk.isSd,
-                isUsb = disk.isUsb,
-                isAdoptable = disk.isAdoptable,
-                volumes = childVols,
+                id = volEntry.diskId,
+                description = desc,
+                sizeBytes = total,
+                sysPath = "",
+                blockDevPath = null,
+                isSd = sv.isRemovable,
+                isUsb = false,
+                isAdoptable = false,
+                volumes = listOf(volEntry),
             )
         }
     }
 
     suspend fun mountVolume(volId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sm = storageManager ?: throw IllegalStateException("StorageManager unavailable")
-            sm.mount(volId)
-        }
+        runCatching { reflectStorageCall("mount", volId) }
     }
 
     suspend fun unmountVolume(volId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sm = storageManager ?: throw IllegalStateException("StorageManager unavailable")
-            sm.unmount(volId)
-        }
+        runCatching { reflectStorageCall("unmount", volId) }
     }
 
     suspend fun formatVolume(volId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sm = storageManager ?: throw IllegalStateException("StorageManager unavailable")
-            sm.format(volId)
-        }
+        runCatching { reflectStorageCall("format", volId) }
     }
 
     suspend fun partitionPublic(diskId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sm = storageManager ?: throw IllegalStateException("StorageManager unavailable")
-            sm.partitionPublic(diskId)
-        }
+        runCatching { reflectStorageCall("partitionPublic", diskId) }
     }
 
     suspend fun partitionPrivate(diskId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sm = storageManager ?: throw IllegalStateException("StorageManager unavailable")
-            sm.partitionPrivate(diskId)
-        }
+        runCatching { reflectStorageCall("partitionPrivate", diskId) }
     }
 
     suspend fun partitionMixed(diskId: String, ratio: Int): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sm = storageManager ?: throw IllegalStateException("StorageManager unavailable")
-            sm.partitionMixed(diskId, ratio.coerceIn(10, 90))
-        }
+        runCatching { reflectStorageCall("partitionMixed", diskId, ratio.coerceIn(10, 90)) }
     }
 
     private suspend fun verifyRemovableExternalDisk(blockDev: String): String {
@@ -1600,15 +1663,15 @@ class PrivilegedBackend(private val context: Context) {
     }
 
     private fun volumeStateLabel(state: Int): String = when (state) {
-        VolumeInfo.STATE_UNMOUNTED -> "Unmounted"
-        VolumeInfo.STATE_CHECKING -> "Checking"
-        VolumeInfo.STATE_MOUNTED -> "Mounted"
-        VolumeInfo.STATE_MOUNTED_READ_ONLY -> "Mounted (RO)"
-        VolumeInfo.STATE_FORMATTING -> "Formatting"
-        VolumeInfo.STATE_EJECTING -> "Ejecting"
-        VolumeInfo.STATE_UNMOUNTABLE -> "Unmountable"
-        VolumeInfo.STATE_REMOVED -> "Removed"
-        VolumeInfo.STATE_BAD_REMOVAL -> "Bad removal"
+        VOL_STATE_UNMOUNTED -> "Unmounted"
+        VOL_STATE_CHECKING -> "Checking"
+        VOL_STATE_MOUNTED -> "Mounted"
+        VOL_STATE_MOUNTED_READ_ONLY -> "Mounted (RO)"
+        VOL_STATE_FORMATTING -> "Formatting"
+        VOL_STATE_EJECTING -> "Ejecting"
+        VOL_STATE_UNMOUNTABLE -> "Unmountable"
+        VOL_STATE_REMOVED -> "Removed"
+        VOL_STATE_BAD_REMOVAL -> "Bad removal"
         else -> "State($state)"
     }
 
@@ -1646,6 +1709,16 @@ class PrivilegedBackend(private val context: Context) {
     }
 
     companion object {
+        private const val VOL_TYPE_PUBLIC = 0
+        private const val VOL_STATE_UNMOUNTED = 0
+        private const val VOL_STATE_CHECKING = 1
+        private const val VOL_STATE_MOUNTED = 2
+        private const val VOL_STATE_MOUNTED_READ_ONLY = 3
+        private const val VOL_STATE_FORMATTING = 4
+        private const val VOL_STATE_EJECTING = 5
+        private const val VOL_STATE_UNMOUNTABLE = 6
+        private const val VOL_STATE_REMOVED = 7
+        private const val VOL_STATE_BAD_REMOVAL = 8
         private const val MM_PACKAGE = "org.avium.mountmanager"
         private const val MM_SERVICE_CLASS = "org.avium.mountmanager.MountManagerService"
         private const val FILE_PROVIDER_AUTHORITY = "org.avium.files.fileprovider"

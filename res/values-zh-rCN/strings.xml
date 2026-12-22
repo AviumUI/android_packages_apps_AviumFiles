@@ -217,4 +217,18 @@
     <string name="tools_filter_all">全部 (%1$d)</string>
     <string name="tools_dumper_empty">未找到匹配的块设备分区</string>
     <string name="tools_dumper_dump_btn">读出 .img</string>
+
+    <!-- Android/data 与 Android/obb 系统 SAF 访问 -->
+    <string name="saf_android_data_title">受限的 Android/data 目录</string>
+    <string name="saf_android_data_desc">Android 11 及以上系统限制直接访问 Android/data 与 Android/obb。可通过系统 SAF 授权当前目录、在 Android 13–16 上选择应用授权子目录，或调用系统文件应用打开。</string>
+    <string name="saf_action_grant_current">通过系统 SAF 授权当前目录</string>
+    <string name="saf_action_pick_app">选择应用授权子目录</string>
+    <string name="saf_action_open_system_files">调用系统文件应用打开</string>
+    <string name="saf_authorized_subdirs">已授权的应用子目录</string>
+    <string name="saf_app_picker_title">选择应用授权子目录</string>
+    <string name="saf_app_picker_search_hint">搜索应用名称或包名…</string>
+    <string name="saf_app_picker_empty">未找到匹配的应用</string>
+    <string name="msg_saf_granted">已通过系统 SAF 获得目录访问权限</string>
+    <string name="msg_saf_picker_unavailable">无法打开系统文件授权界面</string>
+    <string name="msg_system_files_unavailable">未找到系统文件应用</string>
 </resources>

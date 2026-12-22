@@ -4,10 +4,15 @@
 android_app {
     name: "AviumFiles",
     manifest: "AndroidManifest.xml",
-    srcs: ["src/**/*.kt"],
+    srcs: [
+        "src/**/*.kt",
+        "aidl/**/*.aidl",
+    ],
+    aidl: {
+        local_include_dirs: ["aidl"],
+    },
     resource_dirs: ["res"],
     static_libs: [
-        "avium_mountmanager_api",
         "kotlin-stdlib",
         "kotlinx_coroutines_android",
         "androidx.core_core-ktx",
@@ -29,13 +34,13 @@ android_app {
         "xz-java",
     ],
     jni_libs: ["libaviumfiles_archive"],
-    required: [
-        "privapp_whitelist_org.avium.files",
-        "avium_blockd",
-    ],
+    use_embedded_native_libs: true,
+    required: ["privapp_whitelist_org.avium.files"],
     privapp_allowlist: "privapp_whitelist_org.avium.files.xml",
     privileged: true,
-    platform_apis: true,
+    sdk_version: "current",
+    min_sdk_version: "29",
+    target_sdk_version: "36",
     system_ext_specific: true,
     certificate: "platform",
     optimize: {

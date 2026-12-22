@@ -16,11 +16,13 @@
 
 package org.avium.files.ui
 
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -28,6 +30,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Box
@@ -66,6 +69,7 @@ import org.avium.files.R
 import org.avium.files.data.ClipboardOp
 import org.avium.files.data.FileItem
 import org.avium.files.data.FsRepairMode
+import org.avium.files.data.SafAccessHelper
 import org.avium.files.data.SuperImageEngine
 import org.avium.files.data.ViewMode
 import org.avium.files.ui.components.CompressDialog
@@ -110,6 +114,23 @@ class FilesActivity : ComponentActivity() {
     private val pendingIntentAction = MutableStateFlow<IncomingAction?>(null)
     private var mediaReceiverRegistered = false
 
+    private val legacyStoragePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        viewModel.refreshPermission()
+    }
+
+    private val safTreeLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val treeUri = result.data?.data
+            if (treeUri != null) {
+                viewModel.onSafTreeGranted(treeUri)
+            }
+        }
+    }
+
     private val mediaVolumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             viewModel.refreshAll()
@@ -129,6 +150,8 @@ class FilesActivity : ComponentActivity() {
                     incomingActionFlow = pendingIntentAction,
                     onConsumeIncomingAction = { pendingIntentAction.value = null },
                     onRequestAllFilesAccess = ::openAllFilesAccessSettings,
+                    onRequestSafTree = ::launchSafTreePicker,
+                    onOpenSystemFiles = ::openInSystemFilesApp,
                 )
             }
         }
@@ -150,7 +173,11 @@ class FilesActivity : ComponentActivity() {
                 addAction(Intent.ACTION_MEDIA_EJECT)
                 addDataScheme("file")
             }
-            registerReceiver(mediaVolumeReceiver, filter, Context.RECEIVER_EXPORTED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(mediaVolumeReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(mediaVolumeReceiver, filter)
+            }
             mediaReceiverRegistered = true
         }
     }
@@ -169,11 +196,42 @@ class FilesActivity : ComponentActivity() {
     }
 
     private fun openAllFilesAccessSettings() {
-        val packageUri = Uri.parse("package:$packageName")
-        val appIntent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, packageUri)
-        val fallbackIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-        runCatching { startActivity(appIntent) }
-            .onFailure { runCatching { startActivity(fallbackIntent) } }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val packageUri = Uri.parse("package:$packageName")
+            val appIntent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, packageUri)
+            val fallbackIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+            runCatching { startActivity(appIntent) }
+                .onFailure { runCatching { startActivity(fallbackIntent) } }
+        } else {
+            legacyStoragePermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                ),
+            )
+        }
+    }
+
+    private fun launchSafTreePicker(targetPath: String) {
+        val intent = SafAccessHelper.buildOpenTreeIntent(targetPath)
+        runCatching {
+            safTreeLauncher.launch(intent)
+        }.onFailure {
+            viewModel.emitUserMessage(getString(R.string.msg_saf_picker_unavailable))
+        }
+    }
+
+    private fun openInSystemFilesApp(targetPath: String) {
+        val intent = SafAccessHelper.buildOpenSystemFilesIntent(this, targetPath)
+        if (intent == null) {
+            viewModel.emitUserMessage(getString(R.string.msg_system_files_unavailable))
+            return
+        }
+        runCatching {
+            startActivity(intent)
+        }.onFailure {
+            viewModel.emitUserMessage(getString(R.string.msg_system_files_unavailable))
+        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -255,6 +313,8 @@ private fun FilesAppRoot(
     incomingActionFlow: MutableStateFlow<IncomingAction?>,
     onConsumeIncomingAction: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
+    onRequestSafTree: (String) -> Unit,
+    onOpenSystemFiles: (String) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val incomingAction by incomingActionFlow.collectAsStateWithLifecycle()
@@ -569,6 +629,9 @@ private fun FilesAppRoot(
                             onCancelClipboard = { viewModel.clearClipboard() },
                             onRequestNewFolder = { showNewFolderDialog = true },
                             onRequestNewFile = { showNewFileDialog = true },
+                            onRequestSafTree = onRequestSafTree,
+                            onOpenSystemFiles = onOpenSystemFiles,
+                            loadInstalledApps = { viewModel.listInstalledPackagesForAndroidData() },
                         )
                     }
 
@@ -885,6 +948,7 @@ private fun FilesAppRoot(
             onShare = { viewModel.shareItems(listOf(it)) },
             onOpenWith = { viewModel.openExternally(it, chooser = true) },
             onDismiss = { imageViewerState = null },
+            resolveReadablePath = { viewModel.resolveReadablePath(it) },
         )
     }
 

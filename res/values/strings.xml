@@ -217,4 +217,18 @@
     <string name="tools_filter_all">All (%1$d)</string>
     <string name="tools_dumper_empty">No matching block partitions found</string>
     <string name="tools_dumper_dump_btn">Dump .img</string>
+
+    <!-- Android/data & Android/obb SAF Access -->
+    <string name="saf_android_data_title">Android/data access restricted</string>
+    <string name="saf_android_data_desc">Android 11+ restricts direct access to Android/data and Android/obb. Grant access via the system Storage Access Framework (SAF), pick an app subfolder on Android 13–16, or open it in the system Files app.</string>
+    <string name="saf_action_grant_current">Authorize current folder via SAF</string>
+    <string name="saf_action_pick_app">Select app subfolder to authorize</string>
+    <string name="saf_action_open_system_files">Open in System Files</string>
+    <string name="saf_authorized_subdirs">Authorized app folders</string>
+    <string name="saf_app_picker_title">Select app subfolder</string>
+    <string name="saf_app_picker_search_hint">Search app name or package…</string>
+    <string name="saf_app_picker_empty">No matching apps found</string>
+    <string name="msg_saf_granted">Folder access granted via SAF</string>
+    <string name="msg_saf_picker_unavailable">System document picker unavailable</string>
+    <string name="msg_system_files_unavailable">System Files app not found</string>
 </resources>

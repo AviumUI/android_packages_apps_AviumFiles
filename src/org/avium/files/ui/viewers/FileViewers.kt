@@ -169,6 +169,7 @@ fun ImageViewerDialog(
     onShare: (FileItem) -> Unit,
     onOpenWith: (FileItem) -> Unit,
     onDismiss: () -> Unit,
+    resolveReadablePath: suspend (String) -> String = { it },
 ) {
     if (images.isEmpty()) return
     val safeInitial = initialIndex.coerceIn(0, images.lastIndex)
@@ -202,6 +203,7 @@ fun ImageViewerDialog(
                 val imageItem = images[page]
                 ZoomableImagePage(
                     item = imageItem,
+                    resolveReadablePath = resolveReadablePath,
                     onTap = { showChrome = !showChrome },
                     onZoomChanged = { isZoomed ->
                         if (page == pagerState.currentPage) {
@@ -303,6 +305,7 @@ fun ImageViewerDialog(
 @Composable
 private fun ZoomableImagePage(
     item: FileItem,
+    resolveReadablePath: suspend (String) -> String,
     onTap: () -> Unit,
     onZoomChanged: (Boolean) -> Unit,
 ) {
@@ -311,7 +314,10 @@ private fun ZoomableImagePage(
         key1 = item.path,
         key2 = item.lastModifiedMillis,
     ) {
-        val loaded = withContext(Dispatchers.IO) { decodeSampledImage(item.path) }
+        val loaded = withContext(Dispatchers.IO) {
+            val readable = resolveReadablePath(item.path)
+            decodeSampledImage(readable)
+        }
         value = false to loaded
     }
 

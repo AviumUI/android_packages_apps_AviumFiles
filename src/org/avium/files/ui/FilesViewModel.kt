@@ -17,6 +17,8 @@
 package org.avium.files.ui
 
 import android.app.Application
+import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +52,7 @@ import org.avium.files.data.LpPartitionInfo
 import org.avium.files.data.OperationProgress
 import org.avium.files.data.PrivilegedBackend
 import org.avium.files.data.PrivilegedCapabilities
+import org.avium.files.data.SafAccessHelper
 import org.avium.files.data.SortField
 import org.avium.files.data.SortOrder
 import org.avium.files.data.StorageBreakdown
@@ -105,6 +108,18 @@ data class FilesUiState(
     val devicePartitions: List<DevicePartitionInfo> = emptyList(),
     val isFsRepairRunning: Boolean = false,
     val lastFsRepairResult: FsRepairResult? = null,
+    // Android/data & Android/obb SAF access state
+    val needsAndroidDataSafAccess: Boolean = false,
+    val isSafBackedDirectory: Boolean = false,
+    val authorizedAndroidDataSubdirs: List<String> = emptyList(),
+)
+
+private data class DirectoryLoadOutcome(
+    val items: List<FileItem>,
+    val needsAndroidDataSafAccess: Boolean = false,
+    val isSafBacked: Boolean = false,
+    val authorizedSubdirs: List<String> = emptyList(),
+    val error: Throwable? = null,
 )
 
 class FilesViewModel(application: Application) : AndroidViewModel(application) {
@@ -197,21 +212,22 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 prev.currentPath.isNotBlank() && (
                     prevActive?.kind == VolumeKind.ROOT_FS ||
                         prevActive?.kind == VolumeKind.MOUNTED_IMAGE ||
+                        SafAccessHelper.isRestrictedAndroidDataPath(prev.currentPath) ||
                         File(prev.currentPath).let { it.exists() && it.isDirectory }
                     ) -> prev.currentPath
                 else -> resolvedVolume?.path.orEmpty()
             }
 
-            val dirEntries = if (resolvedPath.isNotBlank()) {
-                listDirectorySmart(
+            val outcome = if (resolvedPath.isNotBlank()) {
+                listDirectoryOutcome(
                     dirPath = resolvedPath,
                     showHidden = prev.showHidden,
                     sortField = prev.sortField,
                     sortOrder = prev.sortOrder,
                     foldersFirst = prev.foldersFirst,
-                ).getOrElse { emptyList() }
+                )
             } else {
-                emptyList()
+                DirectoryLoadOutcome(emptyList())
             }
 
             _uiState.update {
@@ -223,7 +239,10 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                     bookmarks = bookmarks,
                     recentFiles = recent,
                     currentPath = resolvedPath,
-                    entries = dirEntries,
+                    entries = outcome.items,
+                    needsAndroidDataSafAccess = outcome.needsAndroidDataSafAccess,
+                    isSafBackedDirectory = outcome.isSafBacked,
+                    authorizedAndroidDataSubdirs = outcome.authorizedSubdirs,
                     isLoading = false,
                 )
             }
@@ -324,6 +343,9 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 isSearching = false,
                 searchResults = emptyList(),
                 selectedPaths = emptySet(),
+                needsAndroidDataSafAccess = false,
+                isSafBackedDirectory = false,
+                authorizedAndroidDataSubdirs = emptyList(),
             )
         }
         loadDirectory(volume.path)
@@ -369,6 +391,9 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 isSearching = false,
                 searchResults = emptyList(),
                 selectedPaths = emptySet(),
+                needsAndroidDataSafAccess = false,
+                isSafBackedDirectory = false,
+                authorizedAndroidDataSubdirs = emptyList(),
             )
         }
         loadDirectory(cleanTarget)
@@ -391,29 +416,121 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
-    private suspend fun listDirectorySmart(
+    private suspend fun listDirectoryOutcome(
         dirPath: String,
         showHidden: Boolean,
         sortField: SortField,
         sortOrder: SortOrder,
         foldersFirst: Boolean,
-    ): Result<List<FileItem>> {
+    ): DirectoryLoadOutcome {
         val clean = if (dirPath == "/") "/" else dirPath.trimEnd('/')
+
+        if (SafAccessHelper.isRestrictedAndroidDataPath(clean)) {
+            val normPath = SafAccessHelper.normalizePath(clean)
+
+            // 1. Try direct POSIX File.listFiles() first (succeeds on Android 10 & privileged builds)
+            val directItems = withContext(Dispatchers.IO) {
+                val dir = File(normPath)
+                val rawFiles = if (dir.exists() && dir.isDirectory) dir.listFiles() else null
+                val directAllowed = when {
+                    rawFiles == null -> false
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> true
+                    SafAccessHelper.isExactAndroidDataOrObbRoot(normPath) ->
+                        rawFiles.any { it.name != appContext.packageName }
+                    else -> {
+                        val pkg = SafAccessHelper.extractPackageSegment(normPath)
+                        (pkg == appContext.packageName) || rawFiles.isNotEmpty()
+                    }
+                }
+                if (directAllowed && rawFiles != null) {
+                    val items = ArrayList<FileItem>(rawFiles.size)
+                    for (file in rawFiles) {
+                        val hidden = file.name.startsWith(".")
+                        if (!showHidden && hidden) continue
+                        items.add(FileRepository.toFileItem(file, includeChildCount = true))
+                    }
+                    FileRepository.sortFileItems(items, sortField, sortOrder, foldersFirst)
+                } else {
+                    null
+                }
+            }
+            if (directItems != null) {
+                return DirectoryLoadOutcome(items = directItems)
+            }
+
+            // 2. Persisted SAF tree covering this path -> list via DocumentsContract
+            val treeUri = withContext(Dispatchers.IO) {
+                SafAccessHelper.findPersistedTreeForPath(appContext, normPath)
+            }
+            if (treeUri != null) {
+                val safRes = withContext(Dispatchers.IO) {
+                    SafAccessHelper.listSafDirectory(
+                        context = appContext,
+                        treeUri = treeUri,
+                        targetPath = normPath,
+                        showHidden = showHidden,
+                        sortField = sortField,
+                        sortOrder = sortOrder,
+                        foldersFirst = foldersFirst,
+                    )
+                }
+                if (safRes.isSuccess) {
+                    return DirectoryLoadOutcome(
+                        items = safRes.getOrThrow(),
+                        isSafBacked = true,
+                    )
+                }
+            }
+
+            // 3. Root fallback (su / KernelSU) via /data/media/0/Android/...
+            val caps = _uiState.value.capabilities
+            if (caps.hasRoot || caps.canBrowseRoot) {
+                val rootPath = SafAccessHelper.toRootDataMediaPath(normPath) ?: normPath
+                val priv = privilegedBackend.listRootDirectory(
+                    path = rootPath,
+                    showHidden = showHidden,
+                    sortField = sortField,
+                    sortOrder = sortOrder,
+                    foldersFirst = foldersFirst,
+                )
+                if (priv.isSuccess) {
+                    val mapped = priv.getOrThrow().map { item ->
+                        item.copy(path = SafAccessHelper.fromRootDataMediaPath(item.path))
+                    }
+                    return DirectoryLoadOutcome(items = mapped)
+                }
+            }
+
+            // 4. Restricted and not yet authorized -> prompt user with MD3E SAF Access Card
+            val authorizedSubdirs = withContext(Dispatchers.IO) {
+                SafAccessHelper.listPersistedSubdirPaths(appContext, normPath)
+            }
+            return DirectoryLoadOutcome(
+                items = emptyList(),
+                needsAndroidDataSafAccess = true,
+                authorizedSubdirs = authorizedSubdirs,
+            )
+        }
+
         val isStandardStorage = clean.startsWith("/storage/") || clean.startsWith("/sdcard")
         if (isStandardStorage) {
             val std = withContext(Dispatchers.IO) {
                 fileRepo.listDirectory(clean, showHidden, sortField, sortOrder, foldersFirst)
             }
-            if (std.isSuccess) return std
+            if (std.isSuccess) return DirectoryLoadOutcome(items = std.getOrThrow())
         }
         val caps = _uiState.value.capabilities
         if (caps.canBrowseRoot) {
             val priv = privilegedBackend.listRootDirectory(clean, showHidden, sortField, sortOrder, foldersFirst)
-            if (priv.isSuccess) return priv
+            if (priv.isSuccess) return DirectoryLoadOutcome(items = priv.getOrThrow())
         }
-        return withContext(Dispatchers.IO) {
+        val fallback = withContext(Dispatchers.IO) {
             fileRepo.listDirectory(clean, showHidden, sortField, sortOrder, foldersFirst)
         }
+        return fallback.fold(
+            onSuccess = { DirectoryLoadOutcome(items = it) },
+            onFailure = { DirectoryLoadOutcome(items = emptyList(), error = it) },
+        )
     }
 
     private fun loadDirectory(dirPath: String) {
@@ -422,20 +539,63 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         directoryJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
             val s = _uiState.value
-            val result = listDirectorySmart(
+            val outcome = listDirectoryOutcome(
                 dirPath = dirPath,
                 showHidden = s.showHidden,
                 sortField = s.sortField,
                 sortOrder = s.sortOrder,
                 foldersFirst = s.foldersFirst,
             )
-            result.onSuccess { items ->
-                _uiState.update { it.copy(entries = items, isLoading = false) }
-            }.onFailure { err ->
-                _uiState.update { it.copy(entries = emptyList(), isLoading = false) }
-                emitError(err)
+            _uiState.update {
+                it.copy(
+                    entries = outcome.items,
+                    needsAndroidDataSafAccess = outcome.needsAndroidDataSafAccess,
+                    isSafBackedDirectory = outcome.isSafBacked,
+                    authorizedAndroidDataSubdirs = outcome.authorizedSubdirs,
+                    isLoading = false,
+                )
+            }
+            if (outcome.error != null && !outcome.needsAndroidDataSafAccess) {
+                emitError(outcome.error)
             }
         }
+    }
+
+    fun onSafTreeGranted(uri: Uri) {
+        viewModelScope.launch {
+            val grantedPath = withContext(Dispatchers.IO) {
+                SafAccessHelper.persistTreeGrant(appContext, uri)
+            }
+            emitMessage(appContext.getString(R.string.msg_saf_granted))
+            if (!grantedPath.isNullOrBlank()) {
+                navigateTo(grantedPath)
+            } else {
+                val cur = _uiState.value.currentPath
+                if (cur.isNotBlank()) loadDirectory(cur)
+            }
+        }
+    }
+
+    fun emitUserMessage(message: String) {
+        emitMessage(message)
+    }
+
+    suspend fun listInstalledPackagesForAndroidData(): List<Pair<String, String>> =
+        withContext(Dispatchers.IO) {
+            SafAccessHelper.listInstalledPackagesForAndroidData(appContext)
+        }
+
+    suspend fun resolveReadablePath(path: String): String = withContext(Dispatchers.IO) {
+        val file = File(path)
+        if (file.exists() && file.canRead()) return@withContext path
+        if (SafAccessHelper.isRestrictedAndroidDataPath(path)) {
+            val tree = SafAccessHelper.findPersistedTreeForPath(appContext, path)
+            if (tree != null) {
+                val cached = SafAccessHelper.copySafFileToCache(appContext, tree, path)
+                if (cached != null) return@withContext cached.absolutePath
+            }
+        }
+        path
     }
 
     // =========================================================================
@@ -974,7 +1134,21 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         val parent = _uiState.value.currentPath
         if (trimmed.isEmpty() || parent.isBlank()) return
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { fileRepo.createFolder(parent, trimmed) }
+            val result = withContext(Dispatchers.IO) {
+                val direct = fileRepo.createFolder(parent, trimmed)
+                if (direct.isSuccess) {
+                    Result.success(Unit)
+                } else if (SafAccessHelper.isRestrictedAndroidDataPath(parent)) {
+                    val tree = SafAccessHelper.findPersistedTreeForPath(appContext, parent)
+                    if (tree != null && SafAccessHelper.createSafFolder(appContext, tree, parent, trimmed)) {
+                        Result.success(Unit)
+                    } else {
+                        direct.map { Unit }
+                    }
+                } else {
+                    direct.map { Unit }
+                }
+            }
             result.onSuccess {
                 emitMessage(appContext.getString(R.string.msg_created))
                 refreshAfterMutation()
@@ -989,7 +1163,21 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         val parent = _uiState.value.currentPath
         if (trimmed.isEmpty() || parent.isBlank()) return
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { fileRepo.createFile(parent, trimmed) }
+            val result = withContext(Dispatchers.IO) {
+                val direct = fileRepo.createFile(parent, trimmed)
+                if (direct.isSuccess) {
+                    Result.success(Unit)
+                } else if (SafAccessHelper.isRestrictedAndroidDataPath(parent)) {
+                    val tree = SafAccessHelper.findPersistedTreeForPath(appContext, parent)
+                    if (tree != null && SafAccessHelper.createSafFile(appContext, tree, parent, trimmed)) {
+                        Result.success(Unit)
+                    } else {
+                        direct.map { Unit }
+                    }
+                } else {
+                    direct.map { Unit }
+                }
+            }
             result.onSuccess {
                 emitMessage(appContext.getString(R.string.msg_created))
                 refreshAfterMutation()
@@ -1003,7 +1191,21 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         val trimmed = newName.trim()
         if (trimmed.isEmpty() || trimmed == item.name) return
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { fileRepo.rename(item.path, trimmed) }
+            val result = withContext(Dispatchers.IO) {
+                val direct = fileRepo.rename(item.path, trimmed)
+                if (direct.isSuccess) {
+                    Result.success(Unit)
+                } else if (SafAccessHelper.isRestrictedAndroidDataPath(item.path)) {
+                    val tree = SafAccessHelper.findPersistedTreeForPath(appContext, item.path)
+                    if (tree != null && SafAccessHelper.renameSafItem(appContext, tree, item.path, trimmed)) {
+                        Result.success(Unit)
+                    } else {
+                        direct.map { Unit }
+                    }
+                } else {
+                    direct.map { Unit }
+                }
+            }
             result.onSuccess {
                 emitMessage(appContext.getString(R.string.msg_renamed))
                 refreshAfterMutation()
@@ -1080,8 +1282,48 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             val result = withContext(Dispatchers.IO) {
-                fileRepo.deleteAll(paths) { progress ->
-                    _uiState.update { it.copy(progress = progress) }
+                val directPaths = ArrayList<String>()
+                val safPaths = ArrayList<String>()
+                for (path in paths) {
+                    if (SafAccessHelper.isRestrictedAndroidDataPath(path) &&
+                        !File(path).canWrite() &&
+                        SafAccessHelper.findPersistedTreeForPath(appContext, path) != null
+                    ) {
+                        safPaths.add(path)
+                    } else {
+                        directPaths.add(path)
+                    }
+                }
+                var deletedCount = 0
+                if (directPaths.isNotEmpty()) {
+                    val directRes = fileRepo.deleteAll(directPaths) { progress ->
+                        _uiState.update { it.copy(progress = progress) }
+                    }
+                    if (directRes.isFailure) return@withContext directRes
+                    deletedCount += directRes.getOrDefault(0)
+                }
+                if (safPaths.isNotEmpty()) {
+                    for ((idx, path) in safPaths.withIndex()) {
+                        _uiState.update {
+                            it.copy(
+                                progress = OperationProgress(
+                                    label = appContext.getString(R.string.action_delete),
+                                    current = directPaths.size + idx,
+                                    total = paths.size,
+                                    currentFileName = File(path).name,
+                                ),
+                            )
+                        }
+                        val tree = SafAccessHelper.findPersistedTreeForPath(appContext, path)
+                        if (tree != null && SafAccessHelper.deleteSafItem(appContext, tree, path)) {
+                            deletedCount++
+                        }
+                    }
+                }
+                if (deletedCount > 0) {
+                    Result.success(deletedCount)
+                } else {
+                    Result.failure(IllegalStateException("Failed to delete selected item(s)"))
                 }
             }
             _uiState.update { it.copy(progress = null) }
@@ -1214,9 +1456,21 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             val result = withContext(Dispatchers.IO) {
+                val readableArchivePath = resolveReadablePath(item.path)
+                val targetDestDir = if (SafAccessHelper.isRestrictedAndroidDataPath(destDir) &&
+                    !File(parentDir).canWrite()
+                ) {
+                    val fallbackRoot = File(
+                        PrivilegedBackend.defaultDumpDirectory().parentFile ?: File("/storage/emulated/0/Download"),
+                        "AviumExtracted",
+                    ).apply { mkdirs() }
+                    uniqueDestinationDir(fallbackRoot.absolutePath, baseName)
+                } else {
+                    destDir
+                }
                 ArchiveEngine.extractArchive(
-                    archivePath = item.path,
-                    destDir = destDir,
+                    archivePath = readableArchivePath,
+                    destDir = targetDestDir,
                     singleEntryName = singleEntryName,
                 ) { current, total, currentName ->
                     _uiState.update {
@@ -1258,16 +1512,22 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
     fun isBookmarked(path: String): Boolean = bookmarkStore.isBookmarked(path)
 
     fun openExternally(item: FileItem, chooser: Boolean = false) {
-        val result = fileRepo.openFileExternally(item.path, chooser = chooser)
-        if (result.isFailure) {
-            emitMessage(appContext.getString(R.string.msg_no_app))
+        viewModelScope.launch {
+            val readablePath = resolveReadablePath(item.path)
+            val result = fileRepo.openFileExternally(readablePath, chooser = chooser)
+            if (result.isFailure) {
+                emitMessage(appContext.getString(R.string.msg_no_app))
+            }
         }
     }
 
     fun shareItems(items: List<FileItem>) {
         if (items.isEmpty()) return
-        val result = fileRepo.shareFiles(items.map { it.path })
-        result.onFailure { err -> emitError(err) }
+        viewModelScope.launch {
+            val resolvedPaths = items.map { resolveReadablePath(it.path) }
+            val result = fileRepo.shareFiles(resolvedPaths)
+            result.onFailure { err -> emitError(err) }
+        }
     }
 
     fun isImageFile(item: FileItem): Boolean = FileRepository.isImageFile(item)
@@ -1288,25 +1548,56 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
         withContext(Dispatchers.IO) { fileRepo.computeDirectorySize(path) }
 
     suspend fun computeHashes(path: String): Pair<String, String> =
-        withContext(Dispatchers.IO) { fileRepo.computeHashes(path).getOrThrow() }
+        withContext(Dispatchers.IO) {
+            val readable = resolveReadablePath(path)
+            fileRepo.computeHashes(readable).getOrThrow()
+        }
 
     suspend fun readTextFile(path: String, maxBytes: Int = 512 * 1024): Result<Pair<String, Boolean>> {
         val direct = withContext(Dispatchers.IO) { fileRepo.readTextFile(path, maxBytes) }
         if (direct.isSuccess) return direct
+        if (SafAccessHelper.isRestrictedAndroidDataPath(path)) {
+            val safRes = withContext(Dispatchers.IO) {
+                val tree = SafAccessHelper.findPersistedTreeForPath(appContext, path)
+                if (tree != null) SafAccessHelper.readSafTextFile(appContext, tree, path, maxBytes) else null
+            }
+            if (safRes != null && safRes.isSuccess) return safRes
+        }
         if (_uiState.value.capabilities.hasRoot) {
-            return privilegedBackend.readRootTextFile(path, maxBytes)
+            val rootPath = if (SafAccessHelper.isRestrictedAndroidDataPath(path)) {
+                SafAccessHelper.toRootDataMediaPath(path) ?: path
+            } else {
+                path
+            }
+            return privilegedBackend.readRootTextFile(rootPath, maxBytes)
         }
         return direct
     }
 
     suspend fun writeTextFile(path: String, content: String): Result<Unit> =
-        withContext(Dispatchers.IO) { fileRepo.writeTextFile(path, content) }
+        withContext(Dispatchers.IO) {
+            val direct = fileRepo.writeTextFile(path, content)
+            if (direct.isSuccess) return@withContext direct
+            if (SafAccessHelper.isRestrictedAndroidDataPath(path)) {
+                val tree = SafAccessHelper.findPersistedTreeForPath(appContext, path)
+                if (tree != null) {
+                    return@withContext SafAccessHelper.writeSafTextFile(appContext, tree, path, content)
+                }
+            }
+            direct
+        }
 
     suspend fun listZipEntries(path: String): Result<List<ZipEntryItem>> =
-        withContext(Dispatchers.IO) { ArchiveEngine.listZipEntries(path) }
+        withContext(Dispatchers.IO) {
+            val readable = resolveReadablePath(path)
+            ArchiveEngine.listZipEntries(readable)
+        }
 
     suspend fun listArchiveEntries(path: String): Result<Pair<String, List<ZipEntryItem>>> =
-        withContext(Dispatchers.IO) { ArchiveEngine.listArchiveEntries(path) }
+        withContext(Dispatchers.IO) {
+            val readable = resolveReadablePath(path)
+            ArchiveEngine.listArchiveEntries(readable)
+        }
 
     private fun refreshAfterMutation() {
         val state = _uiState.value

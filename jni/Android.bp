@@ -3,6 +3,9 @@
 
 cc_library_shared {
     name: "libaviumfiles_archive",
+    sdk_version: "current",
+    min_sdk_version: "29",
+    stl: "c++_static",
     system_ext_specific: true,
     cpp_std: "c++17",
     srcs: [

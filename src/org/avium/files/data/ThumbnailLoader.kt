@@ -12,6 +12,7 @@ import android.graphics.Matrix
 import android.graphics.drawable.BitmapDrawable
 import android.media.ExifInterface
 import android.media.ThumbnailUtils
+import android.os.Build
 import android.os.CancellationSignal
 import android.util.LruCache
 import android.util.Size
@@ -58,10 +59,11 @@ class ThumbnailLoader(private val context: Context) {
         cache.get(key)?.let { return it }
 
         val bitmap: Bitmap? = withContext(Dispatchers.IO) {
+            val resolvedPath = resolveReadableThumbnailPath(item.path)
             when {
-                FileRepository.isImageFile(item) -> decodeImageThumbnail(item.path, sizePx)
-                FileRepository.isVideoFile(item) -> decodeVideoThumbnail(item.path, sizePx)
-                FileRepository.isApkFile(item) -> decodeApkIcon(item.path, sizePx)
+                FileRepository.isImageFile(item) -> decodeImageThumbnail(resolvedPath, sizePx)
+                FileRepository.isVideoFile(item) -> decodeVideoThumbnail(resolvedPath, sizePx)
+                FileRepository.isApkFile(item) -> decodeApkIcon(resolvedPath, sizePx)
                 else -> null
             }
         }
@@ -75,6 +77,19 @@ class ThumbnailLoader(private val context: Context) {
 
     fun clearCache() {
         cache.evictAll()
+    }
+
+    private fun resolveReadableThumbnailPath(path: String): String {
+        val file = File(path)
+        if (file.exists() && file.canRead()) return path
+        if (SafAccessHelper.isRestrictedAndroidDataPath(path)) {
+            val tree = SafAccessHelper.findPersistedTreeForPath(context, path)
+            if (tree != null) {
+                val cached = SafAccessHelper.copySafFileToCache(context, tree, path)
+                if (cached != null) return cached.absolutePath
+            }
+        }
+        return path
     }
 
     private fun cacheKey(path: String, lastModifiedMillis: Long, sizePx: Int): String {
@@ -144,10 +159,15 @@ class ThumbnailLoader(private val context: Context) {
     private fun decodeApkIcon(path: String, sizePx: Int): Bitmap? {
         return runCatching {
             val pm = context.packageManager
-            val pkgInfo = pm.getPackageArchiveInfo(
-                path,
-                PackageManager.PackageInfoFlags.of(0L),
-            ) ?: return null
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(
+                    path,
+                    PackageManager.PackageInfoFlags.of(0L),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(path, 0)
+            } ?: return null
             val appInfo = pkgInfo.applicationInfo ?: return null
             appInfo.sourceDir = path
             appInfo.publicSourceDir = path

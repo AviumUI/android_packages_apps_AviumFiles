@@ -5,9 +5,11 @@ package org.avium.files.data
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.os.storage.StorageManager
+import android.os.storage.StorageVolume
 import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -32,7 +34,7 @@ class StorageVolumeRepository(private val context: Context) {
                 ) {
                     continue
                 }
-                val dir = volume.directory ?: continue
+                val dir = getVolumeDirectory(volume) ?: continue
                 if (!dir.exists()) continue
                 val path = dir.absolutePath
                 if (!seenPaths.add(path)) continue
@@ -44,10 +46,11 @@ class StorageVolumeRepository(private val context: Context) {
                     ?: dir.name
 
                 val lowerDesc = description.lowercase(Locale.ROOT)
-                val lowerId = volume.id.lowercase(Locale.ROOT)
+                val volId = getVolumeId(volume, path)
+                val lowerId = volId.lowercase(Locale.ROOT)
                 val kind = when {
                     volume.isPrimary -> VolumeKind.INTERNAL
-                    volume.isExternallyManaged ||
+                    isVolumeExternallyManaged(volume) ||
                         lowerDesc.contains("dsu") ||
                         lowerId.startsWith("stub:") -> VolumeKind.DSU_EXTERNAL
                     lowerDesc.contains("usb") || lowerDesc.contains("otg") -> VolumeKind.USB
@@ -57,7 +60,7 @@ class StorageVolumeRepository(private val context: Context) {
 
                 result.add(
                     StorageVolumeItem(
-                        id = volume.id,
+                        id = volId,
                         label = description,
                         path = path,
                         totalBytes = total,
@@ -65,7 +68,7 @@ class StorageVolumeRepository(private val context: Context) {
                         usedBytes = used,
                         isPrimary = volume.isPrimary,
                         isRemovable = volume.isRemovable,
-                        isExternallyManaged = volume.isExternallyManaged,
+                        isExternallyManaged = isVolumeExternallyManaged(volume),
                         uuid = volume.uuid,
                         kind = kind,
                     ),
@@ -382,6 +385,28 @@ class StorageVolumeRepository(private val context: Context) {
     companion object {
         const val LARGE_FILE_THRESHOLD_BYTES = 50L * 1024L * 1024L
 
+        fun getVolumeDirectory(volume: StorageVolume): File? {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                return volume.directory
+            }
+            runCatching {
+                val method = volume.javaClass.getMethod("getPathFile")
+                val file = method.invoke(volume) as? File
+                if (file != null) return file
+            }
+            runCatching {
+                val method = volume.javaClass.getMethod("getPath")
+                val path = method.invoke(volume) as? String
+                if (!path.isNullOrBlank()) return File(path)
+            }
+            return if (volume.isPrimary) {
+                @Suppress("DEPRECATION")
+                Environment.getExternalStorageDirectory()
+            } else {
+                null
+            }
+        }
+
         private val DOCUMENT_EXTS = setOf(
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf",
             "csv", "odt", "ods", "odp", "epub", "json", "xml", "html", "htm", "log",
@@ -391,5 +416,20 @@ class StorageVolumeRepository(private val context: Context) {
             "zip", "rar", "7z", "tar", "tgz", "tbz2", "txz", "tzst", "tlz",
             "gz", "bz2", "xz", "lzma", "lz4", "zst", "jar", "iso", "wim", "cpio",
         )
+    }
+
+    private fun isVolumeExternallyManaged(volume: android.os.storage.StorageVolume): Boolean {
+        return runCatching {
+            val m = volume.javaClass.getMethod("isExternallyManaged")
+            (m.invoke(volume) as? Boolean) == true
+        }.getOrDefault(false)
+    }
+
+    private fun getVolumeId(volume: android.os.storage.StorageVolume, fallbackPath: String): String {
+        val reflected = runCatching {
+            volume.javaClass.getMethod("getId").invoke(volume) as? String
+        }.getOrNull()
+        if (!reflected.isNullOrBlank()) return reflected
+        return volume.uuid?.takeIf { it.isNotBlank() } ?: if (volume.isPrimary) "emulated;0" else fallbackPath
     }
 }

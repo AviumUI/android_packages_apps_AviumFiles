@@ -3,17 +3,21 @@
 
 package org.avium.files.data
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.webkit.MimeTypeMap
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -28,7 +32,7 @@ import kotlin.coroutines.coroutineContext
 
 class FileRepository(private val context: Context) {
 
-    fun hasAllFilesAccess(): Boolean = Companion.hasAllFilesAccess()
+    fun hasAllFilesAccess(): Boolean = Companion.hasAllFilesAccess(context)
 
     suspend fun listDirectory(
         dirPath: String,
@@ -543,7 +547,16 @@ class FileRepository(private val context: Context) {
         )
         private val APK_EXTENSIONS = setOf("apk", "apks", "xapk", "apex")
 
-        fun hasAllFilesAccess(): Boolean = Environment.isExternalStorageManager()
+        fun hasAllFilesAccess(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
 
         fun formatFileSize(bytes: Long): String {
             if (bytes < 0L) return "0 B"
