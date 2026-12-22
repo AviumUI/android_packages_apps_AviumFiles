@@ -197,6 +197,11 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(activeImageMounts = mounts) }
             }
         }
+        viewModelScope.launch {
+            privilegedBackend.capabilities.collect { caps ->
+                _uiState.update { it.copy(capabilities = caps) }
+            }
+        }
         refreshAll()
         detectCapabilitiesLightweight()
         scheduleBackgroundCacheCleanup()
@@ -456,6 +461,28 @@ class FilesViewModel(application: Application) : AndroidViewModel(application) {
                 .onSuccess { msg ->
                     emitMessage(msg)
                     detectCapabilitiesAndRefreshTools()
+                }
+                .onFailure { emitError(it) }
+        }
+    }
+
+    fun restartRootDaemon() {
+        viewModelScope.launch {
+            privilegedBackend.restartRootDaemon()
+                .onSuccess { pid ->
+                    _uiState.update { it.copy(capabilities = privilegedBackend.capabilities.value) }
+                    emitMessage(appContext.getString(R.string.msg_root_daemon_restarted, pid))
+                }
+                .onFailure { emitError(it) }
+        }
+    }
+
+    fun stopRootDaemon() {
+        viewModelScope.launch {
+            privilegedBackend.stopRootDaemon()
+                .onSuccess {
+                    _uiState.update { it.copy(capabilities = privilegedBackend.capabilities.value) }
+                    emitMessage(appContext.getString(R.string.msg_root_daemon_stopped))
                 }
                 .onFailure { emitError(it) }
         }

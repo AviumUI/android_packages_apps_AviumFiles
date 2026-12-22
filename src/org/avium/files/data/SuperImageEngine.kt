@@ -4,6 +4,8 @@
 package org.avium.files.data
 
 import android.content.Context
+import android.os.Process
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -95,6 +97,21 @@ data class SuperImageInfo(
 interface RandomAccessImageSource : Closeable {
     val logicalSize: Long
     fun readAt(logicalOffset: Long, dst: ByteArray, dstOff: Int, len: Int): Int
+}
+
+private class ByteArrayImageSource(
+    private val data: ByteArray,
+    override val logicalSize: Long = data.size.toLong(),
+) : RandomAccessImageSource {
+    override fun readAt(logicalOffset: Long, dst: ByteArray, dstOff: Int, len: Int): Int {
+        if (logicalOffset < 0L || logicalOffset >= data.size.toLong() || len <= 0) return 0
+        val off = logicalOffset.toInt()
+        val avail = (data.size - off).coerceAtMost(len)
+        System.arraycopy(data, off, dst, dstOff, avail)
+        return avail
+    }
+
+    override fun close() = Unit
 }
 
 class RawImageSource(private val raf: RandomAccessFile) : RandomAccessImageSource {
@@ -390,6 +407,72 @@ object SuperImageEngine {
             if (!backend.capabilities.value.hasRoot) {
                 throw SecurityException("Root access (KernelSU / Magisk / su) is required to inspect live /dev/block/by-name/super")
             }
+
+            // Fast path: single zero-fork native C++ RPC via aviumfiles_rootd (~3 ms)
+            if (backend.ensureRootDaemon()) {
+                val probeRes = backend.rootDaemonClient.probeSuper(
+                    superDevPath = LIVE_SUPER_BLOCK_DEV,
+                    headerReadBytes = 2L * 1024L * 1024L,
+                )
+                val probe = probeRes.getOrNull()
+                if (probe != null && probe.headerBytes.size >= 8192) {
+                    val superSize = probe.deviceSizeBytes.coerceAtLeast(0L)
+                    val parsed = ByteArrayImageSource(
+                        data = probe.headerBytes,
+                        logicalSize = maxOf(superSize, probe.headerBytes.size.toLong()),
+                    ).use { memSource ->
+                        parseLpMetadata(
+                            source = memSource,
+                            sourcePath = LIVE_SUPER_BLOCK_DEV,
+                            displayName = "super (live)",
+                            format = SuperImageFormat.LIVE_BLOCK,
+                            fileSizeBytes = superSize,
+                            requestedSlot = slotIndex,
+                            probeFsFromSource = false,
+                        )
+                    }
+                    val mapperFs = HashMap<String, String>(probe.mappers.size)
+                    for (m in probe.mappers) {
+                        if (m.fsType.isNotBlank()) {
+                            mapperFs[m.name] = m.fsType.uppercase(Locale.ROOT)
+                        }
+                    }
+                    val devToRead = probe.resolvedDev.ifBlank { LIVE_SUPER_BLOCK_DEV }
+                    val probedPartitions = parsed.partitions.map { part ->
+                        if (part.extents.isEmpty() || part.sizeBytes == 0L) {
+                            part.copy(detectedFs = "EMPTY")
+                        } else {
+                            val fromMapper = mapperFs[part.name]
+                            if (fromMapper != null) {
+                                part.copy(detectedFs = fromMapper)
+                            } else {
+                                val firstLinear = part.extents.firstOrNull { it.isLinear }
+                                val detected = if (firstLinear == null) {
+                                    "EMPTY"
+                                } else {
+                                    val hdr = backend.rootDaemonClient.readFile(
+                                        path = devToRead,
+                                        offset = firstLinear.targetData * LP_SECTOR_SIZE,
+                                        maxBytes = 65536,
+                                    ).getOrNull()?.data
+                                    if (hdr != null && hdr.size >= 4096) detectFsFromHeader(hdr) else "RAW"
+                                }
+                                part.copy(detectedFs = detected)
+                            }
+                        }
+                    }
+                    return@runCatching parsed.copy(
+                        totalSizeBytes = if (superSize > 0L) superSize else parsed.totalSizeBytes,
+                        partitions = probedPartitions,
+                    )
+                }
+                val err = probeRes.exceptionOrNull()
+                if (err is CancellationException) throw err
+                if (err is RootDaemonException && err.errnoVal == 2) {
+                    throw IllegalStateException("This device does not have a /dev/block/by-name/super partition")
+                }
+            }
+
             val tmpFile = File(context.cacheDir, "live_super_meta.bin")
             val qTmp = PrivilegedBackend.shellQuote(tmpFile.absolutePath)
             val metaScript = """
@@ -843,8 +926,64 @@ object SuperImageEngine {
         onProgress: (Long, Long) -> Unit,
     ): File = coroutineScope {
         val total = partition.sizeBytes
-        val qDst = PrivilegedBackend.shellQuote(destFile.absolutePath)
         val mapperDev = "/dev/block/mapper/${partition.name}"
+
+        if (backend.ensureRootDaemon()) {
+            val myUid = Process.myUid()
+            var lastEmitMs = 0L
+            fun emitThrottled(cur: Long, tot: Long, force: Boolean = false) {
+                val now = System.currentTimeMillis()
+                val effectiveTot = if (tot > 0L) tot else maxOf(total, cur)
+                if (force || lastEmitMs == 0L || now - lastEmitMs >= PROGRESS_THROTTLE_MS || cur >= effectiveTot) {
+                    lastEmitMs = now
+                    onProgress(cur, effectiveTot)
+                }
+            }
+
+            val mapperStat = backend.rootDaemonClient.stat(mapperDev).getOrNull()
+            val singleLinearExt = if (partition.extents.size == 1 && partition.extents[0].isLinear) {
+                partition.extents[0]
+            } else {
+                null
+            }
+
+            val copyRpc = when {
+                mapperStat?.exists == true -> backend.rootDaemonClient.copyFile(
+                    srcPath = mapperDev,
+                    dstPath = destFile.absolutePath,
+                    srcOffset = 0L,
+                    length = -1L,
+                    chmodMode = 0x1A4,
+                    chownUid = myUid,
+                    chownGid = myUid,
+                    onProgress = { copied, streamTotal -> emitThrottled(copied, streamTotal) },
+                )
+                singleLinearExt != null -> backend.rootDaemonClient.copyFile(
+                    srcPath = LIVE_SUPER_BLOCK_DEV,
+                    dstPath = destFile.absolutePath,
+                    srcOffset = singleLinearExt.targetData * LP_SECTOR_SIZE,
+                    length = singleLinearExt.sizeBytes,
+                    chmodMode = 0x1A4,
+                    chownUid = myUid,
+                    chownGid = myUid,
+                    onProgress = { copied, streamTotal -> emitThrottled(copied, streamTotal) },
+                )
+                else -> null
+            }
+
+            if (copyRpc != null) {
+                if (copyRpc.isSuccess) {
+                    emitThrottled(total, total, force = true)
+                    return@coroutineScope destFile
+                }
+                val err = copyRpc.exceptionOrNull()
+                runCatching { destFile.delete() }
+                if (err is CancellationException) throw err
+                if (err is RootDaemonException) throw err
+            }
+        }
+
+        val qDst = PrivilegedBackend.shellQuote(destFile.absolutePath)
         val qMapper = PrivilegedBackend.shellQuote(mapperDev)
 
         val progressJob = launch(Dispatchers.IO) {

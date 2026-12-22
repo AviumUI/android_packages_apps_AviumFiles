@@ -34,6 +34,7 @@ android_app {
         "xz-java",
     ],
     jni_libs: ["libaviumfiles_archive"],
+    assets: [":aviumfiles_rootd_asset"],
     use_embedded_native_libs: true,
     required: ["privapp_whitelist_org.avium.files"],
     privapp_allowlist: "privapp_whitelist_org.avium.files.xml",

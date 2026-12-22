@@ -260,4 +260,12 @@
     <string name="dialog_go_to_path_hint">Enter directory path</string>
     <string name="extract_into_subfolder">Extract to \"%1$s/\" (Recommended)</string>
     <string name="extract_into_current">Extract directly here</string>
+
+    <!-- Persistent Root Daemon -->
+    <string name="tools_root_daemon_active">Root Daemon · PID %1$d</string>
+    <string name="tools_root_daemon_inactive">Root Daemon: Stopped</string>
+    <string name="tools_root_daemon_restart">Restart Daemon</string>
+    <string name="tools_root_daemon_stop">Stop Daemon</string>
+    <string name="msg_root_daemon_restarted">Root daemon restarted (PID %1$d)</string>
+    <string name="msg_root_daemon_stopped">Root daemon stopped</string>
 </resources>
