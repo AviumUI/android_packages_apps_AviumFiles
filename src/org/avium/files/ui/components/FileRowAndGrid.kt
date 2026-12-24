@@ -31,6 +31,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,6 +44,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -158,6 +160,7 @@ fun FileListRow(
     onLongClick: () -> Unit,
     onMoreClick: () -> Unit,
     modifier: Modifier = Modifier,
+    pathSubtitle: String? = null,
 ) {
     val containerColor = if (selectionMode || selected) {
         animateColorAsState(
@@ -304,6 +307,15 @@ fun FileListRow(
                             )
                         }
                     }
+                }
+                if (!pathSubtitle.isNullOrBlank()) {
+                    Text(
+                        text = pathSubtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
 
@@ -558,6 +570,10 @@ fun SelectionFloatingToolbar(
     onClear: () -> Unit,
     modifier: Modifier = Modifier,
     onExtract: (() -> Unit)? = null,
+    allSelected: Boolean = false,
+    onInvertSelection: (() -> Unit)? = null,
+    onBatchRename: (() -> Unit)? = null,
+    canShare: Boolean = true,
 ) {
     AnimatedVisibility(
         visible = selectedCount > 0,
@@ -577,7 +593,7 @@ fun SelectionFloatingToolbar(
             leadingContent = {
                 IconButton(
                     onClick = onClear,
-                    modifier = Modifier.size(40.dp),
+                    modifier = Modifier.size(38.dp),
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_close),
@@ -592,76 +608,121 @@ fun SelectionFloatingToolbar(
                         text = "$selectedCount",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                     )
                 }
             },
         ) {
-            IconButton(
-                onClick = onCopy,
-                modifier = Modifier.size(40.dp),
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_copy),
-                    contentDescription = stringResource(R.string.action_copy),
-                )
-            }
-            IconButton(
-                onClick = onMove,
-                modifier = Modifier.size(40.dp),
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_cut),
-                    contentDescription = stringResource(R.string.action_move),
-                )
-            }
-            if (canExtract && onExtract != null) {
                 IconButton(
-                    onClick = onExtract,
-                    modifier = Modifier.size(40.dp),
+                    onClick = onCopy,
+                    modifier = Modifier.size(38.dp),
                 ) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_unarchive),
-                        contentDescription = stringResource(R.string.action_extract),
+                        painter = painterResource(R.drawable.ic_copy),
+                        contentDescription = stringResource(R.string.action_copy),
                     )
                 }
-            } else {
                 IconButton(
-                    onClick = onCompress,
-                    modifier = Modifier.size(40.dp),
+                    onClick = onMove,
+                    modifier = Modifier.size(38.dp),
                 ) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_archive),
-                        contentDescription = stringResource(R.string.action_compress),
+                        painter = painterResource(R.drawable.ic_cut),
+                        contentDescription = stringResource(R.string.action_move),
                     )
                 }
-            }
-            IconButton(
-                onClick = onShare,
-                modifier = Modifier.size(40.dp),
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_share),
-                    contentDescription = stringResource(R.string.action_share),
-                )
-            }
-            IconButton(
-                onClick = onSelectAll,
-                modifier = Modifier.size(40.dp),
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_select_all),
-                    contentDescription = stringResource(R.string.action_select_all),
-                )
-            }
-            IconButton(
-                onClick = onDelete,
-                modifier = Modifier.size(40.dp),
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_delete),
-                    contentDescription = stringResource(R.string.action_delete),
-                )
+                if (canExtract && onExtract != null) {
+                    IconButton(
+                        onClick = onExtract,
+                        modifier = Modifier.size(38.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_unarchive),
+                            contentDescription = stringResource(R.string.action_extract),
+                        )
+                    }
+                } else {
+                    IconButton(
+                        onClick = onCompress,
+                        modifier = Modifier.size(38.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_archive),
+                            contentDescription = stringResource(R.string.action_compress),
+                        )
+                    }
+                }
+                if (selectedCount >= 2 && onBatchRename != null) {
+                    IconButton(
+                        onClick = onBatchRename,
+                        modifier = Modifier.size(38.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_rename),
+                            contentDescription = stringResource(R.string.action_batch_rename),
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onShare,
+                    enabled = canShare,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .alpha(if (canShare) 1f else 0.38f),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_share),
+                        contentDescription = stringResource(R.string.action_share),
+                    )
+                }
+                IconButton(
+                    onClick = if (allSelected) onClear else onSelectAll,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (allSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            } else {
+                                Color.Transparent
+                            },
+                        ),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_select_all),
+                        contentDescription = stringResource(
+                            if (allSelected) {
+                                R.string.action_deselect_all
+                            } else {
+                                R.string.action_select_all
+                            },
+                        ),
+                    )
+                }
+                if (onInvertSelection != null) {
+                    IconButton(
+                        onClick = onInvertSelection,
+                        modifier = Modifier.size(38.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_layers),
+                            contentDescription = stringResource(R.string.action_invert_selection),
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_delete),
+                        contentDescription = stringResource(R.string.action_delete),
+                    )
+                }
             }
         }
     }

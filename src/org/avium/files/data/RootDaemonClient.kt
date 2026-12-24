@@ -127,6 +127,15 @@ data class RootExecResult(
     val stderr: String,
 )
 
+data class KernelMountEntry(
+    val source: String,
+    val mountPoint: String,
+    val fsType: String,
+    val options: String,
+    val readOnly: Boolean,
+    val loopBackingFile: String,
+)
+
 class RootDaemonException(
     val errnoVal: Int,
     override val message: String,
@@ -839,6 +848,7 @@ class RootDaemonClient(
         path1: String,
         path2: String = "",
         mode: Int = 0,
+        timeoutMs: Long = DEFAULT_RPC_TIMEOUT_MS,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val w = PayloadWriter()
@@ -846,8 +856,116 @@ class RootDaemonClient(
             w.writeString(path1)
             w.writeString(path2)
             w.writeInt(mode)
-            sendRpc(OP_FILE_OP, w.toByteArray(), timeoutMs = DEFAULT_RPC_TIMEOUT_MS)
+            sendRpc(OP_FILE_OP, w.toByteArray(), timeoutMs = timeoutMs)
             Unit
+        }
+    }
+
+    suspend fun writeFile(
+        path: String,
+        data: ByteArray,
+        chmodMode: Int = 0,
+        chownUid: Int = -1,
+        chownGid: Int = -1,
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val w = PayloadWriter(path.length + data.size + 32)
+            w.writeString(path)
+            w.writeBytes(data)
+            w.writeInt(chmodMode)
+            w.writeInt(chownUid)
+            w.writeInt(chownGid)
+            val frame = sendRpc(
+                opcode = OP_WRITE_FILE.toInt() and 0xFFFF,
+                payload = w.toByteArray(),
+                timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+            )
+            PayloadReader(frame.payload).readLong()
+        }
+    }
+
+    suspend fun chown(
+        path: String,
+        uid: Int,
+        gid: Int,
+        recursive: Boolean = false,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val w = PayloadWriter()
+            w.writeString(path)
+            w.writeInt(uid)
+            w.writeInt(gid)
+            w.writeU8(if (recursive) 1 else 0)
+            sendRpc(
+                opcode = OP_CHOWN.toInt() and 0xFFFF,
+                payload = w.toByteArray(),
+                timeoutMs = if (recursive) 120_000L else DEFAULT_RPC_TIMEOUT_MS,
+            )
+            Unit
+        }
+    }
+
+    suspend fun chmodRecursive(
+        path: String,
+        mode: Int,
+    ): Result<Unit> = fileOp(
+        subOp = FILE_OP_CHMOD_RECURSIVE,
+        path1 = path,
+        path2 = "",
+        mode = mode,
+        timeoutMs = 120_000L,
+    )
+
+    suspend fun setSelinuxContext(
+        path: String,
+        ctx: String,
+    ): Result<Unit> = fileOp(
+        subOp = FILE_OP_SET_SELINUX,
+        path1 = path,
+        path2 = ctx,
+        mode = 0,
+    )
+
+    suspend fun createSymlink(
+        target: String,
+        linkPath: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val w = PayloadWriter()
+            w.writeString(target)
+            w.writeString(linkPath)
+            sendRpc(
+                opcode = OP_SYMLINK.toInt() and 0xFFFF,
+                payload = w.toByteArray(),
+                timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+            )
+            Unit
+        }
+    }
+
+    suspend fun listMounts(): Result<List<KernelMountEntry>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val frame = sendRpc(
+                opcode = OP_LIST_MOUNTS.toInt() and 0xFFFF,
+                payload = EMPTY_BYTES,
+                timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+            )
+            val r = PayloadReader(frame.payload)
+            val count = r.readInt().coerceAtLeast(0)
+            val list = ArrayList<KernelMountEntry>(count.coerceAtMost(512))
+            for (i in 0 until count) {
+                list.add(
+                    KernelMountEntry(
+                        source = r.readString(),
+                        mountPoint = r.readString(),
+                        fsType = r.readString(),
+                        options = r.readString(),
+                        readOnly = r.readU8() != 0,
+                        loopBackingFile = r.readString(),
+                    ),
+                )
+            }
+            list
         }
     }
 
@@ -1207,12 +1325,15 @@ class RootDaemonClient(
             out.write(scratch, 0, 8)
         }
 
-        fun writeString(s: String) {
-            val bytes = s.toByteArray(Charsets.UTF_8)
+        fun writeBytes(bytes: ByteArray) {
             writeInt(bytes.size)
             if (bytes.isNotEmpty()) {
                 out.write(bytes)
             }
+        }
+
+        fun writeString(s: String) {
+            writeBytes(s.toByteArray(Charsets.UTF_8))
         }
 
         fun toByteArray(): ByteArray = out.toByteArray()
@@ -1290,18 +1411,24 @@ class RootDaemonClient(
         private const val OP_READ_FILE = 0x0012
         private const val OP_COPY_FILE = 0x0013
         private const val OP_FILE_OP = 0x0014
+        const val OP_WRITE_FILE: Short = 0x0015
+        const val OP_CHOWN: Short = 0x0016
+        const val OP_SYMLINK: Short = 0x0017
         private const val OP_LIST_PARTITIONS = 0x0020
         private const val OP_LIST_DSU = 0x0021
         private const val OP_PROBE_SUPER = 0x0022
         private const val OP_UNSPARSE_IMAGE: Short = 0x0023
         private const val OP_ATTACH_LOOP: Short = 0x0024
         private const val OP_DETACH_LOOP: Short = 0x0025
+        const val OP_LIST_MOUNTS: Short = 0x0026
         private const val OP_EXEC = 0x0030
 
         const val FILE_OP_MKDIR_P = 1
         const val FILE_OP_DELETE_RECURSIVE = 2
         const val FILE_OP_RENAME = 3
         const val FILE_OP_CHMOD = 4
+        const val FILE_OP_CHMOD_RECURSIVE = 5
+        const val FILE_OP_SET_SELINUX = 6
 
         private const val CTL_DIR_NAME = "rootd_ctl"
         private const val ASSET_BIN_NAME = "aviumfiles_rootd"

@@ -84,7 +84,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.avium.files.R
 import org.avium.files.data.FileItem
 import org.avium.files.data.FileRepository
@@ -102,6 +104,18 @@ import org.avium.files.ui.theme.formatFullDateTime
 import org.avium.files.ui.theme.groupedItemShape
 import org.avium.files.ui.theme.safeFormatString
 import java.io.File
+import java.util.Locale
+
+private val ILLEGAL_FILENAME_CHARS = charArrayOf('*', '?', '"', '<', '>', '|', ':', '\\', '/')
+
+private val ARCHIVE_LIKE_EXTRA_EXTENSIONS = setOf(
+    "jar", "aar", "war", "ipa", "deb", "rpm", "cab", "wim", "bin", "raw",
+    "img", "simg", "iso", "ext4", "erofs", "f2fs", "squashfs", "dat", "br",
+)
+
+private fun hasIllegalFilenameChars(name: String): Boolean {
+    return name.indexOfAny(ILLEGAL_FILENAME_CHARS) >= 0
+}
 
 @Composable
 fun TextInputDialog(
@@ -112,6 +126,8 @@ fun TextInputDialog(
     allowSlash: Boolean = false,
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
+    rejectIllegalChars: Boolean = false,
+    disallowUnchanged: Boolean = false,
 ) {
     val initialSelectionEnd = remember(initialValue, allowSlash) {
         if (allowSlash) {
@@ -131,10 +147,12 @@ fun TextInputDialog(
     }
     val focusRequester = remember { FocusRequester() }
     val trimmed = fieldValue.text.trim()
+    val hasBadChars = if (allowSlash) false else (trimmed.contains('/') || (rejectIllegalChars && hasIllegalFilenameChars(trimmed)))
+    val isUnchanged = disallowUnchanged && trimmed == initialValue
     val isValid = if (allowSlash) {
-        trimmed.isNotEmpty()
+        trimmed.isNotEmpty() && !isUnchanged
     } else {
-        trimmed.isNotEmpty() && !trimmed.contains('/') && trimmed != "." && trimmed != ".."
+        trimmed.isNotEmpty() && !hasBadChars && trimmed != "." && trimmed != ".." && !isUnchanged
     }
 
     LaunchedEffect(Unit) {
@@ -155,6 +173,7 @@ fun TextInputDialog(
                 value = fieldValue,
                 onValueChange = { fieldValue = it },
                 label = { Text(label) },
+                isError = hasBadChars,
                 singleLine = true,
                 shape = RoundedCornerShape(16.dp),
                 trailingIcon = {
@@ -196,12 +215,13 @@ fun TextInputDialog(
 }
 
 private val COMPOUND_EXTENSIONS = listOf(
+    "new.dat.br", "new.dat",
     "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar.lz4", "tar.lz", "tar.lzma",
 )
 
 fun splitFilenameStemAndExt(name: String): Pair<String, String> {
     if (name.isEmpty()) return "" to ""
-    val lower = name.lowercase()
+    val lower = name.lowercase(Locale.ROOT)
     for (compound in COMPOUND_EXTENSIONS) {
         val suffix = ".$compound"
         if (lower.endsWith(suffix) && name.length > suffix.length) {
@@ -232,6 +252,8 @@ fun RenameFileDialog(
             confirmText = stringResource(R.string.action_rename),
             onConfirm = onConfirm,
             onDismiss = onDismiss,
+            rejectIllegalChars = true,
+            disallowUnchanged = true,
         )
         return
     }
@@ -252,8 +274,10 @@ fun RenameFileDialog(
     val cleanExt = extValue.trim().trimStart('.')
     val combined = if (cleanExt.isEmpty()) cleanStem else "$cleanStem.$cleanExt"
     val extChanged = !cleanExt.equals(origExt, ignoreCase = true)
+    val hasBadChars = hasIllegalFilenameChars(combined)
     val isValid = cleanStem.isNotEmpty() &&
-        !combined.contains('/') &&
+        combined != item.name &&
+        !hasBadChars &&
         combined != "." &&
         combined != ".."
 
@@ -276,6 +300,7 @@ fun RenameFileDialog(
                     value = stemValue,
                     onValueChange = { stemValue = it },
                     label = { Text(stringResource(R.string.rename_stem_label)) },
+                    isError = hasIllegalFilenameChars(cleanStem),
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     trailingIcon = {
@@ -299,6 +324,7 @@ fun RenameFileDialog(
                     onValueChange = { extValue = it },
                     label = { Text(stringResource(R.string.rename_ext_label)) },
                     prefix = { Text(".", fontFamily = FontFamily.Monospace) },
+                    isError = hasIllegalFilenameChars(cleanExt),
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     trailingIcon = {
@@ -422,7 +448,7 @@ fun CompressDialog(
         .removeSuffix(".zip")
         .trim()
     val finalName = if (cleanBase.isNotEmpty()) "$cleanBase.$selectedFormat" else ""
-    val isValid = cleanBase.isNotEmpty() && !cleanBase.contains('/') && cleanBase != "." && cleanBase != ".."
+    val isValid = cleanBase.isNotEmpty() && !hasIllegalFilenameChars(cleanBase) && cleanBase != "." && cleanBase != ".."
 
     LaunchedEffect(Unit) {
         focusRequester.requestFocus()
@@ -540,6 +566,7 @@ fun ExtractDestinationDialog(
     onExtractSubfolder: () -> Unit,
     onExtractHere: () -> Unit,
     onDismiss: () -> Unit,
+    onChooseCustomDir: (() -> Unit)? = null,
 ) {
     val subfolderLabel = safeFormatString(
         resId = R.string.extract_into_subfolder,
@@ -635,6 +662,35 @@ fun ExtractDestinationDialog(
                         )
                     }
                 }
+
+                if (onChooseCustomDir != null) {
+                    Surface(
+                        onClick = onChooseCustomDir,
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_folder),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Text(
+                                text = stringResource(R.string.action_extract_choose_folder),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
             }
         },
         confirmButton = {},
@@ -654,9 +710,27 @@ fun ConfirmDecompressOtaDialog(
 ) {
     val isNewDatBr = OtaBlockImageEngine.isNewDatBrFile(item.name)
     val isNewDat = OtaBlockImageEngine.isNewDatFile(item.name)
-    val siblingTransferList = remember(item.path) {
-        if (isNewDatBr || isNewDat) OtaBlockImageEngine.findSiblingTransferList(File(item.path)) else null
+    var siblingTransferList by remember(item.path) { mutableStateOf<File?>(null) }
+    var checkedSibling by remember(item.path) { mutableStateOf(false) }
+    var localFileExists by remember(item.path) { mutableStateOf(false) }
+
+    LaunchedEffect(item.path, isNewDatBr, isNewDat) {
+        checkedSibling = false
+        val (exists, found) = withContext(Dispatchers.IO) {
+            val file = File(item.path)
+            val ok = runCatching { file.exists() }.getOrDefault(false)
+            val sibling = if (ok && (isNewDatBr || isNewDat)) {
+                runCatching { OtaBlockImageEngine.findSiblingTransferList(file) }.getOrNull()
+            } else {
+                null
+            }
+            ok to sibling
+        }
+        localFileExists = exists
+        siblingTransferList = found
+        checkedSibling = true
     }
+
     val prefix = remember(item.name) {
         when {
             isNewDatBr && item.name.length > ".new.dat.br".length -> item.name.dropLast(".new.dat.br".length)
@@ -667,11 +741,13 @@ fun ConfirmDecompressOtaDialog(
     }
     val expectedTransferName = "$prefix.transfer.list"
     val outputName = when {
-        isNewDatBr -> if (siblingTransferList != null) "$prefix.img" else "$prefix.new.dat"
+        isNewDatBr -> if (siblingTransferList != null || !localFileExists) "$prefix.img" else "$prefix.new.dat"
         isNewDat -> "$prefix.img"
         else -> prefix.ifBlank { "${item.name}.out" }
     }
-    val missingRequiredTransferList = isNewDat && siblingTransferList == null
+    // Only block Extract when we verified on a directly readable local path that the sibling transfer.list is absent.
+    // On SAF/Root paths where File.exists() returns false, allow proceeding so the backend can resolve via SAF/root!
+    val missingRequiredTransferList = isNewDat && checkedSibling && localFileExists && siblingTransferList == null
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -724,7 +800,7 @@ fun ConfirmDecompressOtaDialog(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (isNewDatBr || isNewDat) {
+                if ((isNewDatBr || isNewDat) && checkedSibling && localFileExists) {
                     val statusBg = when {
                         siblingTransferList != null -> MaterialTheme.colorScheme.primaryContainer
                         missingRequiredTransferList -> MaterialTheme.colorScheme.errorContainer
@@ -738,7 +814,7 @@ fun ConfirmDecompressOtaDialog(
                     val statusText = when {
                         siblingTransferList != null -> stringResource(
                             R.string.dialog_decompress_ota_transfer_found,
-                            siblingTransferList.name,
+                            siblingTransferList!!.name,
                         )
                         isNewDatBr -> stringResource(
                             R.string.dialog_decompress_ota_transfer_missing_br,
@@ -1133,9 +1209,23 @@ fun FileItemMenuSheet(
     onDelete: () -> Unit,
     isArchiveEntry: Boolean = false,
     onDismiss: () -> Unit,
+    onShowInFolder: (() -> Unit)? = null,
+    onPermissions: (() -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val (toneBg, toneFg) = fileToneColors(item)
+    val canMutate = !isArchiveEntry && item.canWrite
+    val extLower = item.extension.lowercase(Locale.ROOT)
+    val canShowOpenAsArchive = isZip ||
+        extLower.isBlank() ||
+        FileRepository.isApkFile(item) ||
+        FileRepository.isMountableImage(item) ||
+        FileRepository.isOtaBlockOrBrFile(item) ||
+        extLower in ARCHIVE_LIKE_EXTRA_EXTENSIONS ||
+        (!FileRepository.isImageFile(item) &&
+            !FileRepository.isAudioFile(item) &&
+            !FileRepository.isVideoFile(item) &&
+            (item.mimeType.isBlank() || item.mimeType == "application/octet-stream" || item.mimeType == "*/*"))
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1194,66 +1284,50 @@ fun FileItemMenuSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                if (!isArchiveEntry) {
-                    IconButton(onClick = onToggleBookmark) {
-                        Icon(
-                            painter = painterResource(
-                                if (isBookmarked) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark,
-                            ),
-                            contentDescription = stringResource(
-                                if (isBookmarked) R.string.action_unbookmark else R.string.action_bookmark,
-                            ),
-                            tint = if (isBookmarked) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                    }
-                }
             }
 
             // Quick Action Tiles Row (hidden for read-only archive entries)
             if (!isArchiveEntry) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                QuickMenuTile(
-                    label = stringResource(R.string.action_copy),
-                    iconRes = R.drawable.ic_copy,
-                    onClick = onCopy,
-                    modifier = Modifier.weight(1f),
-                )
-                QuickMenuTile(
-                    label = stringResource(R.string.action_move),
-                    iconRes = R.drawable.ic_cut,
-                    onClick = onMove,
-                    modifier = Modifier.weight(1f),
-                )
-                QuickMenuTile(
-                    label = stringResource(R.string.action_rename),
-                    iconRes = R.drawable.ic_rename,
-                    onClick = onRename,
-                    modifier = Modifier.weight(1f),
-                )
-                if (!item.isDirectory) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     QuickMenuTile(
-                        label = stringResource(R.string.action_share),
-                        iconRes = R.drawable.ic_share,
-                        onClick = onShare,
+                        label = stringResource(R.string.action_copy),
+                        iconRes = R.drawable.ic_copy,
+                        onClick = onCopy,
                         modifier = Modifier.weight(1f),
                     )
-                } else {
-                    QuickMenuTile(
-                        label = stringResource(R.string.action_open),
-                        iconRes = R.drawable.ic_folder_open,
-                        onClick = onOpen,
-                        modifier = Modifier.weight(1f),
-                    )
+                    if (canMutate) {
+                        QuickMenuTile(
+                            label = stringResource(R.string.action_move),
+                            iconRes = R.drawable.ic_cut,
+                            onClick = onMove,
+                            modifier = Modifier.weight(1f),
+                        )
+                        QuickMenuTile(
+                            label = stringResource(R.string.action_rename),
+                            iconRes = R.drawable.ic_rename,
+                            onClick = onRename,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (!item.isDirectory) {
+                        QuickMenuTile(
+                            label = stringResource(R.string.action_share),
+                            iconRes = R.drawable.ic_share,
+                            onClick = onShare,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        QuickMenuTile(
+                            label = stringResource(R.string.action_open),
+                            iconRes = R.drawable.ic_folder_open,
+                            onClick = onOpen,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
-            }
-
             }
 
             // Grouped Action Rows
@@ -1298,6 +1372,15 @@ fun FileItemMenuSheet(
                     )
                 }
             } else buildList {
+                if (onShowInFolder != null) {
+                    add(
+                        MenuActionItem(
+                            label = stringResource(R.string.action_show_in_folder),
+                            iconRes = R.drawable.ic_folder_open,
+                            onClick = onShowInFolder,
+                        ),
+                    )
+                }
                 if (!item.isDirectory) {
                     add(
                         MenuActionItem(
@@ -1317,13 +1400,15 @@ fun FileItemMenuSheet(
                             onClick = onOpenWith,
                         ),
                     )
-                    add(
-                        MenuActionItem(
-                            label = stringResource(R.string.action_open_as_archive),
-                            iconRes = R.drawable.ic_archive,
-                            onClick = onOpenAsArchive,
-                        ),
-                    )
+                    if (canShowOpenAsArchive) {
+                        add(
+                            MenuActionItem(
+                                label = stringResource(R.string.action_open_as_archive),
+                                iconRes = R.drawable.ic_archive,
+                                onClick = onOpenAsArchive,
+                            ),
+                        )
+                    }
                     if (canMountImage) {
                         add(
                             MenuActionItem(
@@ -1368,15 +1453,26 @@ fun FileItemMenuSheet(
                         onClick = onCompress,
                     ),
                 )
-                add(
-                    MenuActionItem(
-                        label = stringResource(
-                            if (isBookmarked) R.string.action_unbookmark else R.string.action_bookmark,
+                if (item.isDirectory) {
+                    add(
+                        MenuActionItem(
+                            label = stringResource(
+                                if (isBookmarked) R.string.action_unbookmark else R.string.action_bookmark,
+                            ),
+                            iconRes = if (isBookmarked) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark,
+                            onClick = onToggleBookmark,
                         ),
-                        iconRes = if (isBookmarked) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark,
-                        onClick = onToggleBookmark,
-                    ),
-                )
+                    )
+                }
+                if (onPermissions != null) {
+                    add(
+                        MenuActionItem(
+                            label = stringResource(R.string.action_permissions),
+                            iconRes = R.drawable.ic_shield,
+                            onClick = onPermissions,
+                        ),
+                    )
+                }
                 add(
                     MenuActionItem(
                         label = stringResource(R.string.action_copy_path),
@@ -1391,14 +1487,16 @@ fun FileItemMenuSheet(
                         onClick = onProperties,
                     ),
                 )
-                add(
-                    MenuActionItem(
-                        label = stringResource(R.string.action_delete),
-                        iconRes = R.drawable.ic_delete,
-                        destructive = true,
-                        onClick = onDelete,
-                    ),
-                )
+                if (canMutate) {
+                    add(
+                        MenuActionItem(
+                            label = stringResource(R.string.action_delete),
+                            iconRes = R.drawable.ic_delete,
+                            destructive = true,
+                            onClick = onDelete,
+                        ),
+                    )
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1485,6 +1583,43 @@ private fun QuickMenuTile(
     }
 }
 
+private fun formatPermissionsWithOctal(perms: String): String {
+    val clean = perms.trim()
+    if (clean.isEmpty()) return "—"
+    if (clean.all { it in '0'..'7' } && clean.length in 3..4) {
+        return clean.padStart(4, '0')
+    }
+    val nine = when {
+        clean.length == 10 && clean[0] in charArrayOf('-', 'd', 'l', 'b', 'c', 'p', 's') -> clean.substring(1)
+        clean.length == 9 -> clean
+        else -> return clean
+    }
+    var mode = 0
+    if (nine[0] == 'r') mode = mode or 0x100
+    if (nine[1] == 'w') mode = mode or 0x080
+    when (nine[2]) {
+        'x' -> mode = mode or 0x040
+        's' -> mode = mode or 0x840
+        'S' -> mode = mode or 0x800
+    }
+    if (nine[3] == 'r') mode = mode or 0x020
+    if (nine[4] == 'w') mode = mode or 0x010
+    when (nine[5]) {
+        'x' -> mode = mode or 0x008
+        's' -> mode = mode or 0x408
+        'S' -> mode = mode or 0x400
+    }
+    if (nine[6] == 'r') mode = mode or 0x004
+    if (nine[7] == 'w') mode = mode or 0x002
+    when (nine[8]) {
+        'x' -> mode = mode or 0x001
+        't' -> mode = mode or 0x201
+        'T' -> mode = mode or 0x200
+    }
+    val octal = String.format(Locale.US, "%04o", mode)
+    return "$clean ($octal)"
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FilePropertiesSheet(
@@ -1492,30 +1627,49 @@ fun FilePropertiesSheet(
     computeDirSize: suspend (String) -> Pair<Long, Int>,
     computeHashes: suspend (String) -> Pair<String, String>,
     onDismiss: () -> Unit,
+    computeChecksumsMap: (suspend (FileItem) -> Map<String, String>)? = null,
+    loadSelinuxContext: (suspend (String) -> String)? = null,
+    onOpenPermissions: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val (toneBg, toneFg) = fileToneColors(item)
+    val isArchiveVirtual = item.path.startsWith("archive://")
+    val displayPath = if (isArchiveVirtual) item.path.removePrefix("archive://") else item.path
 
     var dirStats by remember(item.path) { mutableStateOf<Pair<Long, Int>?>(null) }
-    var computingDir by remember(item.path) { mutableStateOf(item.isDirectory) }
+    var computingDir by remember(item.path) { mutableStateOf(item.isDirectory && !isArchiveVirtual) }
 
-    var hashes by remember(item.path) { mutableStateOf<Pair<String, String>?>(null) }
+    var checksums by remember(item.path) { mutableStateOf<Map<String, String>?>(null) }
     var computingHashes by remember(item.path) { mutableStateOf(false) }
+    var checksumFailed by remember(item.path) { mutableStateOf(false) }
+    var verifyInput by remember(item.path) { mutableStateOf("") }
 
-    LaunchedEffect(item.path, item.isDirectory) {
-        if (item.isDirectory) {
+    var selinuxContext by remember(item.path) { mutableStateOf("") }
+
+    LaunchedEffect(item.path, item.isDirectory, isArchiveVirtual) {
+        if (item.isDirectory && !isArchiveVirtual) {
             computingDir = true
             dirStats = runCatching { computeDirSize(item.path) }.getOrNull()
+            computingDir = false
+        } else {
             computingDir = false
         }
     }
 
-    fun copyToClipboard(label: String, value: String) {
+    LaunchedEffect(item.path, isArchiveVirtual, loadSelinuxContext) {
+        if (!isArchiveVirtual && loadSelinuxContext != null) {
+            selinuxContext = runCatching { loadSelinuxContext(item.path).trim() }.getOrDefault("")
+        } else {
+            selinuxContext = ""
+        }
+    }
+
+    fun copyToClipboard(toastText: String, value: String) {
         val cm = context.getSystemService(ClipboardManager::class.java)
-        cm?.setPrimaryClip(ClipData.newPlainText(label, value))
-        Toast.makeText(context, label, Toast.LENGTH_SHORT).show()
+        cm?.setPrimaryClip(ClipData.newPlainText(toastText, value))
+        Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
     }
 
     ModalBottomSheet(
@@ -1565,7 +1719,7 @@ fun FilePropertiesSheet(
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
-                    val mime = item.mimeType.orEmpty().ifBlank {
+                    val mime = item.mimeType.ifBlank {
                         if (item.isDirectory) "inode/directory" else "application/octet-stream"
                     }
                     Text(
@@ -1577,29 +1731,36 @@ fun FilePropertiesSheet(
             }
 
             // Property rows
+            val permLabel = stringResource(R.string.prop_permissions)
+            val selinuxLabel = stringResource(R.string.selinux_context_label)
             val rows = buildList {
-                add(Triple(stringResource(R.string.prop_path), item.path, true))
+                add(Triple(stringResource(R.string.prop_path), displayPath, true))
+                if (item.isSymlink && item.symlinkTarget.isNotBlank()) {
+                    add(Triple("Symlink", "-> ${item.symlinkTarget}", true))
+                }
                 val typeDesc = when {
                     item.isDirectory && item.isSymlink -> "Folder (Symlink)"
                     item.isDirectory -> "Folder"
-                    item.isSymlink -> "${item.extension.orEmpty().uppercase().ifBlank { "File" }} (Symlink)"
-                    item.extension.orEmpty().isNotBlank() -> "${item.extension.orEmpty().uppercase()} · ${item.mimeType.orEmpty()}"
-                    else -> item.mimeType.orEmpty().ifBlank { "File" }
+                    item.isSymlink -> "${item.extension.uppercase(Locale.ROOT).ifBlank { "File" }} (Symlink)"
+                    item.extension.isNotBlank() -> "${item.extension.uppercase(Locale.ROOT)} · ${item.mimeType}"
+                    else -> item.mimeType.ifBlank { "File" }
                 }
                 add(Triple(stringResource(R.string.prop_type), typeDesc, false))
 
-                val sizeText = if (item.isDirectory) {
-                    when {
-                        computingDir -> stringResource(R.string.prop_calculating)
-                        dirStats != null -> "${formatBytes(dirStats!!.first)} (${dirStats!!.first} B)"
-                        else -> "—"
+                if (!item.isDirectory || !isArchiveVirtual) {
+                    val sizeText = if (item.isDirectory) {
+                        when {
+                            computingDir -> stringResource(R.string.prop_calculating)
+                            dirStats != null -> "${formatBytes(dirStats!!.first)} (${dirStats!!.first} B)"
+                            else -> "—"
+                        }
+                    } else {
+                        "${formatBytes(item.sizeBytes)} (${item.sizeBytes} B)"
                     }
-                } else {
-                    "${formatBytes(item.sizeBytes)} (${item.sizeBytes} B)"
+                    add(Triple(stringResource(R.string.prop_size), sizeText, false))
                 }
-                add(Triple(stringResource(R.string.prop_size), sizeText, false))
 
-                if (item.isDirectory) {
+                if (item.isDirectory && !isArchiveVirtual) {
                     val itemsVal = when {
                         computingDir -> stringResource(R.string.prop_calculating)
                         dirStats != null -> safeFormatString(
@@ -1618,13 +1779,21 @@ fun FilePropertiesSheet(
                 }
 
                 add(Triple(stringResource(R.string.prop_modified), formatFullDateTime(item.lastModifiedMillis), false))
-                val perms = item.permissions.orEmpty().ifBlank { "—" }
-                add(Triple(stringResource(R.string.prop_permissions), perms, false))
+                add(Triple(permLabel, formatPermissionsWithOctal(item.permissions), false))
+                if (item.uid >= 0 || item.gid >= 0) {
+                    val uidStr = if (item.uid >= 0) item.uid.toString() else "—"
+                    val gidStr = if (item.gid >= 0) item.gid.toString() else "—"
+                    add(Triple("UID:GID", "$uidStr:$gidStr", false))
+                }
+                if (selinuxContext.isNotBlank()) {
+                    add(Triple(selinuxLabel, selinuxContext, false))
+                }
             }
 
             val pathCopiedMsg = stringResource(R.string.msg_path_copied)
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 rows.forEachIndexed { index, (label, value, copyable) ->
+                    val useMono = copyable || label == permLabel || label == "UID:GID" || label == selinuxLabel
                     Surface(
                         shape = groupedItemShape(index, rows.size),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1678,7 +1847,7 @@ fun FilePropertiesSheet(
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 text = value,
-                                style = if (label == stringResource(R.string.prop_permissions) || copyable) {
+                                style = if (useMono) {
                                     MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace)
                                 } else {
                                     MaterialTheme.typography.bodyMedium
@@ -1690,8 +1859,25 @@ fun FilePropertiesSheet(
                 }
             }
 
-            // On-demand MD5 / SHA-256 checksum section for files
-            if (!item.isDirectory) {
+            // Edit Permissions (chmod / chown / SELinux) button
+            if (!isArchiveVirtual && onOpenPermissions != null) {
+                FilledTonalButton(
+                    onClick = onOpenPermissions,
+                    shape = ExpressiveShapes.PillShape,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_shield),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.action_permissions))
+                }
+            }
+
+            // On-demand MD5 / SHA-1 / SHA-256 / CRC32 checksum & verifier section for real files
+            if (!item.isDirectory && !isArchiveVirtual) {
                 Surface(
                     shape = ExpressiveShapes.TileShape,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1708,17 +1894,88 @@ fun FilePropertiesSheet(
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         when {
-                            hashes != null -> {
-                                ChecksumCopyBlock(
-                                    algorithm = "MD5",
-                                    digest = hashes!!.first,
-                                    onCopy = { copyToClipboard("MD5", hashes!!.first) },
+                            checksums != null && checksums!!.isNotEmpty() -> {
+                                val map = checksums!!
+                                map.forEach { (algo, digest) ->
+                                    val copiedLabel = safeFormatString(
+                                        resId = R.string.msg_checksum_copied,
+                                        fallback = "$algo copied",
+                                        algo,
+                                    )
+                                    ChecksumCopyBlock(
+                                        algorithm = algo,
+                                        digest = digest,
+                                        onCopy = { copyToClipboard(copiedLabel, digest) },
+                                    )
+                                }
+
+                                OutlinedTextField(
+                                    value = verifyInput,
+                                    onValueChange = { verifyInput = it },
+                                    placeholder = {
+                                        Text(
+                                            text = stringResource(R.string.checksum_verify_hint),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(14.dp),
+                                    trailingIcon = if (verifyInput.isNotEmpty()) {
+                                        {
+                                            IconButton(onClick = { verifyInput = "" }) {
+                                                Icon(
+                                                    painter = painterResource(R.drawable.ic_close),
+                                                    contentDescription = stringResource(R.string.action_clear),
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
-                                ChecksumCopyBlock(
-                                    algorithm = "SHA-256",
-                                    digest = hashes!!.second,
-                                    onCopy = { copyToClipboard("SHA-256", hashes!!.second) },
-                                )
+
+                                val normalizedInput = verifyInput.trim().lowercase(Locale.ROOT).replace(" ", "")
+                                if (normalizedInput.isNotEmpty()) {
+                                    val matchedAlgo = map.entries.firstOrNull { (_, v) ->
+                                        v.trim().lowercase(Locale.ROOT) == normalizedInput
+                                    }?.key
+                                    val isMatch = matchedAlgo != null
+                                    val badgeBg = if (isMatch) Color(0xFF1B7A3E).copy(alpha = 0.16f) else MaterialTheme.colorScheme.errorContainer
+                                    val badgeFg = if (isMatch) Color(0xFF1B7A3E) else MaterialTheme.colorScheme.onErrorContainer
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = badgeBg,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(
+                                                    if (isMatch) R.drawable.ic_check else R.drawable.ic_close,
+                                                ),
+                                                contentDescription = null,
+                                                tint = badgeFg,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = if (isMatch) {
+                                                    "${stringResource(R.string.checksum_match)} ($matchedAlgo)"
+                                                } else {
+                                                    stringResource(R.string.checksum_mismatch)
+                                                },
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = badgeFg,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                             computingHashes -> {
                                 Row(
@@ -1739,11 +1996,41 @@ fun FilePropertiesSheet(
                                 }
                             }
                             else -> {
+                                if (checksumFailed) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.errorContainer,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.msg_checksum_failed),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        )
+                                    }
+                                }
                                 FilledTonalButton(
                                     onClick = {
                                         computingHashes = true
+                                        checksumFailed = false
                                         scope.launch {
-                                            hashes = runCatching { computeHashes(item.path) }.getOrNull()
+                                            val result = runCatching {
+                                                if (computeChecksumsMap != null) {
+                                                    computeChecksumsMap(item)
+                                                } else {
+                                                    val pair = computeHashes(item.path)
+                                                    linkedMapOf(
+                                                        "MD5" to pair.first,
+                                                        "SHA-256" to pair.second,
+                                                    )
+                                                }
+                                            }.getOrNull()
+                                            if (result != null && result.isNotEmpty()) {
+                                                checksums = result
+                                            } else {
+                                                checksumFailed = true
+                                            }
                                             computingHashes = false
                                         }
                                     },

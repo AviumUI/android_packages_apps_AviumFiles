@@ -5,8 +5,13 @@
 
 package org.avium.files.ui.viewers
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
+import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -21,6 +26,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,10 +39,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -52,6 +61,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,6 +102,9 @@ import org.avium.files.ui.theme.LocalAviumDarkTheme
 import org.avium.files.ui.theme.formatBytes
 import java.util.Locale
 
+private val PLAYBACK_SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ApkInspectDialog(
     item: FileItem,
@@ -111,6 +124,14 @@ fun ApkInspectDialog(
     var errorMsg by remember(item.path) { mutableStateOf<String?>(null) }
     var permissionsExpanded by remember(item.path) { mutableStateOf(false) }
     var splitsExpanded by remember(item.path) { mutableStateOf(false) }
+
+    fun copyValueWithToast(label: String, value: String) {
+        val cm = context.getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText(label, value))
+        val msg = runCatching { context.getString(R.string.msg_checksum_copied, label) }
+            .getOrDefault("$label copied")
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+    }
 
     LaunchedEffect(item.path) {
         loading = true
@@ -304,10 +325,11 @@ fun ApkInspectDialog(
                                         ?.takeIf { it.isNotBlank() }
                                         ?: meta.installedVersionCode?.toString()
                                         ?: ""
-                                    Row(
+
+                                    FlowRow(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
                                         ApkRelationPill(
                                             relation = meta.installRelation,
@@ -357,6 +379,33 @@ fun ApkInspectDialog(
                                 }
                             }
 
+                            // Signature mismatch prominent warning banner
+                            if (meta.signatureMismatch) {
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_shield),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.apk_signature_mismatch_warning),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            }
+
                             // Metric Chips Row: Version | SDK Range | File Size
                             val versionText = if (meta.versionName.isNotBlank()) {
                                 "${meta.versionName} (${meta.versionCode})"
@@ -379,6 +428,7 @@ fun ApkInspectDialog(
                             } else {
                                 sdkFormatted
                             }
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -400,8 +450,8 @@ fun ApkInspectDialog(
                                 )
                             }
 
-                            // Package Name block
-                            if (meta.packageName.isNotEmpty()) {
+                            // Native ABIs Chips
+                            if (meta.nativeAbis.isNotEmpty()) {
                                 Surface(
                                     shape = RoundedCornerShape(18.dp),
                                     color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -409,19 +459,80 @@ fun ApkInspectDialog(
                                 ) {
                                     Column(
                                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Text(
-                                            text = stringResource(R.string.apk_package_name),
+                                            text = stringResource(R.string.apk_abi_label),
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
-                                        Text(
-                                            text = meta.packageName,
-                                            style = MaterialTheme.typography.bodySmall.copy(
-                                                fontFamily = FontFamily.Monospace,
-                                            ),
-                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            meta.nativeAbis.forEach { abi ->
+                                                Surface(
+                                                    shape = ExpressiveShapes.PillShape,
+                                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                ) {
+                                                    Text(
+                                                        text = abi,
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        ),
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Package Name block (selectable + 1-tap copy)
+                            if (meta.packageName.isNotEmpty()) {
+                                val pkgLabel = stringResource(R.string.apk_package_name)
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                                        ) {
+                                            Text(
+                                                text = pkgLabel,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            SelectionContainer {
+                                                Text(
+                                                    text = meta.packageName,
+                                                    style = MaterialTheme.typography.bodySmall.copy(
+                                                        fontFamily = FontFamily.Monospace,
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { copyValueWithToast(pkgLabel, meta.packageName) },
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_copy),
+                                                contentDescription = stringResource(R.string.action_copy),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -504,29 +615,49 @@ fun ApkInspectDialog(
                                 }
                             }
 
-                            // SHA-256 Signature Block
+                            // SHA-256 Signature Block (selectable + 1-tap copy)
                             if (meta.signatureSha256.isNotEmpty()) {
+                                val sigLabel = stringResource(R.string.apk_signature_sha256)
                                 Surface(
                                     shape = RoundedCornerShape(18.dp),
                                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Column(
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Text(
-                                            text = stringResource(R.string.apk_signature_sha256),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                        Text(
-                                            text = meta.signatureSha256,
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontFamily = FontFamily.Monospace,
-                                            ),
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                        )
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = sigLabel,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            SelectionContainer {
+                                                Text(
+                                                    text = meta.signatureSha256,
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontFamily = FontFamily.Monospace,
+                                                    ),
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { copyValueWithToast("SHA-256", meta.signatureSha256) },
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_copy),
+                                                contentDescription = stringResource(R.string.action_copy),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -693,20 +824,115 @@ fun AudioPlayerDialog(
     onOpenExternal: () -> Unit,
     onShare: () -> Unit,
     onDismiss: () -> Unit,
+    playlist: List<FileItem> = emptyList(),
+    initialIndex: Int = 0,
 ) {
+    val context = LocalContext.current
     val dark = LocalAviumDarkTheme.current
     val audioTone = remember(dark) { CategoryPalette.audio(dark) }
+    val audioManager = remember(context) { context.getSystemService(AudioManager::class.java) }
+    val audioAttributes = remember {
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+    }
 
-    var mediaPlayer by remember(item.path) { mutableStateOf<MediaPlayer?>(null) }
-    var loading by remember(item.path) { mutableStateOf(true) }
-    var errorMsg by remember(item.path) { mutableStateOf<String?>(null) }
-    var isPlaying by remember(item.path) { mutableStateOf(false) }
-    var durationMs by remember(item.path) { mutableIntStateOf(0) }
-    var positionMs by remember(item.path) { mutableIntStateOf(0) }
-    var isSeeking by remember(item.path) { mutableStateOf(false) }
-    var sliderPos by remember(item.path) { mutableFloatStateOf(0f) }
+    val tracks = remember(playlist, item.path) {
+        if (playlist.isNotEmpty()) playlist else listOf(item)
+    }
+    var currentIndex by remember(playlist, initialIndex, item.path) {
+        mutableIntStateOf(
+            if (playlist.isNotEmpty()) initialIndex.coerceIn(0, playlist.lastIndex) else 0,
+        )
+    }
+    val currentItem = tracks[currentIndex.coerceIn(0, tracks.lastIndex)]
 
-    LaunchedEffect(item.path) {
+    var mediaPlayer by remember(currentItem.path) { mutableStateOf<MediaPlayer?>(null) }
+    var loading by remember(currentItem.path) { mutableStateOf(true) }
+    var errorMsg by remember(currentItem.path) { mutableStateOf<String?>(null) }
+    var isPlaying by remember(currentItem.path) { mutableStateOf(false) }
+    var durationMs by remember(currentItem.path) { mutableIntStateOf(0) }
+    var positionMs by remember(currentItem.path) { mutableIntStateOf(0) }
+    var isSeeking by remember(currentItem.path) { mutableStateOf(false) }
+    var sliderPos by remember(currentItem.path) { mutableFloatStateOf(0f) }
+
+    var isLooping by remember { mutableStateOf(false) }
+    var speedIdx by remember { mutableIntStateOf(1) } // 1.0x
+    val playbackSpeed = PLAYBACK_SPEEDS[speedIdx]
+    var focusRequest by remember { mutableStateOf<AudioFocusRequest?>(null) }
+
+    val latestPlayer by rememberUpdatedState(mediaPlayer)
+    val latestLooping by rememberUpdatedState(isLooping)
+    val latestSpeed by rememberUpdatedState(playbackSpeed)
+
+    fun abandonAudioFocus() {
+        val req = focusRequest
+        focusRequest = null
+        if (req != null) {
+            runCatching { audioManager?.abandonAudioFocusRequest(req) }
+        }
+    }
+
+    fun requestAudioFocus(): Boolean {
+        val am = audioManager ?: return true
+        val existing = focusRequest
+        val req = existing ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(audioAttributes)
+            .setAcceptsDelayedFocusGain(false)
+            .setOnAudioFocusChangeListener { focusChange ->
+                when (focusChange) {
+                    AudioManager.AUDIOFOCUS_LOSS,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                    -> {
+                        runCatching { latestPlayer?.pause() }
+                        isPlaying = false
+                        if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+                            abandonAudioFocus()
+                        }
+                    }
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                        runCatching { latestPlayer?.setVolume(0.25f, 0.25f) }
+                    }
+                    AudioManager.AUDIOFOCUS_GAIN -> {
+                        runCatching { latestPlayer?.setVolume(1.0f, 1.0f) }
+                    }
+                }
+            }
+            .build()
+        focusRequest = req
+        val res = runCatching { am.requestAudioFocus(req) }
+            .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        return res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    fun applyPlaybackSpeed(mp: MediaPlayer, speed: Float, shouldKeepPlaying: Boolean) {
+        runCatching {
+            mp.playbackParams = mp.playbackParams.setSpeed(speed)
+            if (!shouldKeepPlaying && mp.isPlaying) {
+                mp.pause()
+            }
+        }
+    }
+
+    fun seekByDelta(deltaMs: Int) {
+        val mp = mediaPlayer ?: return
+        if (durationMs <= 0) return
+        val target = (positionMs + deltaMs).coerceIn(0, durationMs)
+        runCatching {
+            mp.seekTo(target)
+            positionMs = target
+            sliderPos = target.toFloat()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            abandonAudioFocus()
+        }
+    }
+
+    LaunchedEffect(currentItem.path) {
         loading = true
         errorMsg = null
         isPlaying = false
@@ -714,17 +940,12 @@ fun AudioPlayerDialog(
         positionMs = 0
         sliderPos = 0f
 
-        val path = resolveReadablePath(item) ?: item.path
+        val path = resolveReadablePath(currentItem) ?: currentItem.path
         var created: MediaPlayer? = null
         try {
             val prepared = withContext(Dispatchers.IO) {
                 val mp = MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build(),
-                    )
+                    setAudioAttributes(audioAttributes)
                     setDataSource(path)
                     prepare()
                 }
@@ -735,22 +956,37 @@ fun AudioPlayerDialog(
                 runCatching { prepared.release() }
                 return@LaunchedEffect
             }
+            prepared.isLooping = latestLooping
             prepared.setOnCompletionListener {
-                isPlaying = false
-                positionMs = durationMs
-                sliderPos = durationMs.toFloat()
+                if (latestLooping) {
+                    return@setOnCompletionListener
+                }
+                if (tracks.size > 1 && currentIndex < tracks.lastIndex) {
+                    currentIndex += 1
+                } else {
+                    isPlaying = false
+                    positionMs = durationMs
+                    sliderPos = durationMs.toFloat()
+                    abandonAudioFocus()
+                }
             }
             prepared.setOnErrorListener { _, what, extra ->
                 isPlaying = false
+                abandonAudioFocus()
                 errorMsg = "MediaPlayer error ($what/$extra)"
                 true
             }
             mediaPlayer = prepared
             durationMs = prepared.duration.coerceAtLeast(0)
             loading = false
-            runCatching {
-                prepared.start()
-                isPlaying = true
+            if (requestAudioFocus()) {
+                runCatching {
+                    prepared.start()
+                    if (latestSpeed != 1.0f) {
+                        applyPlaybackSpeed(prepared, latestSpeed, shouldKeepPlaying = true)
+                    }
+                    isPlaying = true
+                }
             }
         } catch (ce: CancellationException) {
             runCatching { created?.release() }
@@ -762,7 +998,7 @@ fun AudioPlayerDialog(
         }
     }
 
-    DisposableEffect(item.path) {
+    DisposableEffect(currentItem.path) {
         onDispose {
             val mp = mediaPlayer
             mediaPlayer = null
@@ -785,7 +1021,10 @@ fun AudioPlayerDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            abandonAudioFocus()
+            onDismiss()
+        },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(
@@ -818,7 +1057,28 @@ fun AudioPlayerDialog(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(onClick = onDismiss) {
+                    if (tracks.size > 1) {
+                        Surface(
+                            shape = ExpressiveShapes.PillShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Text(
+                                text = "${currentIndex + 1} / ${tracks.size}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            abandonAudioFocus()
+                            onDismiss()
+                        },
+                    ) {
                         Icon(
                             painter = painterResource(R.drawable.ic_close),
                             contentDescription = stringResource(R.string.action_close),
@@ -848,7 +1108,7 @@ fun AudioPlayerDialog(
 
                 // Filename & Meta
                 Text(
-                    text = item.name,
+                    text = currentItem.name,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center,
@@ -858,10 +1118,10 @@ fun AudioPlayerDialog(
                 )
                 Spacer(Modifier.height(4.dp))
                 val subtitle = buildString {
-                    append(formatBytes(item.sizeBytes))
-                    if (item.extension.isNotBlank()) {
+                    append(formatBytes(currentItem.sizeBytes))
+                    if (currentItem.extension.isNotBlank()) {
                         append(" · ")
-                        append(item.extension.uppercase(Locale.ROOT))
+                        append(currentItem.extension.uppercase(Locale.ROOT))
                     }
                 }
                 Text(
@@ -948,46 +1208,165 @@ fun AudioPlayerDialog(
 
                         Spacer(Modifier.height(12.dp))
 
-                        // Big Play/Pause Tonal FAB
+                        // Transport Controls Row: [Prev] [-10s] [Play/Pause] [+10s] [Next]
                         val toggleDesc = stringResource(
                             if (isPlaying) R.string.audio_pause else R.string.audio_play,
                         )
                         val iconTint = MaterialTheme.colorScheme.onPrimaryContainer
-                        FilledTonalIconButton(
-                            onClick = {
-                                val mp = mediaPlayer ?: return@FilledTonalIconButton
-                                if (isPlaying) {
-                                    runCatching { mp.pause() }
-                                    isPlaying = false
-                                } else {
-                                    runCatching {
-                                        if (durationMs > 0 && positionMs >= durationMs - 200) {
-                                            mp.seekTo(0)
-                                            positionMs = 0
-                                            sliderPos = 0f
-                                        }
-                                        mp.start()
-                                        isPlaying = true
-                                    }
-                                }
-                            },
-                            shape = RoundedCornerShape(22.dp),
-                            colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = iconTint,
-                            ),
+                        Row(
                             modifier = Modifier
-                                .size(64.dp)
-                                .semantics { contentDescription = toggleDesc },
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            PlayPauseGlyph(
-                                isPlaying = isPlaying,
-                                color = iconTint,
-                                modifier = Modifier.size(28.dp),
+                            if (tracks.size > 1) {
+                                IconButton(
+                                    enabled = currentIndex > 0,
+                                    onClick = { if (currentIndex > 0) currentIndex -= 1 },
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_chevron_right),
+                                        contentDescription = null,
+                                        modifier = Modifier
+                                            .size(24.dp)
+                                            .rotate(180f),
+                                    )
+                                }
+                            }
+
+                            FilledTonalIconButton(
+                                onClick = { seekByDelta(-10_000) },
+                                enabled = durationMs > 0,
+                                modifier = Modifier.size(44.dp),
+                            ) {
+                                Text(
+                                    text = "-10",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                )
+                            }
+
+                            Spacer(Modifier.width(12.dp))
+
+                            FilledTonalIconButton(
+                                onClick = {
+                                    val mp = mediaPlayer ?: return@FilledTonalIconButton
+                                    if (isPlaying) {
+                                        runCatching { mp.pause() }
+                                        isPlaying = false
+                                        abandonAudioFocus()
+                                    } else {
+                                        if (requestAudioFocus()) {
+                                            runCatching {
+                                                if (durationMs > 0 && positionMs >= durationMs - 200) {
+                                                    mp.seekTo(0)
+                                                    positionMs = 0
+                                                    sliderPos = 0f
+                                                }
+                                                mp.start()
+                                                if (playbackSpeed != 1.0f) {
+                                                    applyPlaybackSpeed(mp, playbackSpeed, shouldKeepPlaying = true)
+                                                }
+                                                isPlaying = true
+                                            }
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(22.dp),
+                                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = iconTint,
+                                ),
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .semantics { contentDescription = toggleDesc },
+                            ) {
+                                PlayPauseGlyph(
+                                    isPlaying = isPlaying,
+                                    color = iconTint,
+                                    modifier = Modifier.size(28.dp),
+                                )
+                            }
+
+                            Spacer(Modifier.width(12.dp))
+
+                            FilledTonalIconButton(
+                                onClick = { seekByDelta(10_000) },
+                                enabled = durationMs > 0,
+                                modifier = Modifier.size(44.dp),
+                            ) {
+                                Text(
+                                    text = "+10",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                )
+                            }
+
+                            if (tracks.size > 1) {
+                                IconButton(
+                                    enabled = currentIndex < tracks.lastIndex,
+                                    onClick = { if (currentIndex < tracks.lastIndex) currentIndex += 1 },
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_chevron_right),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(24.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+
+                        // Loop & Playback Speed Chips
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FilterChip(
+                                selected = isLooping,
+                                onClick = {
+                                    val next = !isLooping
+                                    isLooping = next
+                                    runCatching { mediaPlayer?.isLooping = next }
+                                },
+                                shape = ExpressiveShapes.PillShape,
+                                label = {
+                                    Text(
+                                        text = stringResource(R.string.audio_loop),
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                },
+                            )
+                            val speedFormatted = formatSpeedLabel(playbackSpeed)
+                            FilterChip(
+                                selected = playbackSpeed != 1.0f,
+                                onClick = {
+                                    val nextIdx = (speedIdx + 1) % PLAYBACK_SPEEDS.size
+                                    speedIdx = nextIdx
+                                    val nextSpeed = PLAYBACK_SPEEDS[nextIdx]
+                                    mediaPlayer?.let { mp ->
+                                        applyPlaybackSpeed(mp, nextSpeed, shouldKeepPlaying = isPlaying)
+                                    }
+                                },
+                                shape = ExpressiveShapes.PillShape,
+                                label = {
+                                    Text(
+                                        text = "${stringResource(R.string.audio_speed)} $speedFormatted",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                        ),
+                                    )
+                                },
                             )
                         }
 
-                        Spacer(Modifier.height(18.dp))
+                        Spacer(Modifier.height(14.dp))
                     }
                 }
 
@@ -1003,6 +1382,7 @@ fun AudioPlayerDialog(
                         onClick = {
                             runCatching { mediaPlayer?.pause() }
                             isPlaying = false
+                            abandonAudioFocus()
                             onOpenExternal()
                         },
                         shape = ExpressiveShapes.PillShape,
@@ -1036,6 +1416,14 @@ fun AudioPlayerDialog(
                 }
             }
         }
+    }
+}
+
+private fun formatSpeedLabel(speed: Float): String {
+    return if (speed == speed.toInt().toFloat()) {
+        "${speed.toInt()}.0x"
+    } else {
+        "${speed}x"
     }
 }
 

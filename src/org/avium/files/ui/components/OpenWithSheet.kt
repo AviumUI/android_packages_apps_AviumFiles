@@ -104,6 +104,7 @@ private data class BuiltInViewerRowData(
 private data class SniffedHint(
     val primaryModes: List<BuiltInOpenMode>,
     val badgesByMode: Map<BuiltInOpenMode, String>,
+    val sniffedMime: String? = null,
 )
 
 private data class ExternalAppEntry(
@@ -143,7 +144,13 @@ fun OpenWithBottomSheet(
             }
             val detected = runCatching { sniffBuiltInHint(File(readable), item.name) }.getOrNull()
             sniffedHint = detected
-            externalApps = queryCompatibleExternalApps(context, readable, item.name, iconSizePx)
+            externalApps = queryCompatibleExternalApps(
+                context = context,
+                filePath = readable,
+                displayName = item.name,
+                iconSizePx = iconSizePx,
+                sniffedMime = detected?.sniffedMime,
+            )
         }
     }
 
@@ -277,7 +284,7 @@ fun OpenWithBottomSheet(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
-                        text = "${item.name} 路 ${formatBytes(item.sizeBytes)}",
+                        text = "${item.name} · ${formatBytes(item.sizeBytes)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -611,17 +618,24 @@ private fun sniffBuiltInHint(file: File, displayName: String): SniffedHint? {
             }
         }.getOrNull()
         if (apkCheck != null) {
+            val apkMime = if (apkCheck == "APK") {
+                "application/vnd.android.package-archive"
+            } else {
+                "application/zip"
+            }
             return SniffedHint(
                 primaryModes = listOf(BuiltInOpenMode.APK, BuiltInOpenMode.ARCHIVE),
                 badgesByMode = mapOf(
                     BuiltInOpenMode.APK to apkCheck,
                     BuiltInOpenMode.ARCHIVE to "ZIP",
                 ),
+                sniffedMime = apkMime,
             )
         }
         return SniffedHint(
             primaryModes = listOf(BuiltInOpenMode.ARCHIVE),
             badgesByMode = mapOf(BuiltInOpenMode.ARCHIVE to "ZIP"),
+            sniffedMime = "application/zip",
         )
     }
 
@@ -653,9 +667,21 @@ private fun sniffBuiltInHint(file: File, displayName: String): SniffedHint? {
         }
     }
     if (archiveBadge != null) {
+        val archiveMime = when (archiveBadge) {
+            "7Z" -> "application/x-7z-compressed"
+            "RAR" -> "application/vnd.rar"
+            "GZIP" -> "application/gzip"
+            "XZ" -> "application/x-xz"
+            "BZ2" -> "application/x-bzip2"
+            "ZSTD" -> "application/zstd"
+            "TAR" -> "application/x-tar"
+            "ISO" -> "application/x-iso9660-image"
+            else -> "application/zip"
+        }
         return SniffedHint(
             primaryModes = listOf(BuiltInOpenMode.ARCHIVE),
             badgesByMode = mapOf(BuiltInOpenMode.ARCHIVE to archiveBadge),
+            sniffedMime = archiveMime,
         )
     }
 
@@ -670,9 +696,18 @@ private fun sniffBuiltInHint(file: File, displayName: String): SniffedHint? {
         else -> null
     }
     if (imageBadge != null) {
+        val imageMime = when (imageBadge) {
+            "PNG" -> "image/png"
+            "JPEG" -> "image/jpeg"
+            "WEBP" -> "image/webp"
+            "GIF" -> "image/gif"
+            "BMP" -> "image/bmp"
+            else -> "image/*"
+        }
         return SniffedHint(
             primaryModes = listOf(BuiltInOpenMode.IMAGE),
             badgesByMode = mapOf(BuiltInOpenMode.IMAGE to imageBadge),
+            sniffedMime = imageMime,
         )
     }
 
@@ -689,9 +724,18 @@ private fun sniffBuiltInHint(file: File, displayName: String): SniffedHint? {
         else -> null
     }
     if (audioBadge != null) {
+        val audioMime = when (audioBadge) {
+            "MP3" -> "audio/mpeg"
+            "OGG" -> "audio/ogg"
+            "FLAC" -> "audio/flac"
+            "WAV" -> "audio/wav"
+            "M4A" -> "audio/mp4"
+            else -> "audio/*"
+        }
         return SniffedHint(
             primaryModes = listOf(BuiltInOpenMode.AUDIO),
             badgesByMode = mapOf(BuiltInOpenMode.AUDIO to audioBadge),
+            sniffedMime = audioMime,
         )
     }
 
@@ -737,6 +781,7 @@ private fun sniffBuiltInHint(file: File, displayName: String): SniffedHint? {
         return SniffedHint(
             primaryModes = listOf(BuiltInOpenMode.TEXT),
             badgesByMode = mapOf(BuiltInOpenMode.TEXT to "TEXT"),
+            sniffedMime = "text/plain",
         )
     }
 
@@ -748,6 +793,7 @@ private fun queryCompatibleExternalApps(
     filePath: String,
     displayName: String,
     iconSizePx: Int,
+    sniffedMime: String? = null,
 ): List<ExternalAppEntry> {
     val pm = context.packageManager
     val selfPkg = context.packageName
@@ -760,9 +806,18 @@ private fun queryCompatibleExternalApps(
         null
     }
     val primaryMime = FileRepository.resolveMimeType(displayName, false).ifBlank { "application/octet-stream" }
+    val concreteSniffed = sniffedMime?.takeIf { it.isNotBlank() && it != "application/octet-stream" && it != "*/*" }
     val mimesToQuery = buildList {
-        add(primaryMime)
-        if (primaryMime == "application/octet-stream" || primaryMime == "*/*") {
+        if (concreteSniffed != null) {
+            add(concreteSniffed)
+            if (concreteSniffed == "application/vnd.android.package-archive") {
+                add("application/zip")
+            }
+        }
+        if (primaryMime != "application/octet-stream" && primaryMime != "*/*") {
+            add(primaryMime)
+        } else if (concreteSniffed == null) {
+            add(primaryMime)
             add("text/plain")
             add("*/*")
         }

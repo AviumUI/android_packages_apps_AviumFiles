@@ -49,6 +49,13 @@ object NativeArchiveBridge {
     external fun native7zInspect(archivePath: String): Array<String>?
 
     @JvmStatic
+    external fun native7zInspectEx(
+        archivePath: String,
+        password: String?,
+        codepage: Int,
+    ): Array<String>?
+
+    @JvmStatic
     external fun native7zExtract(
         archivePath: String,
         destDir: String,
@@ -68,6 +75,16 @@ object NativeArchiveBridge {
         archivePath: String,
         destDir: String,
         entryNames: Array<String>?,
+        callback: NativeProgressCallback?,
+    ): Int
+
+    @JvmStatic
+    external fun native7zExtractEntriesEx(
+        archivePath: String,
+        destDir: String,
+        entryNames: Array<String>?,
+        password: String?,
+        codepage: Int,
         callback: NativeProgressCallback?,
     ): Int
 

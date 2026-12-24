@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -56,10 +57,14 @@ import androidx.compose.ui.window.DialogProperties
 import org.avium.files.R
 import org.avium.files.data.LpGroupInfo
 import org.avium.files.data.LpPartitionInfo
+import org.avium.files.data.OperationProgress
 import org.avium.files.data.SuperImageFormat
 import org.avium.files.data.SuperImageInfo
+import org.avium.files.ui.components.TaskProgressDetailSheet
+import org.avium.files.ui.components.TaskProgressDockBanner
 import org.avium.files.ui.theme.ExpressiveShapes
 import org.avium.files.ui.theme.formatBytes
+import org.avium.files.ui.theme.safeFormatString
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -72,6 +77,8 @@ fun SuperImageViewerDialog(
     onExtractPartition: (SuperImageInfo, LpPartitionInfo) -> Unit,
     onMountPartition: (SuperImageInfo, LpPartitionInfo) -> Unit,
     onDismiss: () -> Unit,
+    activeProgress: OperationProgress? = null,
+    onCancelTask: () -> Unit = {},
 ) {
     var requestedSlot by remember(sourcePath, isLiveSuper) {
         mutableIntStateOf(if (isLiveSuper) -1 else 0)
@@ -83,6 +90,7 @@ fun SuperImageViewerDialog(
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var superInfo by remember { mutableStateOf<SuperImageInfo?>(null) }
     var searchQuery by remember { mutableStateOf("") }
+    var showProgressDetail by remember { mutableStateOf(false) }
 
     LaunchedEffect(sourcePath, isLiveSuper, requestedSlot) {
         isLoading = true
@@ -139,6 +147,16 @@ fun SuperImageViewerDialog(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     ),
                 )
+            },
+            bottomBar = {
+                if (activeProgress != null) {
+                    TaskProgressDockBanner(
+                        progress = activeProgress,
+                        onExpand = { showProgressDetail = true },
+                        onCancel = onCancelTask,
+                        modifier = Modifier.navigationBarsPadding(),
+                    )
+                }
             },
         ) { innerPadding ->
             when {
@@ -229,6 +247,38 @@ fun SuperImageViewerDialog(
                             )
                         }
 
+                        // Slot Fallback Tonal Info Banner
+                        if (info.fallbackFromSlot >= 0) {
+                            item(key = "super_slot_fallback", contentType = "super_notice") {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_info),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = safeFormatString(
+                                                resId = R.string.super_slot_fallback_notice,
+                                                fallback = "Slot ${info.fallbackFromSlot} fallback",
+                                                info.fallbackFromSlot,
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         // Partition Groups Capacity Card
                         if (info.groups.isNotEmpty()) {
                             item(key = "super_groups", contentType = "super_groups") {
@@ -275,6 +325,14 @@ fun SuperImageViewerDialog(
                 }
             }
         }
+    }
+
+    if (showProgressDetail && activeProgress != null) {
+        TaskProgressDetailSheet(
+            progress = activeProgress,
+            onCancel = onCancelTask,
+            onDismiss = { showProgressDetail = false },
+        )
     }
 }
 
@@ -352,6 +410,20 @@ private fun SuperSummaryCard(
                 }
                 if (info.format == SuperImageFormat.SPARSE && info.fileSizeBytes > 0L) {
                     SuperBadge(label = "Sparse: ${formatBytes(info.fileSizeBytes)}")
+                }
+                if (info.hasActiveSnapshot) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.super_snapshot_warning),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                        )
+                    }
                 }
             }
 

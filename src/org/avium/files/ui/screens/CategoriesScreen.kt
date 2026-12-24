@@ -48,17 +48,22 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.avium.files.R
 import org.avium.files.data.FileCategory
@@ -72,6 +77,7 @@ import org.avium.files.ui.components.SelectionFloatingToolbar
 import org.avium.files.ui.theme.categoryIconRes
 import org.avium.files.ui.theme.groupedItemShape
 import org.avium.files.ui.theme.isArchiveItem
+import org.avium.files.ui.theme.safeFormatString
 
 private val CategoryChips = listOf(
     FileCategory.IMAGES,
@@ -82,6 +88,7 @@ private val CategoryChips = listOf(
     FileCategory.ARCHIVES,
     FileCategory.DOWNLOADS,
     FileCategory.LARGE_FILES,
+    FileCategory.RECENT,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -104,6 +111,7 @@ fun CategoriesScreen(
     onShareSelected: (List<FileItem>) -> Unit,
     onDeleteSelected: (List<FileItem>) -> Unit,
     onCleanAllEmptyFolders: (List<FileItem>) -> Unit,
+    onOpenSortSheet: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     LaunchedEffect(Unit) {
@@ -112,10 +120,32 @@ fun CategoriesScreen(
         }
     }
 
-    val items = state.categoryEntries
+    var filterQuery by remember { mutableStateOf("") }
+    LaunchedEffect(state.activeCategory, state.showingEmptyFolders) {
+        filterQuery = ""
+    }
+
+    val allItems = state.categoryEntries
+    val items = remember(allItems, filterQuery) {
+        val q = filterQuery.trim()
+        if (q.isEmpty()) {
+            allItems
+        } else {
+            allItems.filter { it.name.contains(q, ignoreCase = true) }
+        }
+    }
+    val isTruncated = if (state.showingEmptyFolders) {
+        allItems.size >= 300
+    } else {
+        allItems.size >= 500
+    }
     val selectionMode = state.selectedPaths.isNotEmpty()
     val selectedItems = remember(items, state.selectedPaths) {
         items.filter { it.path in state.selectedPaths }
+    }
+    val allSelected = items.isNotEmpty() && items.all { it.path in state.selectedPaths }
+    val canShareSelected = remember(selectedItems) {
+        selectedItems.any { !it.isDirectory }
     }
     val singleArchiveSelected = remember(selectedItems) {
         selectedItems.singleOrNull()?.takeIf { isArchiveItem(it) }
@@ -172,7 +202,39 @@ fun CategoriesScreen(
                 }
             }
 
-            // Summary + Clean empty folders + View toggle bar
+            // Inline filter search box for quick category filtering
+            if (allItems.isNotEmpty() || filterQuery.isNotEmpty()) {
+                OutlinedTextField(
+                    value = filterQuery,
+                    onValueChange = { filterQuery = it },
+                    placeholder = { Text(stringResource(R.string.search_hint)) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(22.dp),
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_search),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    trailingIcon = {
+                        if (filterQuery.isNotEmpty()) {
+                            IconButton(onClick = { filterQuery = "" }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_close),
+                                    contentDescription = stringResource(R.string.action_clear),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                )
+            }
+
+            // Summary + Truncated badge + Clean empty folders + Sort + View toggle bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -192,7 +254,30 @@ fun CategoriesScreen(
                         text = "· ${stringResource(R.string.large_files_hint)}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                }
+
+                if (isTruncated) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    ) {
+                        Text(
+                            text = safeFormatString(
+                                resId = R.string.category_truncated_badge,
+                                fallback = "First ${allItems.size}",
+                                allItems.size,
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.weight(1f))
@@ -212,6 +297,16 @@ fun CategoriesScreen(
                         Text(
                             text = stringResource(R.string.clean_empty_folders),
                             style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+
+                if (onOpenSortSheet != null) {
+                    IconButton(onClick = onOpenSortSheet) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_sort),
+                            contentDescription = stringResource(R.string.sort_by),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
@@ -282,7 +377,13 @@ fun CategoriesScreen(
                                     }
                                 }
                                 Text(
-                                    text = stringResource(R.string.no_search_results),
+                                    text = stringResource(
+                                        if (filterQuery.isNotBlank()) {
+                                            R.string.no_search_results
+                                        } else {
+                                            R.string.empty_category_message
+                                        },
+                                    ),
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -398,6 +499,8 @@ fun CategoriesScreen(
                 onExtract = singleArchiveSelected?.let { archive ->
                     { onExtractSelected(archive) }
                 },
+                allSelected = allSelected,
+                canShare = canShareSelected,
             )
         }
     }

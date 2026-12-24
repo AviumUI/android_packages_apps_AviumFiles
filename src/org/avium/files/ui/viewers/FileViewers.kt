@@ -22,6 +22,7 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
@@ -31,6 +32,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,25 +49,33 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -83,7 +93,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -94,7 +104,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -111,21 +123,34 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.avium.files.R
 import org.avium.files.data.FileItem
-import org.avium.files.data.ZipEntryItem
 import org.avium.files.ui.components.ExpressiveLoadingView
-import org.avium.files.ui.theme.CategoryPalette
 import org.avium.files.ui.theme.ExpressiveShapes
-import org.avium.files.ui.theme.LocalAviumDarkTheme
 import org.avium.files.ui.theme.formatBytes
 import org.avium.files.ui.theme.formatDate
-import org.avium.files.ui.theme.groupedItemShape
+import org.avium.files.ui.theme.formatFullDateTime
 import org.avium.files.ui.theme.safeFormatString
+import java.io.File
+import java.io.FileInputStream
+import java.nio.charset.Charset
+import java.util.Locale
 import kotlin.coroutines.coroutineContext
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 private const val MAX_EDITABLE_TEXT_CHARS = 128 * 1024
-private val ZipEntryIconShape = RoundedCornerShape(12.dp)
+private const val MAX_DECODE_TEXT_BYTES = 512 * 1024
+private val SUPPORTED_ENCODINGS = listOf("UTF-8", "GBK", "UTF-16LE")
+
+private data class ImageExifDetails(
+    val width: Int = 0,
+    val height: Int = 0,
+    val cameraMake: String = "",
+    val cameraModel: String = "",
+    val dateTaken: String = "",
+    val fNumber: String = "",
+    val exposureTime: String = "",
+    val iso: String = "",
+    val focalLength: String = "",
+)
 
 private suspend fun decodeSampledImage(path: String, maxDim: Int = 2048): ImageBitmap? {
     return try {
@@ -162,6 +187,14 @@ private suspend fun decodeSampledImage(path: String, maxDim: Int = 2048): ImageB
                 ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
                 ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
                 ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.postScale(-1f, 1f)
+                }
                 else -> return decoded.asImageBitmap()
             }
 
@@ -188,6 +221,82 @@ private suspend fun decodeSampledImage(path: String, maxDim: Int = 2048): ImageB
     }
 }
 
+private suspend fun readImageExifDetails(path: String): ImageExifDetails = withContext(Dispatchers.IO) {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    runCatching { BitmapFactory.decodeFile(path, bounds) }
+    var w = bounds.outWidth.coerceAtLeast(0)
+    var h = bounds.outHeight.coerceAtLeast(0)
+
+    val exif = runCatching { ExifInterface(path) }.getOrNull()
+    val orientation = exif?.getAttributeInt(
+        ExifInterface.TAG_ORIENTATION,
+        ExifInterface.ORIENTATION_NORMAL,
+    ) ?: ExifInterface.ORIENTATION_NORMAL
+    if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+        orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+        orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+        orientation == ExifInterface.ORIENTATION_TRANSVERSE
+    ) {
+        val tmp = w
+        w = h
+        h = tmp
+    }
+
+    val rawFocal = exif?.getAttribute(ExifInterface.TAG_FOCAL_LENGTH).orEmpty()
+    val formattedFocal = formatExifRational(rawFocal)?.let { "$it mm" } ?: rawFocal
+
+    val rawF = exif?.getAttribute(ExifInterface.TAG_F_NUMBER).orEmpty()
+    val formattedF = if (rawF.isNotBlank()) "f/$rawF" else ""
+
+    val rawExposure = exif?.getAttribute(ExifInterface.TAG_EXPOSURE_TIME).orEmpty()
+    val formattedExposure = formatExposureTime(rawExposure)
+
+    val iso = exif?.getAttribute("ISOSpeedRatings").orEmpty()
+        .ifBlank { exif?.getAttribute("ISOSpeedRatings").orEmpty() }
+
+    ImageExifDetails(
+        width = w,
+        height = h,
+        cameraMake = exif?.getAttribute(ExifInterface.TAG_MAKE).orEmpty().trim(),
+        cameraModel = exif?.getAttribute(ExifInterface.TAG_MODEL).orEmpty().trim(),
+        dateTaken = exif?.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL).orEmpty()
+            .ifBlank { exif?.getAttribute(ExifInterface.TAG_DATETIME).orEmpty() }
+            .trim(),
+        fNumber = formattedF,
+        exposureTime = formattedExposure,
+        iso = if (iso.isNotBlank()) "ISO $iso" else "",
+        focalLength = formattedFocal,
+    )
+}
+
+private fun formatExifRational(raw: String): String? {
+    if (raw.isBlank()) return null
+    val slash = raw.indexOf('/')
+    if (slash <= 0 || slash == raw.lastIndex) return raw
+    val num = raw.substring(0, slash).toDoubleOrNull() ?: return raw
+    val den = raw.substring(slash + 1).toDoubleOrNull() ?: return raw
+    if (den == 0.0) return raw
+    val value = num / den
+    return if (value == value.toLong().toDouble()) {
+        value.toLong().toString()
+    } else {
+        String.format(Locale.US, "%.1f", value)
+    }
+}
+
+private fun formatExposureTime(raw: String): String {
+    if (raw.isBlank()) return ""
+    val value = raw.toDoubleOrNull() ?: return "${raw}s"
+    return when {
+        value <= 0.0 -> ""
+        value >= 1.0 -> String.format(Locale.US, "%.1fs", value)
+        else -> {
+            val denom = (1.0 / value).toInt().coerceAtLeast(1)
+            "1/${denom}s"
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ImageViewerDialog(
@@ -197,12 +306,16 @@ fun ImageViewerDialog(
     onOpenWith: (FileItem) -> Unit,
     onDismiss: () -> Unit,
     resolveReadablePath: suspend (String) -> String = { it },
+    onDelete: ((FileItem) -> Unit)? = null,
 ) {
     if (images.isEmpty()) return
     val safeInitial = initialIndex.coerceIn(0, images.lastIndex)
     val pagerState = rememberPagerState(initialPage = safeInitial, pageCount = { images.size })
     var showChrome by remember { mutableStateOf(true) }
     var currentPageZoomed by remember { mutableStateOf(false) }
+    var rotationByPath by remember(images) { mutableStateOf<Map<String, Float>>(emptyMap()) }
+    var showInfoDialog by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
 
     val imageCache = remember { LruCache<String, ImageBitmap>(3) }
     DisposableEffect(Unit) {
@@ -235,8 +348,10 @@ fun ImageViewerDialog(
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
                 val imageItem = images[page]
+                val pageRotation = rotationByPath[imageItem.path] ?: 0f
                 ZoomableImagePage(
                     item = imageItem,
+                    rotationDegrees = pageRotation,
                     imageCache = imageCache,
                     resolveReadablePath = resolveReadablePath,
                     onTap = { showChrome = !showChrome },
@@ -264,7 +379,7 @@ fun ImageViewerDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .statusBarsPadding()
-                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                            .padding(horizontal = 6.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         IconButton(onClick = onDismiss) {
@@ -292,6 +407,25 @@ fun ImageViewerDialog(
                                 color = Color.White.copy(alpha = 0.74f),
                             )
                         }
+                        IconButton(
+                            onClick = {
+                                val next = ((rotationByPath[activeItem.path] ?: 0f) + 90f) % 360f
+                                rotationByPath = rotationByPath + (activeItem.path to next)
+                            },
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_refresh),
+                                contentDescription = stringResource(R.string.image_rotate),
+                                tint = Color.White,
+                            )
+                        }
+                        IconButton(onClick = { showInfoDialog = true }) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_info),
+                                contentDescription = stringResource(R.string.image_info_title),
+                                tint = Color.White,
+                            )
+                        }
                         IconButton(onClick = { onShare(activeItem) }) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_share),
@@ -305,6 +439,15 @@ fun ImageViewerDialog(
                                 contentDescription = stringResource(R.string.action_open_with),
                                 tint = Color.White,
                             )
+                        }
+                        if (onDelete != null && activeItem.canWrite) {
+                            IconButton(onClick = { showDeleteConfirm = true }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_delete),
+                                    contentDescription = stringResource(R.string.action_delete),
+                                    tint = Color.White,
+                                )
+                            }
                         }
                     }
                 }
@@ -334,12 +477,172 @@ fun ImageViewerDialog(
             }
         }
     }
+
+    if (showInfoDialog) {
+        ImageExifInfoDialog(
+            item = activeItem,
+            resolveReadablePath = resolveReadablePath,
+            onDismiss = { showInfoDialog = false },
+        )
+    }
+
+    if (showDeleteConfirm && onDelete != null) {
+        val deleteMessage = safeFormatString(
+            resId = R.string.dialog_delete_message,
+            fallback = "Delete \"${activeItem.name}\" permanently?",
+            1,
+        )
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            shape = ExpressiveShapes.DialogShape,
+            title = { Text(stringResource(R.string.dialog_delete_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(deleteMessage)
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Text(
+                            text = activeItem.name,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConfirm = false
+                        onDelete(activeItem)
+                        if (images.size <= 1) {
+                            onDismiss()
+                        }
+                    },
+                    shape = ExpressiveShapes.PillShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text(stringResource(R.string.action_delete))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ImageExifInfoDialog(
+    item: FileItem,
+    resolveReadablePath: suspend (String) -> String,
+    onDismiss: () -> Unit,
+) {
+    var details by remember(item.path) { mutableStateOf<ImageExifDetails?>(null) }
+
+    LaunchedEffect(item.path) {
+        val readable = runCatching { resolveReadablePath(item.path) }.getOrDefault(item.path)
+        details = readImageExifDetails(readable)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = ExpressiveShapes.DialogShape,
+        title = { Text(stringResource(R.string.image_info_title)) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ExifInfoRow(label = stringResource(R.string.prop_path), value = item.path, mono = true)
+                ExifInfoRow(
+                    label = stringResource(R.string.prop_size),
+                    value = "${formatBytes(item.sizeBytes)} (${item.sizeBytes} B)",
+                )
+                ExifInfoRow(
+                    label = stringResource(R.string.prop_modified),
+                    value = formatFullDateTime(item.lastModifiedMillis),
+                )
+                val info = details
+                if (info != null) {
+                    if (info.width > 0 && info.height > 0) {
+                        ExifInfoRow(label = "Dimensions", value = "${info.width} × ${info.height} px")
+                    }
+                    val camera = listOf(info.cameraMake, info.cameraModel)
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                        .joinToString(" ")
+                    if (camera.isNotBlank()) {
+                        ExifInfoRow(label = "Camera", value = camera)
+                    }
+                    if (info.dateTaken.isNotBlank()) {
+                        ExifInfoRow(label = "EXIF Date", value = info.dateTaken)
+                    }
+                    val shotMeta = listOf(info.fNumber, info.exposureTime, info.iso, info.focalLength)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · ")
+                    if (shotMeta.isNotBlank()) {
+                        ExifInfoRow(label = "EXIF", value = shotMeta, mono = true)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_close))
+            }
+        },
+    )
+}
+
+@Composable
+private fun ExifInfoRow(
+    label: String,
+    value: String,
+    mono: Boolean = false,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = value,
+                style = if (mono) {
+                    MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                } else {
+                    MaterialTheme.typography.bodySmall
+                },
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ZoomableImagePage(
     item: FileItem,
+    rotationDegrees: Float,
     imageCache: LruCache<String, ImageBitmap>,
     resolveReadablePath: suspend (String) -> String,
     onTap: () -> Unit,
@@ -370,6 +673,10 @@ private fun ZoomableImagePage(
 
     var scale by remember(item.path) { mutableFloatStateOf(1f) }
     var offset by remember(item.path) { mutableStateOf(Offset.Zero) }
+    val animatedRotation by animateFloatAsState(
+        targetValue = rotationDegrees,
+        label = "imageRotationZ",
+    )
     val latestOnZoomChanged by rememberUpdatedState(onZoomChanged)
 
     LaunchedEffect(item.path) {
@@ -384,12 +691,21 @@ private fun ZoomableImagePage(
             .pointerInput(item.path) {
                 detectTapGestures(
                     onTap = { onTap() },
-                    onDoubleTap = {
+                    onDoubleTap = { tapOffset ->
                         if (scale > 1.05f) {
                             scale = 1f
                             offset = Offset.Zero
                         } else {
-                            scale = 2.6f
+                            val targetScale = 2.6f
+                            val center = Offset(size.width / 2f, size.height / 2f)
+                            val delta = center - tapOffset
+                            val maxOffsetX = (size.width * (targetScale - 1f)) / 2f
+                            val maxOffsetY = (size.height * (targetScale - 1f)) / 2f
+                            scale = targetScale
+                            offset = Offset(
+                                x = (delta.x * (targetScale - 1f)).coerceIn(-maxOffsetX, maxOffsetX),
+                                y = (delta.y * (targetScale - 1f)).coerceIn(-maxOffsetY, maxOffsetY),
+                            )
                         }
                     },
                 )
@@ -439,6 +755,7 @@ private fun ZoomableImagePage(
                             scaleY = scale
                             translationX = offset.x
                             translationY = offset.y
+                            rotationZ = animatedRotation
                         },
                 )
             }
@@ -465,6 +782,30 @@ private fun ZoomableImagePage(
     }
 }
 
+private suspend fun readLocalTextWithCharset(
+    path: String,
+    charsetName: String,
+    maxBytes: Int = MAX_DECODE_TEXT_BYTES,
+): Pair<String, Boolean>? = withContext(Dispatchers.IO) {
+    val file = File(path)
+    if (!file.exists() || !file.isFile || !file.canRead()) return@withContext null
+    val fileLen = file.length()
+    val truncated = fileLen > maxBytes.toLong()
+    val toRead = if (truncated) maxBytes else fileLen.toInt().coerceAtLeast(0)
+    val bytes = ByteArray(toRead)
+    var readTotal = 0
+    FileInputStream(file).use { input ->
+        while (readTotal < toRead) {
+            val n = input.read(bytes, readTotal, toRead - readTotal)
+            if (n <= 0) break
+            readTotal += n
+        }
+    }
+    val charset = runCatching { Charset.forName(charsetName) }.getOrDefault(Charsets.UTF_8)
+    val decoded = String(bytes, 0, readTotal, charset).removePrefix("\uFEFF")
+    decoded to truncated
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TextEditorDialog(
@@ -478,6 +819,9 @@ fun TextEditorDialog(
     val snackbarHostState = remember { SnackbarHostState() }
     val savedMsg = stringResource(R.string.viewer_text_saved)
     val fallbackError = safeFormatString(R.string.msg_error, "Error", "Unknown error")
+    val editLabel = stringResource(R.string.editor_edit)
+    val editingLabel = stringResource(R.string.editor_editing)
+    val readonlyLabel = stringResource(R.string.editor_readonly)
 
     var loading by remember(item.path) { mutableStateOf(true) }
     var loadError by remember(item.path) { mutableStateOf<String?>(null) }
@@ -488,15 +832,58 @@ fun TextEditorDialog(
     var isEditing by remember(item.path) { mutableStateOf(false) }
     var isDirty by remember(item.path) { mutableStateOf(false) }
     var saving by remember(item.path) { mutableStateOf(false) }
+    var showUnsavedDialog by remember(item.path) { mutableStateOf(false) }
 
-    val canEdit = !truncated && textContent.length <= MAX_EDITABLE_TEXT_CHARS
+    var showSearchBar by remember(item.path) { mutableStateOf(false) }
+    var searchQuery by remember(item.path) { mutableStateOf("") }
+    var activeMatchIdx by remember(item.path) { mutableIntStateOf(0) }
+    var wordWrap by remember(item.path) { mutableStateOf(true) }
+    var selectedEncoding by remember(item.path) { mutableStateOf("UTF-8") }
+    var encodingMenuOpen by remember { mutableStateOf(false) }
 
-    LaunchedEffect(item.path) {
+    val lazyListState = rememberLazyListState()
+    val canEdit = item.canWrite && !truncated && textContent.length <= MAX_EDITABLE_TEXT_CHARS
+
+    val matchLineIndices = remember(lines, searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) {
+            emptyList()
+        } else {
+            buildList {
+                lines.forEachIndexed { idx, line ->
+                    if (line.contains(q, ignoreCase = true)) {
+                        add(idx)
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(matchLineIndices) {
+        activeMatchIdx = 0
+        val firstMatch = matchLineIndices.firstOrNull()
+        if (firstMatch != null && !isEditing) {
+            lazyListState.animateScrollToItem(firstMatch)
+        }
+    }
+
+    LaunchedEffect(item.path, selectedEncoding) {
         loading = true
         loadError = null
         isEditing = false
         isDirty = false
-        val result = loadText(item.path)
+        val result: Result<Pair<String, Boolean>> = if (selectedEncoding == "UTF-8") {
+            loadText(item.path)
+        } else {
+            val localDecoded = runCatching {
+                readLocalTextWithCharset(item.path, selectedEncoding)
+            }.getOrNull()
+            if (localDecoded != null) {
+                Result.success(localDecoded)
+            } else {
+                loadText(item.path)
+            }
+        }
         result.fold(
             onSuccess = { (content, isTruncated) ->
                 val splitLines = withContext(Dispatchers.Default) {
@@ -514,8 +901,47 @@ fun TextEditorDialog(
         loading = false
     }
 
+    fun requestClose() {
+        if (isDirty) {
+            showUnsavedDialog = true
+        } else {
+            onDismiss()
+        }
+    }
+
+    fun performSave(closeAfter: Boolean = false) {
+        if (saving || !isDirty) return
+        saving = true
+        val contentToSave = textContent
+        scope.launch {
+            val res = saveText(item.path, contentToSave)
+            saving = false
+            res.fold(
+                onSuccess = {
+                    isDirty = false
+                    val updatedLines = withContext(Dispatchers.Default) {
+                        if (contentToSave.isEmpty()) emptyList() else contentToSave.split('\n')
+                    }
+                    lines = updatedLines
+                    lineCount = updatedLines.size
+                    onSaved()
+                    if (closeAfter) {
+                        showUnsavedDialog = false
+                        onDismiss()
+                    } else {
+                        snackbarHostState.showSnackbar(savedMsg)
+                    }
+                },
+                onFailure = { e ->
+                    showUnsavedDialog = false
+                    snackbarHostState.showSnackbar(e.message ?: fallbackError)
+                },
+            )
+        }
+    }
+
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { requestClose() },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
@@ -531,7 +957,7 @@ fun TextEditorDialog(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     ),
                     navigationIcon = {
-                        IconButton(onClick = onDismiss) {
+                        IconButton(onClick = { requestClose() }) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_close),
                                 contentDescription = stringResource(R.string.action_close),
@@ -549,9 +975,11 @@ fun TextEditorDialog(
                             Text(
                                 text = buildString {
                                     append(formatBytes(item.sizeBytes))
-                                    if (isDirty) append(" · Edited")
-                                    else if (isEditing) append(" · Editing")
-                                    else if (truncated || !canEdit) append(" · Read-only")
+                                    when {
+                                        isDirty -> append(" · $editingLabel *")
+                                        isEditing -> append(" · $editingLabel")
+                                        truncated || !canEdit -> append(" · $readonlyLabel")
+                                    }
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (isDirty || isEditing) {
@@ -564,6 +992,34 @@ fun TextEditorDialog(
                     },
                     actions = {
                         if (!loading && loadError == null) {
+                            IconButton(
+                                onClick = {
+                                    showSearchBar = !showSearchBar
+                                    if (showSearchBar && isEditing) {
+                                        val snapshot = textContent
+                                        scope.launch {
+                                            val updatedLines = withContext(Dispatchers.Default) {
+                                                if (snapshot.isEmpty()) emptyList() else snapshot.split('\n')
+                                            }
+                                            lines = updatedLines
+                                            lineCount = updatedLines.size
+                                        }
+                                    }
+                                    if (!showSearchBar) {
+                                        searchQuery = ""
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_search),
+                                    contentDescription = stringResource(R.string.editor_find_hint),
+                                    tint = if (showSearchBar) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                            }
                             if (canEdit || isEditing) {
                                 if (!isEditing && !isDirty) {
                                     FilledTonalButton(
@@ -577,7 +1033,7 @@ fun TextEditorDialog(
                                             modifier = Modifier.size(16.dp),
                                         )
                                         Spacer(Modifier.width(6.dp))
-                                        Text("Edit")
+                                        Text(editLabel)
                                     }
                                 } else {
                                     IconButton(
@@ -601,7 +1057,7 @@ fun TextEditorDialog(
                                             painter = painterResource(
                                                 if (isEditing) R.drawable.ic_visibility else R.drawable.ic_rename,
                                             ),
-                                            contentDescription = null,
+                                            contentDescription = if (isEditing) readonlyLabel else editLabel,
                                             tint = if (isEditing) {
                                                 MaterialTheme.colorScheme.primary
                                             } else {
@@ -611,33 +1067,9 @@ fun TextEditorDialog(
                                     }
                                 }
                             }
-                            if ((isEditing || isDirty) && !truncated) {
+                            if ((isEditing || isDirty) && !truncated && item.canWrite) {
                                 FilledTonalButton(
-                                    onClick = {
-                                        if (!saving && isDirty) {
-                                            saving = true
-                                            val contentToSave = textContent
-                                            scope.launch {
-                                                val res = saveText(item.path, contentToSave)
-                                                saving = false
-                                                res.fold(
-                                                    onSuccess = {
-                                                        isDirty = false
-                                                        val updatedLines = withContext(Dispatchers.Default) {
-                                                            if (contentToSave.isEmpty()) emptyList() else contentToSave.split('\n')
-                                                        }
-                                                        lines = updatedLines
-                                                        lineCount = updatedLines.size
-                                                        onSaved()
-                                                        snackbarHostState.showSnackbar(savedMsg)
-                                                    },
-                                                    onFailure = { e ->
-                                                        snackbarHostState.showSnackbar(e.message ?: fallbackError)
-                                                    },
-                                                )
-                                            }
-                                        }
-                                    },
+                                    onClick = { performSave(closeAfter = false) },
                                     enabled = isDirty && !saving,
                                     shape = ExpressiveShapes.PillShape,
                                     modifier = Modifier.padding(end = 8.dp),
@@ -662,13 +1094,179 @@ fun TextEditorDialog(
                     .padding(innerPadding)
                     .navigationBarsPadding(),
             ) {
+                // Compact Find-in-File bar
+                AnimatedVisibility(visible = showSearchBar && !loading && loadError == null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = {
+                                    Text(
+                                        text = stringResource(R.string.editor_find_hint),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (searchQuery.isNotBlank()) {
+                                val countLabel = if (matchLineIndices.isEmpty()) {
+                                    "0/0"
+                                } else {
+                                    "${activeMatchIdx + 1}/${matchLineIndices.size}"
+                                }
+                                Text(
+                                    text = countLabel,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                    ),
+                                    color = if (matchLineIndices.isEmpty()) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
+                                )
+                                IconButton(
+                                    enabled = matchLineIndices.isNotEmpty(),
+                                    onClick = {
+                                        if (matchLineIndices.isNotEmpty()) {
+                                            val prev = if (activeMatchIdx <= 0) matchLineIndices.lastIndex else activeMatchIdx - 1
+                                            activeMatchIdx = prev
+                                            if (isEditing) isEditing = false
+                                            scope.launch {
+                                                lazyListState.animateScrollToItem(matchLineIndices[prev])
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_chevron_right),
+                                        contentDescription = null,
+                                        modifier = Modifier
+                                            .size(18.dp)
+                                            .rotate(-90f),
+                                    )
+                                }
+                                IconButton(
+                                    enabled = matchLineIndices.isNotEmpty(),
+                                    onClick = {
+                                        if (matchLineIndices.isNotEmpty()) {
+                                            val next = (activeMatchIdx + 1) % matchLineIndices.size
+                                            activeMatchIdx = next
+                                            if (isEditing) isEditing = false
+                                            scope.launch {
+                                                lazyListState.animateScrollToItem(matchLineIndices[next])
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_chevron_right),
+                                        contentDescription = null,
+                                        modifier = Modifier
+                                            .size(18.dp)
+                                            .rotate(90f),
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    searchQuery = ""
+                                    showSearchBar = false
+                                },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_close),
+                                    contentDescription = stringResource(R.string.action_close),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Compact Editor Options Strip: Word-Wrap + Encoding Selector
+                if (!loading && loadError == null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = wordWrap,
+                            onClick = { wordWrap = !wordWrap },
+                            shape = ExpressiveShapes.PillShape,
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.editor_word_wrap),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            },
+                        )
+                        Box {
+                            FilterChip(
+                                selected = selectedEncoding != "UTF-8",
+                                onClick = { encodingMenuOpen = true },
+                                shape = ExpressiveShapes.PillShape,
+                                label = {
+                                    Text(
+                                        text = "${stringResource(R.string.editor_encoding)}: $selectedEncoding",
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                },
+                            )
+                            DropdownMenu(
+                                expanded = encodingMenuOpen,
+                                onDismissRequest = { encodingMenuOpen = false },
+                            ) {
+                                SUPPORTED_ENCODINGS.forEach { enc ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = enc,
+                                                fontWeight = if (enc == selectedEncoding) FontWeight.Bold else FontWeight.Normal,
+                                            )
+                                        },
+                                        onClick = {
+                                            encodingMenuOpen = false
+                                            if (enc != selectedEncoding) {
+                                                selectedEncoding = enc
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (truncated && !loading && loadError == null) {
                     Surface(
                         color = MaterialTheme.colorScheme.tertiaryContainer,
                         contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
                         shape = RoundedCornerShape(16.dp),
                     ) {
                         Row(
@@ -714,6 +1312,10 @@ fun TextEditorDialog(
                     else -> {
                         val onSurfaceColor = MaterialTheme.colorScheme.onSurface
                         val onSurfaceVariantColor = MaterialTheme.colorScheme.onSurfaceVariant
+                        val matchBg = MaterialTheme.colorScheme.tertiaryContainer
+                        val matchFg = MaterialTheme.colorScheme.onTertiaryContainer
+                        val activeLineBg = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                        val matchLineBg = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.28f)
                         val monoStyle = remember(onSurfaceColor) {
                             TextStyle(
                                 fontFamily = FontFamily.Monospace,
@@ -727,12 +1329,25 @@ fun TextEditorDialog(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
                             shape = RoundedCornerShape(20.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerLowest,
                         ) {
                             if (isEditing) {
                                 val vScroll = rememberScrollState()
+                                val hScroll = rememberScrollState()
+                                val editModifier = if (wordWrap) {
+                                    Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(vScroll)
+                                        .padding(16.dp)
+                                } else {
+                                    Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(vScroll)
+                                        .horizontalScroll(hScroll)
+                                        .padding(16.dp)
+                                }
                                 BasicTextField(
                                     value = textContent,
                                     onValueChange = { updated ->
@@ -741,10 +1356,7 @@ fun TextEditorDialog(
                                     },
                                     textStyle = monoStyle,
                                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .verticalScroll(vScroll)
-                                        .padding(16.dp),
+                                    modifier = editModifier,
                                 )
                             } else {
                                 val gutterStyle = remember(onSurfaceVariantColor) {
@@ -760,7 +1372,11 @@ fun TextEditorDialog(
                                     val digits = max(2, lines.size.toString().length)
                                     (digits * 8 + 14).dp
                                 }
+                                val activeMatchedLine = matchLineIndices.getOrNull(activeMatchIdx)
+                                val trimmedQuery = searchQuery.trim()
+
                                 LazyColumn(
+                                    state = lazyListState,
                                     modifier = Modifier.fillMaxSize(),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
                                 ) {
@@ -769,8 +1385,17 @@ fun TextEditorDialog(
                                         key = { index, _ -> index },
                                         contentType = { _, _ -> "line" },
                                     ) { index, line ->
+                                        val isMatched = trimmedQuery.isNotEmpty() && line.contains(trimmedQuery, ignoreCase = true)
+                                        val isActiveLine = activeMatchedLine == index
+                                        val rowBg = when {
+                                            isActiveLine -> activeLineBg
+                                            isMatched -> matchLineBg
+                                            else -> Color.Transparent
+                                        }
                                         Row(
-                                            modifier = Modifier.fillMaxWidth(),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(rowBg, RoundedCornerShape(4.dp)),
                                             verticalAlignment = Alignment.Top,
                                         ) {
                                             Text(
@@ -781,35 +1406,62 @@ fun TextEditorDialog(
                                                     .width(gutterWidth)
                                                     .padding(end = 10.dp),
                                             )
-                                            Text(
-                                                text = line,
-                                                style = monoStyle,
-                                                modifier = Modifier.weight(1f),
-                                            )
+                                            val textModifier = if (wordWrap) {
+                                                Modifier.weight(1f)
+                                            } else {
+                                                Modifier
+                                                    .weight(1f)
+                                                    .horizontalScroll(rememberScrollState())
+                                            }
+                                            if (isMatched) {
+                                                val highlighted = remember(line, trimmedQuery, matchBg, matchFg) {
+                                                    buildHighlightedLine(line, trimmedQuery, matchBg, matchFg)
+                                                }
+                                                Text(
+                                                    text = highlighted,
+                                                    style = monoStyle,
+                                                    softWrap = wordWrap,
+                                                    modifier = textModifier,
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = line,
+                                                    style = monoStyle,
+                                                    softWrap = wordWrap,
+                                                    modifier = textModifier,
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
 
-                        // Compact status bar (zero per-keystroke newline scans)
+                        // Localized status bar
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 20.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            val effectiveLines = if (isEditing && isDirty) {
+                                textContent.count { it == '\n' } + if (textContent.isEmpty()) 0 else 1
+                            } else {
+                                lineCount
+                            }
                             Text(
-                                text = if (isEditing && isDirty) {
-                                    "${textContent.length} chars"
-                                } else {
-                                    "$lineCount lines · ${textContent.length} chars"
-                                },
+                                text = safeFormatString(
+                                    resId = R.string.editor_stats,
+                                    fallback = "$effectiveLines · ${textContent.length}",
+                                    effectiveLines,
+                                    textContent.length,
+                                ),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = if (isEditing) "Editing" else "Read-only",
+                                text = if (isEditing) editingLabel else readonlyLabel,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -819,403 +1471,65 @@ fun TextEditorDialog(
             }
         }
     }
-}
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun ZipViewerDialog(
-    item: FileItem,
-    loadArchive: suspend (String) -> Result<Pair<String, List<ZipEntryItem>>>,
-    onExtractAll: () -> Unit,
-    onExtractEntry: (ZipEntryItem) -> Unit = {},
-    onDismiss: () -> Unit,
-) {
-    val unsupportedFallback = stringResource(R.string.archive_unsupported_format)
-    var loading by remember(item.path) { mutableStateOf(true) }
-    var formatLabel by remember(item.path) { mutableStateOf("") }
-    var entries by remember(item.path) { mutableStateOf<List<ZipEntryItem>>(emptyList()) }
-    var loadError by remember(item.path) { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(item.path) {
-        loading = true
-        loadError = null
-        loadArchive(item.path).fold(
-            onSuccess = { (fmt, list) ->
-                formatLabel = fmt.ifBlank { item.extension.orEmpty().uppercase().ifBlank { "ARCHIVE" } }
-                entries = list
+    if (showUnsavedDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnsavedDialog = false },
+            shape = ExpressiveShapes.DialogShape,
+            title = { Text(stringResource(R.string.editor_unsaved_title)) },
+            text = { Text(stringResource(R.string.editor_unsaved_message)) },
+            confirmButton = {
+                Button(
+                    onClick = { performSave(closeAfter = true) },
+                    enabled = !saving,
+                    shape = ExpressiveShapes.PillShape,
+                ) {
+                    Text(stringResource(R.string.action_save))
+                }
             },
-            onFailure = { e ->
-                loadError = e.message?.takeIf { it.isNotBlank() } ?: unsupportedFallback
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            showUnsavedDialog = false
+                            onDismiss()
+                        },
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Text(stringResource(R.string.editor_discard))
+                    }
+                    TextButton(onClick = { showUnsavedDialog = false }) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                }
             },
         )
-        loading = false
-    }
-
-    val totalUncompressed = remember(entries) { entries.sumOf { max(0L, it.sizeBytes) } }
-    val totalCompressed = remember(entries) { entries.sumOf { max(0L, it.compressedBytes) } }
-    val savedPercent = remember(totalUncompressed, totalCompressed) {
-        if (totalUncompressed > 0L && totalCompressed in 1L until totalUncompressed) {
-            (((totalUncompressed - totalCompressed).toFloat() / totalUncompressed.toFloat()) * 100f)
-                .roundToInt()
-                .coerceIn(0, 99)
-        } else {
-            0
-        }
-    }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            containerColor = MaterialTheme.colorScheme.surface,
-            topBar = {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    ),
-                    navigationIcon = {
-                        IconButton(onClick = onDismiss) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_close),
-                                contentDescription = stringResource(R.string.action_close),
-                            )
-                        }
-                    },
-                    title = {
-                        Column {
-                            Text(
-                                text = item.name,
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                if (formatLabel.isNotEmpty() && !loading && loadError == null) {
-                                    Surface(
-                                        shape = ExpressiveShapes.PillShape,
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                    ) {
-                                        Text(
-                                            text = formatLabel,
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontWeight = FontWeight.Bold,
-                                            ),
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp),
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = safeFormatString(
-                                        resId = R.string.viewer_zip_entries,
-                                        fallback = "${entries.size} entries",
-                                        entries.size,
-                                    ),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    },
-                )
-            },
-            bottomBar = {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    tonalElevation = 3.dp,
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Button(
-                            onClick = onExtractAll,
-                            enabled = !loading && loadError == null && entries.isNotEmpty(),
-                            shape = ExpressiveShapes.PillShape,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(50.dp),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_unarchive),
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = stringResource(R.string.archive_extract_all),
-                                style = MaterialTheme.typography.labelLarge,
-                            )
-                        }
-                    }
-                }
-            },
-        ) { innerPadding ->
-            when {
-                loading -> ExpressiveLoadingView(modifier = Modifier.padding(innerPadding))
-                loadError != null -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding)
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Surface(
-                            shape = ExpressiveShapes.HeroCardShape,
-                            color = MaterialTheme.colorScheme.errorContainer,
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(24.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_archive),
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.size(36.dp),
-                                )
-                                Text(
-                                    text = stringResource(R.string.archive_unsupported_format),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                )
-                                if (loadError != null && loadError != unsupportedFallback) {
-                                    Text(
-                                        text = loadError.orEmpty(),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                else -> {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        item(key = "__zip_summary__", contentType = "zip_summary") {
-                            Surface(
-                                shape = ExpressiveShapes.TileShape,
-                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.68f),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 12.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(16.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            if (formatLabel.isNotEmpty()) {
-                                                Surface(
-                                                    shape = ExpressiveShapes.PillShape,
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                ) {
-                                                    Text(
-                                                        text = formatLabel,
-                                                        style = MaterialTheme.typography.labelMedium.copy(
-                                                            fontWeight = FontWeight.Bold,
-                                                        ),
-                                                        color = MaterialTheme.colorScheme.onPrimary,
-                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                                                    )
-                                                }
-                                            }
-                                            Text(
-                                                text = safeFormatString(
-                                                    resId = R.string.viewer_zip_entries,
-                                                    fallback = "${entries.size} entries",
-                                                    entries.size,
-                                                ),
-                                                style = MaterialTheme.typography.titleMedium,
-                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            )
-                                        }
-                                        val sizeSummary = if (totalCompressed > 0L && totalCompressed != totalUncompressed) {
-                                            "${formatBytes(totalCompressed)} → ${formatBytes(totalUncompressed)}"
-                                        } else {
-                                            formatBytes(totalUncompressed)
-                                        }
-                                        Text(
-                                            text = sizeSummary,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
-                                        )
-                                    }
-                                    if (savedPercent > 0) {
-                                        Surface(
-                                            shape = ExpressiveShapes.PillShape,
-                                            color = MaterialTheme.colorScheme.secondary,
-                                        ) {
-                                            Text(
-                                                text = "-$savedPercent%",
-                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                                color = MaterialTheme.colorScheme.onSecondary,
-                                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        itemsIndexed(
-                            items = entries,
-                            key = { idx, entry -> "${idx}_${entry.name}" },
-                            contentType = { _, entry -> if (entry.isDirectory) "zip_dir" else "zip_file" },
-                        ) { index, entry ->
-                            ZipEntryRow(
-                                entry = entry,
-                                shape = groupedItemShape(index, entries.size),
-                                onExtractEntry = { onExtractEntry(entry) },
-                            )
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
-@Composable
-private fun ZipEntryRow(
-    entry: ZipEntryItem,
-    shape: RoundedCornerShape,
-    onExtractEntry: () -> Unit,
-) {
-    val dark = LocalAviumDarkTheme.current
-    val tone = if (entry.isDirectory) CategoryPalette.folder(dark) else CategoryPalette.archives(dark)
-    val ratio = if (!entry.isDirectory && entry.sizeBytes > 0L && entry.compressedBytes in 1L until entry.sizeBytes) {
-        (((entry.sizeBytes - entry.compressedBytes).toFloat() / entry.sizeBytes.toFloat()) * 100f)
-            .roundToInt()
-            .coerceIn(0, 99)
-    } else {
-        0
-    }
-    val metaText = remember(entry.isDirectory, entry.sizeBytes, entry.compressedBytes, entry.lastModifiedMillis) {
-        if (entry.isDirectory) {
-            ""
-        } else {
-            buildString {
-                append(formatBytes(entry.sizeBytes))
-                if (entry.compressedBytes > 0L && entry.compressedBytes != entry.sizeBytes) {
-                    append(" (")
-                    append(formatBytes(entry.compressedBytes))
-                    append(")")
-                }
-                if (entry.lastModifiedMillis > 0L) {
-                    append(" · ")
-                    append(formatDate(entry.lastModifiedMillis))
-                }
-            }
-        }
-    }
-
-    Surface(
-        shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(ZipEntryIconShape)
-                    .background(tone.container),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    painter = painterResource(
-                        if (entry.isDirectory) R.drawable.ic_folder else R.drawable.ic_file_generic,
-                    ),
-                    contentDescription = null,
-                    tint = tone.content,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = entry.name.trimEnd('/'),
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontWeight = if (entry.isDirectory) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (!entry.isDirectory) {
-                    Spacer(Modifier.height(2.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = metaText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (ratio > 0) {
-                            Surface(
-                                shape = ExpressiveShapes.PillShape,
-                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                            ) {
-                                Text(
-                                    text = "-$ratio%",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-            if (!entry.isDirectory) {
-                IconButton(onClick = onExtractEntry) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_unarchive),
-                        contentDescription = stringResource(R.string.archive_extract_entry),
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
-        }
+private fun buildHighlightedLine(
+    line: String,
+    query: String,
+    highlightBg: Color,
+    highlightFg: Color,
+) = buildAnnotatedString {
+    append(line)
+    if (query.isEmpty()) return@buildAnnotatedString
+    var start = 0
+    while (start < line.length) {
+        val idx = line.indexOf(query, startIndex = start, ignoreCase = true)
+        if (idx < 0) break
+        addStyle(
+            style = SpanStyle(
+                background = highlightBg,
+                color = highlightFg,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            start = idx,
+            end = idx + query.length,
+        )
+        start = idx + query.length
     }
 }

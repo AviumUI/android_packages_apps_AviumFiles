@@ -28,9 +28,11 @@ import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.Charset
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.zip.ZipEntry
+import java.util.zip.ZipException
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlin.coroutines.coroutineContext
@@ -124,12 +126,47 @@ internal class TransferSpeedTracker {
     }
 }
 
+class ArchivePasswordRequiredException(
+    val archivePath: String,
+    val wrongPassword: Boolean = false,
+) : IllegalStateException(
+    if (wrongPassword) {
+        "Incorrect password for archive: $archivePath"
+    } else {
+        "Password required for archive: $archivePath"
+    },
+)
+
+data class ArchiveListResult(
+    val entries: List<ZipEntryItem>,
+    val truncated: Boolean = false,
+    val totalCount: Int = entries.size,
+    val formatLabel: String = "",
+)
+
 object ArchiveEngine {
 
     private const val IO_BUFFER_SIZE = 64 * 1024
     private const val ISO_SECTOR_SIZE = 2048
     private const val MAX_MANIFEST_BYTES = 128L * 1024L * 1024L
     private const val PROGRESS_THROTTLE_MS = 80L
+
+    val SUPPORTED_CHARSETS: List<Pair<String, Int>> = listOf(
+        "UTF-8" to 65001,
+        "GBK" to 936,
+        "Shift_JIS" to 932,
+        "EUC-KR" to 949,
+        "IBM437" to 437,
+    )
+
+    fun codepageForCharset(charsetName: String): Int {
+        return SUPPORTED_CHARSETS.firstOrNull { it.first.equals(charsetName, ignoreCase = true) }?.second
+            ?: 65001
+    }
+
+    private fun resolveCharset(charsetName: String): Charset {
+        return runCatching { Charset.forName(charsetName) }.getOrDefault(Charsets.UTF_8)
+    }
 
     fun detectFormat(file: File): ArchiveFormat = detectArchiveFormat(file.absolutePath)
 
@@ -248,17 +285,28 @@ object ArchiveEngine {
 
     suspend fun listArchiveEntries(
         archivePath: String,
-    ): Result<Pair<String, List<ZipEntryItem>>> = withContext(Dispatchers.IO) {
+        password: String? = null,
+        charsetName: String = "UTF-8",
+    ): Result<Pair<String, List<ZipEntryItem>>> =
+        listArchiveEntriesEx(archivePath, password = password, charsetName = charsetName)
+            .map { it.formatLabel to it.entries }
+
+    suspend fun listArchiveEntriesEx(
+        archivePath: String,
+        password: String? = null,
+        charsetName: String = "UTF-8",
+    ): Result<ArchiveListResult> = withContext(Dispatchers.IO) {
         runCatching {
             val file = File(archivePath)
             if (!file.exists() || !file.isFile) {
                 throw IllegalArgumentException("Archive not found: $archivePath")
             }
+            val codepage = codepageForCharset(charsetName)
             val magicFormat = detectFormatByMagic(file)
             val format = magicFormat ?: detectFormatByExtension(file)
             if (format == ArchiveFormat.UNKNOWN) {
                 if (NativeArchiveBridge.available) {
-                    val nativeResult = inspectWithNative7z(file)
+                    val nativeResult = inspectWithNative7z(file, password, codepage)
                     if (nativeResult != null) {
                         return@runCatching nativeResult
                     }
@@ -266,24 +314,34 @@ object ArchiveEngine {
                 throw IllegalArgumentException("Unsupported or unrecognized archive format")
             }
 
-            val primaryAttempt = runCatching { listArchiveForFormat(file, format) }
+            val primaryAttempt = runCatching {
+                listArchiveForFormat(file, format, password, charsetName, codepage)
+            }
             if (primaryAttempt.isSuccess) {
                 return@runCatching primaryAttempt.getOrThrow()
             }
             val primaryErr = primaryAttempt.exceptionOrNull()!!
-            if (primaryErr is CancellationException) throw primaryErr
+            if (primaryErr is CancellationException || primaryErr is ArchivePasswordRequiredException) {
+                throw primaryErr
+            }
 
             // Retry with magic format if primary came from extension and differed
             if (magicFormat != null && magicFormat != format) {
-                val magicAttempt = runCatching { listArchiveForFormat(file, magicFormat) }
+                val magicAttempt = runCatching {
+                    listArchiveForFormat(file, magicFormat, password, charsetName, codepage)
+                }
                 if (magicAttempt.isSuccess) {
                     return@runCatching magicAttempt.getOrThrow()
+                }
+                val magicErr = magicAttempt.exceptionOrNull()
+                if (magicErr is CancellationException || magicErr is ArchivePasswordRequiredException) {
+                    throw magicErr
                 }
             }
 
             // Final universal content-probing fallback via native 7-Zip
             if (NativeArchiveBridge.available) {
-                val nativeResult = inspectWithNative7z(file)
+                val nativeResult = inspectWithNative7z(file, password, codepage)
                 if (nativeResult != null) {
                     return@runCatching nativeResult
                 }
@@ -295,33 +353,57 @@ object ArchiveEngine {
     private suspend fun listArchiveForFormat(
         file: File,
         format: ArchiveFormat,
-    ): Pair<String, List<ZipEntryItem>> {
+        password: String?,
+        charsetName: String,
+        codepage: Int,
+    ): ArchiveListResult {
         return when (format) {
             ArchiveFormat.ZIP -> {
-                val zipAttempt = runCatching { format.displayName to listZipInternal(file) }
-                if (zipAttempt.isSuccess) {
-                    zipAttempt.getOrThrow()
+                if (!password.isNullOrEmpty() && NativeArchiveBridge.available) {
+                    inspectWithNative7z(file, password, codepage)
+                        ?: throw IllegalArgumentException("Failed to open encrypted ZIP archive")
                 } else {
-                    val err = zipAttempt.exceptionOrNull()!!
-                    if (err is CancellationException) throw err
-                    if (NativeArchiveBridge.available) {
-                        inspectWithNative7z(file) ?: throw err
+                    val zipAttempt = runCatching {
+                        val list = listZipInternal(file, charsetName)
+                        ArchiveListResult(entries = list, formatLabel = format.displayName)
+                    }
+                    if (zipAttempt.isSuccess) {
+                        zipAttempt.getOrThrow()
                     } else {
-                        throw err
+                        val err = zipAttempt.exceptionOrNull()!!
+                        if (err is CancellationException || err is ArchivePasswordRequiredException) throw err
+                        if (NativeArchiveBridge.available) {
+                            inspectWithNative7z(file, password, codepage) ?: throw err
+                        } else {
+                            throw err
+                        }
                     }
                 }
             }
             ArchiveFormat.SEVEN_Z -> {
-                val fallback = runCatching { listSevenZInternal(file) }
-                if (fallback.isSuccess) {
-                    format.displayName to fallback.getOrThrow()
+                if (!password.isNullOrEmpty() && NativeArchiveBridge.available) {
+                    inspectWithNative7z(file, password, codepage)
+                        ?: throw IllegalArgumentException("Failed to open 7-Zip archive")
                 } else {
-                    val err = fallback.exceptionOrNull()!!
-                    if (err is CancellationException) throw err
-                    if (NativeArchiveBridge.available) {
-                        inspectWithNative7z(file) ?: throw err
+                    val fallback = runCatching {
+                        ArchiveListResult(entries = listSevenZInternal(file), formatLabel = format.displayName)
+                    }
+                    if (fallback.isSuccess) {
+                        fallback.getOrThrow()
                     } else {
-                        throw err
+                        val err = fallback.exceptionOrNull()!!
+                        if (err is CancellationException || err is ArchivePasswordRequiredException) throw err
+                        if (NativeArchiveBridge.available) {
+                            inspectWithNative7z(file, password, codepage) ?: throw err
+                        } else {
+                            if (isPasswordError(err)) {
+                                throw ArchivePasswordRequiredException(
+                                    file.absolutePath,
+                                    wrongPassword = !password.isNullOrEmpty(),
+                                )
+                            }
+                            throw err
+                        }
                     }
                 }
             }
@@ -331,27 +413,38 @@ object ArchiveEngine {
             ArchiveFormat.TAR_XZ,
             ArchiveFormat.TAR_LZMA,
             ArchiveFormat.TAR_LZ4,
-            ArchiveFormat.TAR_ZST -> format.displayName to listTarInternal(file, format)
+            ArchiveFormat.TAR_ZST -> ArchiveListResult(
+                entries = listTarInternal(file, format),
+                formatLabel = format.displayName,
+            )
             ArchiveFormat.GZIP,
             ArchiveFormat.BZIP2,
             ArchiveFormat.XZ,
             ArchiveFormat.LZMA,
             ArchiveFormat.LZ4,
-            ArchiveFormat.ZSTD -> format.displayName to listSingleStreamInternal(file, format)
-            ArchiveFormat.CPIO -> format.displayName to listCpioInternal(file)
+            ArchiveFormat.ZSTD -> ArchiveListResult(
+                entries = listSingleStreamInternal(file, format),
+                formatLabel = format.displayName,
+            )
+            ArchiveFormat.CPIO -> ArchiveListResult(
+                entries = listCpioInternal(file),
+                formatLabel = format.displayName,
+            )
             ArchiveFormat.ISO -> {
                 val isoAttempt = runCatching { listIsoInternal(file) }
                 if (isoAttempt.isSuccess && isoAttempt.getOrThrow().isNotEmpty()) {
-                    format.displayName to isoAttempt.getOrThrow()
+                    ArchiveListResult(entries = isoAttempt.getOrThrow(), formatLabel = format.displayName)
                 } else {
                     val err = isoAttempt.exceptionOrNull()
                     if (err is CancellationException) throw err
                     if (NativeArchiveBridge.available) {
-                        inspectWithNative7z(file)
-                            ?: isoAttempt.getOrNull()?.let { format.displayName to it }
+                        inspectWithNative7z(file, password, codepage)
+                            ?: isoAttempt.getOrNull()?.let {
+                                ArchiveListResult(entries = it, formatLabel = format.displayName)
+                            }
                             ?: throw err!!
                     } else {
-                        format.displayName to isoAttempt.getOrThrow()
+                        ArchiveListResult(entries = isoAttempt.getOrThrow(), formatLabel = format.displayName)
                     }
                 }
             }
@@ -361,15 +454,19 @@ object ArchiveEngine {
                 if (!NativeArchiveBridge.available) {
                     throw UnsupportedOperationException("Native archive library unavailable for ${format.displayName}")
                 }
-                inspectWithNative7z(file)
+                inspectWithNative7z(file, password, codepage)
                     ?: throw IllegalArgumentException("Failed to open ${format.displayName} archive")
             }
-            ArchiveFormat.PAYLOAD_BIN -> format.displayName to listPayloadBinInternal(file)
+            ArchiveFormat.PAYLOAD_BIN -> ArchiveListResult(
+                entries = listPayloadBinInternal(file),
+                formatLabel = format.displayName,
+            )
             ArchiveFormat.WIM -> {
                 if (NativeArchiveBridge.available) {
-                    inspectWithNative7z(file) ?: (format.displayName to listWimInternal(file))
+                    inspectWithNative7z(file, password, codepage)
+                        ?: ArchiveListResult(entries = listWimInternal(file), formatLabel = format.displayName)
                 } else {
-                    format.displayName to listWimInternal(file)
+                    ArchiveListResult(entries = listWimInternal(file), formatLabel = format.displayName)
                 }
             }
             ArchiveFormat.UNKNOWN -> throw IllegalArgumentException("Unsupported archive format")
@@ -384,6 +481,8 @@ object ArchiveEngine {
         isCancelled: () -> Boolean = { false },
         onDetailedProgress: ((OperationProgress) -> Unit)? = null,
         onProgress: (Int, Int, String) -> Unit = { _, _, _ -> },
+        password: String? = null,
+        charsetName: String = "UTF-8",
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             checkNotCancelled(isCancelled)
@@ -399,6 +498,7 @@ object ArchiveEngine {
                 return@runCatching 0
             }
 
+            val codepage = codepageForCharset(charsetName)
             val combinedProgress = throttleOperationProgress { progress ->
                 onDetailedProgress?.invoke(progress)
                 onProgress(progress.current, progress.total, progress.currentFileName)
@@ -413,6 +513,8 @@ object ArchiveEngine {
                         destDir = dest,
                         singleEntryName = singleEntryName,
                         selectedEntries = selectedEntries,
+                        password = password,
+                        codepage = codepage,
                         isCancelled = isCancelled,
                         onProgress = combinedProgress,
                     )
@@ -427,6 +529,9 @@ object ArchiveEngine {
                     dest = dest,
                     singleEntryName = singleEntryName,
                     selectedEntries = selectedEntries,
+                    password = password,
+                    charsetName = charsetName,
+                    codepage = codepage,
                     isCancelled = isCancelled,
                     onProgress = combinedProgress,
                 )
@@ -435,7 +540,10 @@ object ArchiveEngine {
                 return@runCatching primaryAttempt.getOrThrow()
             }
             val primaryErr = primaryAttempt.exceptionOrNull()!!
-            if (primaryErr is CancellationException || primaryErr is SecurityException) {
+            if (primaryErr is CancellationException ||
+                primaryErr is SecurityException ||
+                primaryErr is ArchivePasswordRequiredException
+            ) {
                 throw primaryErr
             }
 
@@ -447,6 +555,9 @@ object ArchiveEngine {
                         dest = dest,
                         singleEntryName = singleEntryName,
                         selectedEntries = selectedEntries,
+                        password = password,
+                        charsetName = charsetName,
+                        codepage = codepage,
                         isCancelled = isCancelled,
                         onProgress = combinedProgress,
                     )
@@ -455,7 +566,10 @@ object ArchiveEngine {
                     return@runCatching magicAttempt.getOrThrow()
                 }
                 val magicErr = magicAttempt.exceptionOrNull()
-                if (magicErr is CancellationException || magicErr is SecurityException) {
+                if (magicErr is CancellationException ||
+                    magicErr is SecurityException ||
+                    magicErr is ArchivePasswordRequiredException
+                ) {
                     throw magicErr
                 }
             }
@@ -472,6 +586,8 @@ object ArchiveEngine {
                         destDir = dest,
                         singleEntryName = singleEntryName,
                         selectedEntries = selectedEntries,
+                        password = password,
+                        codepage = codepage,
                         isCancelled = isCancelled,
                         onProgress = combinedProgress,
                     )
@@ -480,7 +596,10 @@ object ArchiveEngine {
                     return@runCatching nativeAttempt.getOrThrow()
                 }
                 val nativeErr = nativeAttempt.exceptionOrNull()
-                if (nativeErr is CancellationException || nativeErr is SecurityException) {
+                if (nativeErr is CancellationException ||
+                    nativeErr is SecurityException ||
+                    nativeErr is ArchivePasswordRequiredException
+                ) {
                     throw nativeErr
                 }
             }
@@ -494,36 +613,90 @@ object ArchiveEngine {
         dest: File,
         singleEntryName: String?,
         selectedEntries: Set<String>?,
+        password: String?,
+        charsetName: String,
+        codepage: Int,
         isCancelled: () -> Boolean,
         onProgress: (OperationProgress) -> Unit,
     ): Int {
         return when (format) {
             ArchiveFormat.ZIP -> {
-                val attempt = runCatching {
-                    extractZipInternal(file, dest, singleEntryName, selectedEntries, isCancelled, onProgress)
-                }
-                if (attempt.isSuccess) {
-                    attempt.getOrThrow()
+                if (!password.isNullOrEmpty() && NativeArchiveBridge.available) {
+                    extractWithNative7z(
+                        file = file,
+                        destDir = dest,
+                        singleEntryName = singleEntryName,
+                        selectedEntries = selectedEntries,
+                        password = password,
+                        codepage = codepage,
+                        isCancelled = isCancelled,
+                        onProgress = onProgress,
+                    )
                 } else {
-                    val err = attempt.exceptionOrNull()!!
-                    if (err is CancellationException || err is SecurityException) throw err
-                    if (NativeArchiveBridge.available) {
-                        extractWithNative7z(file, dest, singleEntryName, selectedEntries, isCancelled, onProgress)
+                    val attempt = runCatching {
+                        extractZipInternal(
+                            file = file,
+                            destDir = dest,
+                            singleEntryName = singleEntryName,
+                            selectedEntries = selectedEntries,
+                            charsetName = charsetName,
+                            isCancelled = isCancelled,
+                            onProgress = onProgress,
+                        )
+                    }
+                    if (attempt.isSuccess) {
+                        attempt.getOrThrow()
                     } else {
-                        throw err
+                        val err = attempt.exceptionOrNull()!!
+                        if (err is CancellationException || err is SecurityException) throw err
+                        if (NativeArchiveBridge.available) {
+                            extractWithNative7z(
+                                file = file,
+                                destDir = dest,
+                                singleEntryName = singleEntryName,
+                                selectedEntries = selectedEntries,
+                                password = password,
+                                codepage = codepage,
+                                isCancelled = isCancelled,
+                                onProgress = onProgress,
+                            )
+                        } else {
+                            if (err is ArchivePasswordRequiredException) throw err
+                            if (isPasswordError(err)) {
+                                throw ArchivePasswordRequiredException(
+                                    file.absolutePath,
+                                    wrongPassword = !password.isNullOrEmpty(),
+                                )
+                            }
+                            throw err
+                        }
                     }
                 }
             }
             ArchiveFormat.SEVEN_Z -> {
                 if (NativeArchiveBridge.available) {
                     val nativeAttempt = runCatching {
-                        extractWithNative7z(file, dest, singleEntryName, selectedEntries, isCancelled, onProgress)
+                        extractWithNative7z(
+                            file = file,
+                            destDir = dest,
+                            singleEntryName = singleEntryName,
+                            selectedEntries = selectedEntries,
+                            password = password,
+                            codepage = codepage,
+                            isCancelled = isCancelled,
+                            onProgress = onProgress,
+                        )
                     }
                     if (nativeAttempt.isSuccess) {
                         return nativeAttempt.getOrThrow()
                     }
                     val nativeErr = nativeAttempt.exceptionOrNull()!!
-                    if (nativeErr is CancellationException || nativeErr is SecurityException) throw nativeErr
+                    if (nativeErr is CancellationException ||
+                        nativeErr is SecurityException ||
+                        nativeErr is ArchivePasswordRequiredException
+                    ) {
+                        throw nativeErr
+                    }
                     extractSevenZInternal(file, dest, singleEntryName, selectedEntries, isCancelled, onProgress)
                 } else {
                     extractSevenZInternal(file, dest, singleEntryName, selectedEntries, isCancelled, onProgress)
@@ -559,7 +732,16 @@ object ArchiveEngine {
                     val err = attempt.exceptionOrNull()
                     if (err is CancellationException || err is SecurityException) throw err
                     if (NativeArchiveBridge.available) {
-                        extractWithNative7z(file, dest, singleEntryName, selectedEntries, isCancelled, onProgress)
+                        extractWithNative7z(
+                            file = file,
+                            destDir = dest,
+                            singleEntryName = singleEntryName,
+                            selectedEntries = selectedEntries,
+                            password = password,
+                            codepage = codepage,
+                            isCancelled = isCancelled,
+                            onProgress = onProgress,
+                        )
                     } else {
                         attempt.getOrThrow()
                     }
@@ -571,14 +753,32 @@ object ArchiveEngine {
                 if (!NativeArchiveBridge.available) {
                     throw UnsupportedOperationException("Native archive library unavailable for ${format.displayName}")
                 }
-                extractWithNative7z(file, dest, singleEntryName, selectedEntries, isCancelled, onProgress)
+                extractWithNative7z(
+                    file = file,
+                    destDir = dest,
+                    singleEntryName = singleEntryName,
+                    selectedEntries = selectedEntries,
+                    password = password,
+                    codepage = codepage,
+                    isCancelled = isCancelled,
+                    onProgress = onProgress,
+                )
             }
             ArchiveFormat.PAYLOAD_BIN -> {
                 extractPayloadBinInternal(file, dest, singleEntryName, selectedEntries, isCancelled, onProgress)
             }
             ArchiveFormat.WIM -> {
                 if (NativeArchiveBridge.available) {
-                    extractWithNative7z(file, dest, singleEntryName, selectedEntries, isCancelled, onProgress)
+                    extractWithNative7z(
+                        file = file,
+                        destDir = dest,
+                        singleEntryName = singleEntryName,
+                        selectedEntries = selectedEntries,
+                        password = password,
+                        codepage = codepage,
+                        isCancelled = isCancelled,
+                        onProgress = onProgress,
+                    )
                 } else {
                     extractWimInternal(file, dest, singleEntryName, selectedEntries, isCancelled, onProgress)
                 }
@@ -594,6 +794,8 @@ object ArchiveEngine {
         selectedEntries: Set<String>? = null,
         isCancelled: () -> Boolean = { false },
         onProgress: (OperationProgress) -> Unit = {},
+        password: String? = null,
+        charsetName: String = "UTF-8",
     ): Result<Int> {
         return extractArchive(
             archivePath = archiveFile.absolutePath,
@@ -602,6 +804,8 @@ object ArchiveEngine {
             selectedEntries = selectedEntries,
             isCancelled = isCancelled,
             onDetailedProgress = onProgress,
+            password = password,
+            charsetName = charsetName,
         )
     }
 
@@ -638,97 +842,103 @@ object ArchiveEngine {
             }
 
             destFile.parentFile?.mkdirs()
-            val outputCanonical = destFile.canonicalPath
-            val workItems = ArrayList<Pair<File, String>>()
-            for (src in sources) {
-                checkNotCancelled(isCancelled)
-                if (!src.exists()) continue
-                collectArchiveItems(src, src.name, outputCanonical, workItems)
-            }
-            if (workItems.isEmpty()) {
-                throw IllegalArgumentException("No readable files found to compress")
-            }
-
-            val totalItems = workItems.size.coerceAtLeast(1)
-            val totalInputBytes = workItems.sumOf { (f, _) ->
-                if (f.isDirectory) 0L else f.length().coerceAtLeast(0L)
-            }
-            val sourcePaths = Array(workItems.size) { workItems[it].first.absolutePath }
-            val entryNames = Array(workItems.size) { workItems[it].second.trimEnd('/') }
-
-            val effectiveThreads = if (options.threads > 0) {
-                options.threads.coerceIn(1, 32)
-            } else {
-                Runtime.getRuntime().availableProcessors().coerceIn(1, 16)
-            }
-            val effectiveLevel = options.level.coerceIn(0, 9)
-            val effectiveMethod = options.method.trim().ifEmpty { null }
-            val effectivePassword = if (options.format.supportsPassword && options.password.isNotEmpty()) {
-                options.password
-            } else {
-                null
-            }
-            val effectiveEncryptHeaders = options.format == CompressFormat.SEVEN_Z &&
-                effectivePassword != null &&
-                options.encryptHeaders
-
-            when (options.format) {
-                CompressFormat.SEVEN_Z,
-                CompressFormat.ZIP,
-                CompressFormat.TAR,
-                CompressFormat.WIM -> {
-                    val nativeFormat = when (options.format) {
-                        CompressFormat.SEVEN_Z -> "7z"
-                        CompressFormat.ZIP -> "zip"
-                        CompressFormat.TAR -> "tar"
-                        CompressFormat.WIM -> "wim"
-                        else -> error("Unreachable")
-                    }
-                    compressSingleStageNative(
-                        nativeFormat = nativeFormat,
-                        displayFormat = options.format.displayName,
-                        destFile = destFile,
-                        sourcePaths = sourcePaths,
-                        entryNames = entryNames,
-                        totalItems = totalItems,
-                        totalInputBytes = totalInputBytes,
-                        level = if (options.format.supportsLevel) effectiveLevel else 0,
-                        threads = if (options.format.supportsThreads) effectiveThreads else 1,
-                        method = if (options.format.methods.isNotEmpty()) effectiveMethod else null,
-                        solid = options.format.supportsSolid && options.solid,
-                        password = effectivePassword,
-                        encryptHeaders = effectiveEncryptHeaders,
-                        isCancelled = isCancelled,
-                        onProgress = onProgress,
-                    )
+            val tempDest = makeTempOutputFile(destFile)
+            val tempCanonical = tempDest.canonicalPath
+            try {
+                val workItems = ArrayList<Pair<File, String>>()
+                for (src in sources) {
+                    checkNotCancelled(isCancelled)
+                    if (!src.exists()) continue
+                    collectArchiveItems(src, src.name, tempCanonical, workItems)
                 }
-                CompressFormat.TAR_GZ,
-                CompressFormat.TAR_BZ2,
-                CompressFormat.TAR_XZ -> {
-                    val stage2Format = when (options.format) {
-                        CompressFormat.TAR_GZ -> "gzip"
-                        CompressFormat.TAR_BZ2 -> "bzip2"
-                        CompressFormat.TAR_XZ -> "xz"
-                        else -> error("Unreachable")
-                    }
-                    compressTarThenStreamNative(
-                        stage2Format = stage2Format,
-                        displayFormat = options.format.displayName,
-                        destFile = destFile,
-                        sourcePaths = sourcePaths,
-                        entryNames = entryNames,
-                        totalItems = totalItems,
-                        totalInputBytes = totalInputBytes,
-                        level = effectiveLevel,
-                        threads = if (options.format.supportsThreads) effectiveThreads else 1,
-                        isCancelled = isCancelled,
-                        onProgress = onProgress,
-                    )
+                if (workItems.isEmpty()) {
+                    throw IllegalArgumentException("No readable files found to compress")
                 }
+
+                val totalItems = workItems.size.coerceAtLeast(1)
+                val totalInputBytes = workItems.sumOf { (f, _) ->
+                    if (f.isDirectory) 0L else f.length().coerceAtLeast(0L)
+                }
+                val sourcePaths = Array(workItems.size) { workItems[it].first.absolutePath }
+                val entryNames = Array(workItems.size) { workItems[it].second.trimEnd('/') }
+
+                val effectiveThreads = if (options.threads > 0) {
+                    options.threads.coerceIn(1, 32)
+                } else {
+                    Runtime.getRuntime().availableProcessors().coerceIn(1, 16)
+                }
+                val effectiveLevel = options.level.coerceIn(0, 9)
+                val effectiveMethod = options.method.trim().ifEmpty { null }
+                val effectivePassword = if (options.format.supportsPassword && options.password.isNotEmpty()) {
+                    options.password
+                } else {
+                    null
+                }
+                val effectiveEncryptHeaders = options.format == CompressFormat.SEVEN_Z &&
+                    effectivePassword != null &&
+                    options.encryptHeaders
+
+                when (options.format) {
+                    CompressFormat.SEVEN_Z,
+                    CompressFormat.ZIP,
+                    CompressFormat.TAR,
+                    CompressFormat.WIM -> {
+                        val nativeFormat = when (options.format) {
+                            CompressFormat.SEVEN_Z -> "7z"
+                            CompressFormat.ZIP -> "zip"
+                            CompressFormat.TAR -> "tar"
+                            CompressFormat.WIM -> "wim"
+                            else -> error("Unreachable")
+                        }
+                        compressSingleStageNative(
+                            nativeFormat = nativeFormat,
+                            displayFormat = options.format.displayName,
+                            destFile = tempDest,
+                            displayName = destFile.name,
+                            sourcePaths = sourcePaths,
+                            entryNames = entryNames,
+                            totalItems = totalItems,
+                            totalInputBytes = totalInputBytes,
+                            level = if (options.format.supportsLevel) effectiveLevel else 0,
+                            threads = if (options.format.supportsThreads) effectiveThreads else 1,
+                            method = if (options.format.methods.isNotEmpty()) effectiveMethod else null,
+                            solid = options.format.supportsSolid && options.solid,
+                            password = effectivePassword,
+                            encryptHeaders = effectiveEncryptHeaders,
+                            isCancelled = isCancelled,
+                            onProgress = onProgress,
+                        )
+                    }
+                    CompressFormat.TAR_GZ,
+                    CompressFormat.TAR_BZ2,
+                    CompressFormat.TAR_XZ -> {
+                        val stage2Format = when (options.format) {
+                            CompressFormat.TAR_GZ -> "gzip"
+                            CompressFormat.TAR_BZ2 -> "bzip2"
+                            CompressFormat.TAR_XZ -> "xz"
+                            else -> error("Unreachable")
+                        }
+                        compressTarThenStreamNative(
+                            stage2Format = stage2Format,
+                            displayFormat = options.format.displayName,
+                            destFile = tempDest,
+                            displayName = destFile.name,
+                            sourcePaths = sourcePaths,
+                            entryNames = entryNames,
+                            totalItems = totalItems,
+                            totalInputBytes = totalInputBytes,
+                            level = effectiveLevel,
+                            threads = if (options.format.supportsThreads) effectiveThreads else 1,
+                            isCancelled = isCancelled,
+                            onProgress = onProgress,
+                        )
+                    }
+                }
+                commitTempOutputFile(tempDest, destFile)
+            } catch (t: Throwable) {
+                runCatching { tempDest.delete() }
+                throw t
             }
-            destFile
-        }.onFailure {
-            runCatching { destFile.delete() }
         }
     }
 
@@ -736,6 +946,7 @@ object ArchiveEngine {
         nativeFormat: String,
         displayFormat: String,
         destFile: File,
+        displayName: String,
         sourcePaths: Array<String>,
         entryNames: Array<String>,
         totalItems: Int,
@@ -759,7 +970,7 @@ object ArchiveEngine {
                 label = "compress",
                 current = 0,
                 total = totalItems,
-                currentFileName = destFile.name,
+                currentFileName = displayName,
                 bytesProcessed = 0L,
                 totalBytes = totalInputBytes,
                 cancellable = true,
@@ -784,7 +995,7 @@ object ArchiveEngine {
                         label = "compress",
                         current = currentIndex.coerceIn(0, totalCount.coerceAtLeast(totalItems)),
                         total = totalCount.coerceAtLeast(totalItems),
-                        currentFileName = currentName.ifEmpty { destFile.name },
+                        currentFileName = currentName.ifEmpty { displayName },
                         bytesProcessed = lastBytesDone,
                         totalBytes = lastTotalBytes,
                         speedBytesPerSec = speed,
@@ -826,7 +1037,7 @@ object ArchiveEngine {
                 label = "compress",
                 current = totalItems,
                 total = totalItems,
-                currentFileName = destFile.name,
+                currentFileName = displayName,
                 bytesProcessed = finalBytes,
                 totalBytes = finalBytes,
                 speedBytesPerSec = finalSpeed,
@@ -840,6 +1051,7 @@ object ArchiveEngine {
         stage2Format: String,
         displayFormat: String,
         destFile: File,
+        displayName: String,
         sourcePaths: Array<String>,
         entryNames: Array<String>,
         totalItems: Int,
@@ -860,7 +1072,7 @@ object ArchiveEngine {
                     label = "compress",
                     current = 0,
                     total = totalItems,
-                    currentFileName = destFile.name,
+                    currentFileName = displayName,
                     bytesProcessed = 0L,
                     totalBytes = displayTotalBytes,
                     cancellable = true,
@@ -894,7 +1106,7 @@ object ArchiveEngine {
                             label = "compress",
                             current = currentIndex.coerceIn(0, totalCount.coerceAtLeast(totalItems)),
                             total = totalCount.coerceAtLeast(totalItems),
-                            currentFileName = currentName.ifEmpty { destFile.name },
+                            currentFileName = currentName.ifEmpty { displayName },
                             bytesProcessed = mappedBytes,
                             totalBytes = displayTotalBytes,
                             speedBytesPerSec = speed,
@@ -929,7 +1141,7 @@ object ArchiveEngine {
 
             // Phase 2 (25% - 100%): compress temporary .tar -> .tar.gz / .tar.bz2 / .tar.xz
             val tarSize = tempTar.length().coerceAtLeast(1L)
-            val innerTarName = destFile.name
+            val innerTarName = displayName
                 .replace(Regex("""\.(gz|bz2|xz)$""", RegexOption.IGNORE_CASE), "")
                 .let { if (it.endsWith(".tar", ignoreCase = true)) it else "$it.tar" }
 
@@ -953,7 +1165,7 @@ object ArchiveEngine {
                             label = "compress",
                             current = totalItems,
                             total = totalItems,
-                            currentFileName = destFile.name,
+                            currentFileName = displayName,
                             bytesProcessed = mappedBytes,
                             totalBytes = displayTotalBytes,
                             speedBytesPerSec = speed,
@@ -994,7 +1206,7 @@ object ArchiveEngine {
                     label = "compress",
                     current = totalItems,
                     total = totalItems,
-                    currentFileName = destFile.name,
+                    currentFileName = displayName,
                     bytesProcessed = displayTotalBytes,
                     totalBytes = displayTotalBytes,
                     speedBytesPerSec = finalSpeed,
@@ -1041,6 +1253,8 @@ object ArchiveEngine {
         destDir: File,
         isCancelled: () -> Boolean = { false },
         onProgress: (OperationProgress) -> Unit = {},
+        password: String? = null,
+        charsetName: String = "UTF-8",
     ): Result<Int> {
         return extractArchive(
             archivePath = archiveFile.absolutePath,
@@ -1049,11 +1263,17 @@ object ArchiveEngine {
             selectedEntries = entryPaths,
             isCancelled = isCancelled,
             onDetailedProgress = onProgress,
+            password = password,
+            charsetName = charsetName,
         )
     }
 
-    suspend fun listZipEntries(zipPath: String): Result<List<ZipEntryItem>> {
-        return listArchiveEntries(zipPath).map { it.second }
+    suspend fun listZipEntries(
+        zipPath: String,
+        password: String? = null,
+        charsetName: String = "UTF-8",
+    ): Result<List<ZipEntryItem>> {
+        return listArchiveEntries(zipPath, password = password, charsetName = charsetName).map { it.second }
     }
 
     suspend fun extractZip(
@@ -1061,6 +1281,8 @@ object ArchiveEngine {
         destDirPath: String,
         isCancelled: () -> Boolean = { false },
         onProgress: (OperationProgress) -> Unit = {},
+        password: String? = null,
+        charsetName: String = "UTF-8",
     ): Result<Int> {
         return extractArchive(
             archivePath = zipPath,
@@ -1069,6 +1291,8 @@ object ArchiveEngine {
             selectedEntries = null,
             isCancelled = isCancelled,
             onDetailedProgress = onProgress,
+            password = password,
+            charsetName = charsetName,
         )
     }
 
@@ -1079,19 +1303,23 @@ object ArchiveEngine {
         onProgress: (OperationProgress) -> Unit = {},
     ): Result<File> = withContext(Dispatchers.IO) {
         val outputFile = File(outputZipPath)
+        outputFile.parentFile?.mkdirs()
+        val tempFile = makeTempOutputFile(outputFile)
         runCatching {
             checkNotCancelled(isCancelled)
-            val outputCanonical = outputFile.canonicalPath
+            val tempCanonical = tempFile.canonicalPath
             val workItems = ArrayList<Pair<File, String>>()
 
             for (srcPath in sourcePaths) {
                 checkNotCancelled(isCancelled)
                 val src = File(srcPath)
                 if (!src.exists()) continue
-                collectArchiveItems(src, src.name, outputCanonical, workItems)
+                collectArchiveItems(src, src.name, tempCanonical, workItems)
+            }
+            if (workItems.isEmpty()) {
+                throw IllegalArgumentException("No readable files found to compress")
             }
 
-            outputFile.parentFile?.mkdirs()
             val total = workItems.size.coerceAtLeast(1)
             val totalBytes = workItems.sumOf { (f, _) -> if (f.isDirectory) 0L else f.length().coerceAtLeast(0L) }
             val buffer = ByteArray(IO_BUFFER_SIZE)
@@ -1099,7 +1327,7 @@ object ArchiveEngine {
             val throttledProgress = throttleOperationProgress(onProgress)
             var bytesProcessed = 0L
 
-            ZipOutputStream(BufferedOutputStream(FileOutputStream(outputFile))).use { zos ->
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(tempFile))).use { zos ->
                 for ((index, pair) in workItems.withIndex()) {
                     checkNotCancelled(isCancelled)
                     val (file, entryName) = pair
@@ -1148,13 +1376,14 @@ object ArchiveEngine {
                     }
                 }
             }
+            val committed = commitTempOutputFile(tempFile, outputFile)
             val (finalSpeed, _) = tracker.record(totalBytes, totalBytes)
             onProgress(
                 OperationProgress(
                     label = "compress",
                     current = total,
                     total = total,
-                    currentFileName = outputFile.name,
+                    currentFileName = committed.name,
                     bytesProcessed = totalBytes,
                     totalBytes = totalBytes,
                     speedBytesPerSec = finalSpeed,
@@ -1162,9 +1391,9 @@ object ArchiveEngine {
                     cancellable = true,
                 ),
             )
-            outputFile
+            committed
         }.onFailure {
-            runCatching { outputFile.delete() }
+            runCatching { tempFile.delete() }
         }
     }
 
@@ -1176,19 +1405,23 @@ object ArchiveEngine {
         onProgress: (Int, Int, String) -> Unit = { _, _, _ -> },
     ): Result<File> = withContext(Dispatchers.IO) {
         val outputFile = File(destPath)
+        outputFile.parentFile?.mkdirs()
+        val tempFile = makeTempOutputFile(outputFile)
         runCatching {
             checkNotCancelled(isCancelled)
-            val outputCanonical = outputFile.canonicalPath
+            val tempCanonical = tempFile.canonicalPath
             val workItems = ArrayList<Pair<File, String>>()
 
             for (srcPath in sourcePaths) {
                 checkNotCancelled(isCancelled)
                 val src = File(srcPath)
                 if (!src.exists()) continue
-                collectArchiveItems(src, src.name, outputCanonical, workItems)
+                collectArchiveItems(src, src.name, tempCanonical, workItems)
+            }
+            if (workItems.isEmpty()) {
+                throw IllegalArgumentException("No readable files found to compress")
             }
 
-            outputFile.parentFile?.mkdirs()
             val total = workItems.size.coerceAtLeast(1)
             val totalBytes = workItems.sumOf { (f, _) -> if (f.isDirectory) 0L else f.length().coerceAtLeast(0L) }
             val buffer = ByteArray(IO_BUFFER_SIZE)
@@ -1199,7 +1432,7 @@ object ArchiveEngine {
             }
             var bytesProcessed = 0L
 
-            FileOutputStream(outputFile).use { fos ->
+            FileOutputStream(tempFile).use { fos ->
                 BufferedOutputStream(fos).use { bos ->
                     GzipCompressorOutputStream(bos).use { gzos ->
                         TarArchiveOutputStream(gzos).use { taos ->
@@ -1259,12 +1492,13 @@ object ArchiveEngine {
                 }
             }
 
+            val committed = commitTempOutputFile(tempFile, outputFile)
             val (finalSpeed, _) = tracker.record(totalBytes, totalBytes)
             val finalProgress = OperationProgress(
                 label = "compress",
                 current = total,
                 total = total,
-                currentFileName = outputFile.name,
+                currentFileName = committed.name,
                 bytesProcessed = totalBytes,
                 totalBytes = totalBytes,
                 speedBytesPerSec = finalSpeed,
@@ -1272,10 +1506,10 @@ object ArchiveEngine {
                 cancellable = true,
             )
             onDetailedProgress?.invoke(finalProgress)
-            onProgress(total, total, outputFile.name)
-            outputFile
+            onProgress(total, total, committed.name)
+            committed
         }.onFailure {
-            runCatching { outputFile.delete() }
+            runCatching { tempFile.delete() }
         }
     }
 
@@ -1283,9 +1517,9 @@ object ArchiveEngine {
     // ZIP / APK / JAR / APEX
     // =========================================================================
 
-    private suspend fun listZipInternal(file: File): List<ZipEntryItem> {
+    private suspend fun listZipInternal(file: File, charsetName: String = "UTF-8"): List<ZipEntryItem> {
         val entries = ArrayList<ZipEntryItem>()
-        ZipFile(file).use { zip ->
+        ZipFile(file, resolveCharset(charsetName)).use { zip ->
             val enumEntries = zip.entries()
             while (enumEntries.hasMoreElements()) {
                 coroutineContext.ensureActive()
@@ -1309,6 +1543,7 @@ object ArchiveEngine {
         destDir: File,
         singleEntryName: String?,
         selectedEntries: Set<String>?,
+        charsetName: String = "UTF-8",
         isCancelled: () -> Boolean,
         onProgress: (OperationProgress) -> Unit,
     ): Int {
@@ -1316,13 +1551,16 @@ object ArchiveEngine {
         val destCanonical = destDir.canonicalPath
         var extracted = 0
         val tracker = TransferSpeedTracker()
-        ZipFile(file).use { zip ->
+        ZipFile(file, resolveCharset(charsetName)).use { zip ->
             val targetEntries = ArrayList<ZipEntry>()
             val enumEntries = zip.entries()
             while (enumEntries.hasMoreElements()) {
                 checkNotCancelled(isCancelled)
                 val entry = enumEntries.nextElement()
                 if (matchesTargets(entry.name, singleEntryName, selectedEntries)) {
+                    if (!entry.isDirectory && entry.method == 99) {
+                        throw ZipException("encrypted AES entry: ${entry.name}")
+                    }
                     targetEntries.add(entry)
                 }
             }
@@ -2476,7 +2714,6 @@ object ArchiveEngine {
             val totalBytes = targets.sumOf { it.sizeBytes.coerceAtLeast(0L) }
             var bytesProcessed = 0L
             val buffer = ByteArray(IO_BUFFER_SIZE)
-            val zeroBuf = ByteArray(IO_BUFFER_SIZE)
 
             for ((index, part) in targets.withIndex()) {
                 checkNotCancelled(isCancelled)
@@ -2504,24 +2741,27 @@ object ArchiveEngine {
 
                 try {
                     RandomAccessFile(outFile, "rw").use { outRaf ->
-                        outRaf.setLength(part.sizeBytes)
+                        // Truncate to 0 first so ZERO/DISCARD extents become true sparse zero holes.
+                        outRaf.setLength(0L)
+                        var maxOffset = part.sizeBytes
                         for (op in part.operations) {
                             checkNotCancelled(isCancelled)
                             when (op.type) {
-                                6 -> { // ZERO
+                                6, 7 -> { // ZERO (6) & DISCARD (7) -> sparse zero holes
                                     for (ext in op.dstExtents) {
-                                        outRaf.seek(ext.startBlock * manifest.blockSize)
-                                        var rem = ext.numBlocks * manifest.blockSize
-                                        while (rem > 0L) {
-                                            checkNotCancelled(isCancelled)
-                                            val chunk = minOf(zeroBuf.size.toLong(), rem).toInt()
-                                            outRaf.write(zeroBuf, 0, chunk)
-                                            rem -= chunk
-                                            emitPartProgress(chunk.toLong())
-                                        }
+                                        checkNotCancelled(isCancelled)
+                                        val spanBytes = ext.numBlocks * manifest.blockSize
+                                        val endOffset = (ext.startBlock + ext.numBlocks) * manifest.blockSize
+                                        if (endOffset > maxOffset) maxOffset = endOffset
+                                        outRaf.seek(endOffset)
+                                        emitPartProgress(spanBytes)
                                     }
                                 }
                                 0, 1, 8, 14 -> { // REPLACE, REPLACE_BZ, REPLACE_XZ, ZSTD
+                                    for (ext in op.dstExtents) {
+                                        val endOffset = (ext.startBlock + ext.numBlocks) * manifest.blockSize
+                                        if (endOffset > maxOffset) maxOffset = endOffset
+                                    }
                                     val rawStream = BoundedRafInputStream(
                                         raf = raf,
                                         startOffset = manifest.dataStartOffset + op.dataOffset,
@@ -2552,6 +2792,9 @@ object ArchiveEngine {
                                     )
                                 }
                             }
+                        }
+                        if (maxOffset > 0L && outRaf.length() != maxOffset) {
+                            outRaf.setLength(maxOffset)
                         }
                     }
                 } catch (e: Throwable) {
@@ -3043,16 +3286,38 @@ object ArchiveEngine {
     // Native 7-Zip Format7zF Bridge (WIM/ESD, RAR/RAR5, UDF, CAB, 7z/ISO/universal fallback)
     // =========================================================================
 
-    private fun inspectWithNative7z(file: File): Pair<String, List<ZipEntryItem>>? {
+    private fun inspectWithNative7z(
+        file: File,
+        password: String? = null,
+        codepage: Int = 65001,
+    ): ArchiveListResult? {
         if (!NativeArchiveBridge.available) return null
-        val rawLines = NativeArchiveBridge.native7zInspect(file.absolutePath) ?: return null
+        val rawLines = NativeArchiveBridge.native7zInspectEx(
+            archivePath = file.absolutePath,
+            password = password,
+            codepage = codepage,
+        ) ?: return null
         if (rawLines.isEmpty()) return null
+        if (rawLines[0] == "__AVIUM_PASSWORD_REQUIRED__") {
+            throw ArchivePasswordRequiredException(
+                archivePath = file.absolutePath,
+                wrongPassword = !password.isNullOrEmpty(),
+            )
+        }
 
         val rawFormat = rawLines[0].removePrefix("FORMAT:").trim()
         val displayFormat = formatNativeFormatName(rawFormat)
         val entries = ArrayList<ZipEntryItem>((rawLines.size - 1).coerceAtLeast(0))
+        var truncated = false
+        var totalUnclipped = 0
         for (i in 1 until rawLines.size) {
-            val parts = rawLines[i].split('\t')
+            val line = rawLines[i]
+            if (line.startsWith("__AVIUM_TRUNCATED__|")) {
+                truncated = true
+                totalUnclipped = line.removePrefix("__AVIUM_TRUNCATED__|").trim().toIntOrNull() ?: 0
+                continue
+            }
+            val parts = line.split('\t')
             if (parts.size < 5) continue
             val name = parts[0]
             if (name.isEmpty()) continue
@@ -3070,7 +3335,14 @@ object ArchiveEngine {
                 ),
             )
         }
-        return displayFormat to sortEntries(entries)
+        val sorted = sortEntries(entries)
+        val finalTotal = if (truncated && totalUnclipped > sorted.size) totalUnclipped else sorted.size
+        return ArchiveListResult(
+            entries = sorted,
+            truncated = truncated,
+            totalCount = finalTotal,
+            formatLabel = displayFormat,
+        )
     }
 
     private fun extractWithNative7z(
@@ -3078,6 +3350,8 @@ object ArchiveEngine {
         destDir: File,
         singleEntryName: String?,
         selectedEntries: Set<String>?,
+        password: String? = null,
+        codepage: Int = 65001,
         isCancelled: () -> Boolean,
         onProgress: (OperationProgress) -> Unit,
     ): Int {
@@ -3138,22 +3412,22 @@ object ArchiveEngine {
                 return !isCancelled()
             }
         }
-        val extracted = if (selectedEntries != null) {
-            if (selectedEntries.isEmpty()) return 0
-            NativeArchiveBridge.native7zExtractEntriesWithProgress(
-                archivePath = file.absolutePath,
-                destDir = destDir.absolutePath,
-                entryNames = selectedEntries.toTypedArray(),
-                callback = nativeCallback,
-            )
-        } else {
-            NativeArchiveBridge.native7zExtractWithProgress(
-                archivePath = file.absolutePath,
-                destDir = destDir.absolutePath,
-                singleEntry = singleEntryName,
-                callback = nativeCallback,
-            )
+        val entryNames: Array<String>? = when {
+            selectedEntries != null -> {
+                if (selectedEntries.isEmpty()) return 0
+                selectedEntries.toTypedArray()
+            }
+            singleEntryName != null -> arrayOf(singleEntryName)
+            else -> null
         }
+        val extracted = NativeArchiveBridge.native7zExtractEntriesEx(
+            archivePath = file.absolutePath,
+            destDir = destDir.absolutePath,
+            entryNames = entryNames,
+            password = password,
+            codepage = codepage,
+            callback = nativeCallback,
+        )
         when {
             extracted >= 0 -> {
                 val finalBytes = maxOf(lastBytesDone, lastTotalBytes)
@@ -3174,6 +3448,10 @@ object ArchiveEngine {
                 )
                 return extracted
             }
+            extracted == -10 -> throw ArchivePasswordRequiredException(
+                archivePath = file.absolutePath,
+                wrongPassword = !password.isNullOrEmpty(),
+            )
             extracted == -5 -> throw CancellationException("Extraction cancelled")
             extracted == -4 -> throw SecurityException("Blocked unsafe archive entry path (path traversal)")
             extracted == -2 -> throw IllegalArgumentException("Unsupported or unrecognized archive format")
@@ -3435,7 +3713,8 @@ object ArchiveEngine {
         val normalizedName = relativeName.replace('\\', '/')
         if (file.isDirectory) {
             val children = file.listFiles()
-            if (children.isNullOrEmpty()) {
+                ?: throw SecurityException("Permission denied reading directory: ${file.absolutePath}")
+            if (children.isEmpty()) {
                 out.add(file to "$normalizedName/")
             } else {
                 for (child in children) {
@@ -3447,6 +3726,61 @@ object ArchiveEngine {
             if (canonical == outputCanonical) return
             out.add(file to normalizedName)
         }
+    }
+
+    private fun isPasswordError(t: Throwable): Boolean {
+        val msg = t.message?.lowercase(Locale.ROOT).orEmpty()
+        return msg.contains("password") || msg.contains("encrypted") ||
+            t.javaClass.simpleName.contains("Password", ignoreCase = true)
+    }
+
+    private fun makeTempOutputFile(destFile: File): File {
+        val parent = destFile.parentFile ?: File(".")
+        var candidate = File(parent, "${destFile.name}.aviumtmp")
+        var suffix = 1
+        while (candidate.exists()) {
+            candidate = File(parent, "${destFile.name}.aviumtmp.$suffix")
+            suffix++
+        }
+        return candidate
+    }
+
+    private fun uniqueDestinationFile(destFile: File): File {
+        if (!destFile.exists()) return destFile
+        val parent = destFile.parentFile ?: File(".")
+        val name = destFile.name
+        val lower = name.lowercase(Locale.ROOT)
+        val compoundSuffix = listOf(
+            ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.lzma", ".tar.lz4", ".tar.zst",
+        ).firstOrNull { lower.endsWith(it) }
+        val (stem, ext) = if (compoundSuffix != null && name.length > compoundSuffix.length) {
+            name.dropLast(compoundSuffix.length) to name.takeLast(compoundSuffix.length)
+        } else {
+            val dot = name.lastIndexOf('.')
+            if (dot > 0) name.substring(0, dot) to name.substring(dot) else name to ""
+        }
+        var counter = 1
+        var candidate = File(parent, "$stem ($counter)$ext")
+        while (candidate.exists()) {
+            counter++
+            candidate = File(parent, "$stem ($counter)$ext")
+        }
+        return candidate
+    }
+
+    private fun commitTempOutputFile(tempFile: File, desiredDest: File): File {
+        val finalDest = uniqueDestinationFile(desiredDest)
+        if (tempFile.renameTo(finalDest)) {
+            return finalDest
+        }
+        FileInputStream(tempFile).use { input ->
+            FileOutputStream(finalDest).use { output ->
+                input.copyTo(output, IO_BUFFER_SIZE)
+                output.flush()
+            }
+        }
+        runCatching { tempFile.delete() }
+        return finalDest
     }
 
     private fun sortEntries(entries: List<ZipEntryItem>): List<ZipEntryItem> {
@@ -3569,37 +3903,84 @@ object ArchiveEngine {
     }
 
     private fun peekZstdIsTar(file: File): Boolean {
+        val peekLimit = 64 * 1024
         if (NativeArchiveBridge.available) {
-            if (file.length() in 1L..(16L * 1024L * 1024L)) {
-                return runCatching {
-                    val compressed = file.readBytes()
-                    val decoded = NativeArchiveBridge.nativeZstdDecompressBuffer(
-                        compressed,
-                        16L * 1024L * 1024L,
-                    )
-                    decoded != null && decoded.size >= 512 && isTarHeader(decoded)
-                }.getOrDefault(false)
-            }
-            return false
-        }
-        val zstdBin = findZstdBinary() ?: return false
-        return runCatching {
-            val process = ProcessBuilder(zstdBin, "-dc", file.absolutePath).start()
-            try {
-                val buf = ByteArray(512)
-                var total = 0
-                process.inputStream.use { ins ->
-                    while (total < 512) {
-                        val r = ins.read(buf, total, 512 - total)
-                        if (r <= 0) break
-                        total += r
-                    }
+            val prefixResult = runCatching {
+                val compressedPrefix = readHeaderBytes(file, peekLimit)
+                if (compressedPrefix.isEmpty()) return@runCatching null
+                val decoded = NativeArchiveBridge.nativeZstdDecompressBuffer(
+                    compressedPrefix,
+                    peekLimit.toLong(),
+                )
+                if (decoded != null && decoded.size >= 512) {
+                    isTarHeader(decoded)
+                } else {
+                    null
                 }
-                total >= 512 && isTarHeader(buf)
-            } finally {
-                process.destroy()
-            }
-        }.getOrDefault(false)
+            }.getOrNull()
+            if (prefixResult != null) return prefixResult
+        }
+
+        val zstdBin = findZstdBinary()
+        if (zstdBin != null) {
+            val binResult = runCatching {
+                val process = ProcessBuilder(zstdBin, "-dc", file.absolutePath).start()
+                try {
+                    val buf = ByteArray(512)
+                    var total = 0
+                    process.inputStream.use { ins ->
+                        while (total < 512) {
+                            val r = ins.read(buf, total, 512 - total)
+                            if (r <= 0) break
+                            total += r
+                        }
+                    }
+                    total >= 512 && isTarHeader(buf)
+                } finally {
+                    process.destroy()
+                }
+            }.getOrNull()
+            if (binResult != null) return binResult
+        }
+
+        if (NativeArchiveBridge.available) {
+            return runCatching {
+                val tempFile = File.createTempFile("avium_zst_peek_", ".tmp")
+                var detected: Boolean? = null
+                try {
+                    val cb = object : NativeProgressCallback {
+                        override fun onProgress(
+                            bytesDone: Long,
+                            totalBytes: Long,
+                            currentIndex: Int,
+                            totalCount: Int,
+                            currentName: String,
+                        ): Boolean {
+                            if (tempFile.length() >= 512L) {
+                                val head = readHeaderBytes(tempFile, 512)
+                                detected = head.size >= 512 && isTarHeader(head)
+                                return false
+                            }
+                            return bytesDone < peekLimit.toLong()
+                        }
+                    }
+                    val ok = NativeArchiveBridge.nativeZstdDecompressFileWithProgress(
+                        file.absolutePath,
+                        tempFile.absolutePath,
+                        cb,
+                    )
+                    detected ?: if (ok && tempFile.length() >= 512L) {
+                        val head = readHeaderBytes(tempFile, 512)
+                        head.size >= 512 && isTarHeader(head)
+                    } else {
+                        false
+                    }
+                } finally {
+                    runCatching { tempFile.delete() }
+                }
+            }.getOrDefault(false)
+        }
+        return false
     }
 
     private fun findZstdBinary(): String? {

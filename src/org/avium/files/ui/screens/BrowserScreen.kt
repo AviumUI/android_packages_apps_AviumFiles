@@ -50,6 +50,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
@@ -79,6 +81,8 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -90,6 +94,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.navigationBarsPadding
 import org.avium.files.R
 import org.avium.files.data.ArchiveBrowseSession
+import org.avium.files.data.ArchiveEngine
 import org.avium.files.data.DsuSlotUi
 import org.avium.files.data.FileItem
 import org.avium.files.data.SafAccessHelper
@@ -151,6 +156,15 @@ fun BrowserScreen(
     onSearchExpandedChange: ((Boolean) -> Unit)? = null,
     onRefreshLocations: () -> Unit = {},
     dsuSlots: List<DsuSlotUi> = state.dsuSlots,
+    savedListScrollPositions: MutableMap<String, Pair<Int, Int>>? = null,
+    savedGridScrollPositions: MutableMap<String, Pair<Int, Int>>? = null,
+    onChangeArchiveCharset: ((String) -> Unit)? = null,
+    onRemoveBookmark: ((String) -> Unit)? = null,
+    onBatchRename: ((List<FileItem>) -> Unit)? = null,
+    onInvertSelection: (() -> Unit)? = null,
+    onCreateSymlink: (() -> Unit)? = null,
+    onFabExpandedChange: ((Boolean) -> Unit)? = null,
+    externalCloseFabSignal: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     var localSearchExpanded by rememberSaveable { mutableStateOf(false) }
@@ -163,28 +177,65 @@ fun BrowserScreen(
     val effectiveShowLocationPicker = if (onShowLocationPickerChange != null) showLocationPicker else localShowLocationPicker
     val setShowLocationPicker: (Boolean) -> Unit = onShowLocationPickerChange ?: { localShowLocationPicker = it }
 
-    val displayedItems = if (state.searchQuery.isNotBlank()) state.searchResults else state.entries
+    val searchFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(effectiveSearchExpanded) {
+        if (effectiveSearchExpanded) {
+            delay(60L)
+            runCatching { searchFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(fabExpanded) {
+        onFabExpandedChange?.invoke(fabExpanded)
+    }
+
+    LaunchedEffect(externalCloseFabSignal) {
+        if (externalCloseFabSignal > 0 && fabExpanded) {
+            fabExpanded = false
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            onFabExpandedChange?.invoke(false)
+        }
+    }
+
+    val isSearchActive = state.searchQuery.isNotBlank()
+    val displayedItems = if (isSearchActive) state.searchResults else state.entries
     val selectionMode = state.selectedPaths.isNotEmpty()
     val selectedItems = remember(displayedItems, state.selectedPaths) {
         displayedItems.filter { it.path in state.selectedPaths }
+    }
+    val allSelected = displayedItems.isNotEmpty() && displayedItems.all { it.path in state.selectedPaths }
+    val canShareSelected = remember(selectedItems) {
+        selectedItems.any { !it.isDirectory }
     }
     val singleArchiveSelected = remember(selectedItems) {
         selectedItems.singleOrNull()?.takeIf { isArchiveItem(it) }
     }
 
-    val listScrollPositions = remember { mutableMapOf<String, Pair<Int, Int>>() }
-    val gridScrollPositions = remember { mutableMapOf<String, Pair<Int, Int>>() }
+    val listScrollPositions = savedListScrollPositions ?: remember { mutableMapOf() }
+    val gridScrollPositions = savedGridScrollPositions ?: remember { mutableMapOf() }
     val listState = rememberLazyListState()
     val gridState = rememberLazyGridState()
     val archiveSession = state.archiveSession
     val inArchive = archiveSession != null
+
+    LaunchedEffect(selectionMode, inArchive, state.clipboard != null) {
+        if ((selectionMode || inArchive || state.clipboard != null) && fabExpanded) {
+            fabExpanded = false
+        }
+    }
+
     val scrollKey = when {
-        state.searchQuery.isNotBlank() -> "__search__"
+        isSearchActive -> "__search__"
         archiveSession != null -> "${archiveSession.archivePath}::${archiveSession.innerPath}"
         else -> state.currentPath
     }
     var restoredListKey by remember { mutableStateOf<String?>(null) }
     var restoredGridKey by remember { mutableStateOf<String?>(null) }
+    var lastSyncedViewMode by remember { mutableStateOf(state.viewMode) }
 
     DisposableEffect(scrollKey) {
         onDispose {
@@ -203,6 +254,23 @@ fun BrowserScreen(
 
     LaunchedEffect(scrollKey, state.viewMode, displayedItems.isNotEmpty()) {
         if (displayedItems.isEmpty()) return@LaunchedEffect
+        val modeChanged = lastSyncedViewMode != state.viewMode
+        if (modeChanged) {
+            if (scrollKey.isNotBlank() && scrollKey != "__search__") {
+                if (state.viewMode == ViewMode.GRID) {
+                    val idx = listState.firstVisibleItemIndex
+                    listScrollPositions[scrollKey] = idx to listState.firstVisibleItemScrollOffset
+                    gridScrollPositions[scrollKey] = idx to 0
+                    restoredGridKey = null
+                } else {
+                    val idx = gridState.firstVisibleItemIndex
+                    gridScrollPositions[scrollKey] = idx to gridState.firstVisibleItemScrollOffset
+                    listScrollPositions[scrollKey] = idx to 0
+                    restoredListKey = null
+                }
+            }
+            lastSyncedViewMode = state.viewMode
+        }
         when (state.viewMode) {
             ViewMode.LIST -> {
                 if (restoredListKey != scrollKey) {
@@ -303,7 +371,8 @@ fun BrowserScreen(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                        .padding(horizontal = 12.dp, vertical = 2.dp)
+                        .focusRequester(searchFocusRequester),
                 )
             }
 
@@ -319,6 +388,7 @@ fun BrowserScreen(
                         selectedCount = state.selectedPaths.size,
                         onExtractAll = onExtractArchiveAll,
                         onExtractSelected = onExtractArchiveSelected,
+                        onChangeCharset = onChangeArchiveCharset,
                         onExit = { onExitArchiveTo(null) },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -405,6 +475,17 @@ fun BrowserScreen(
                                             contentType = { _, item -> if (item.isDirectory) "dir_row" else "file_row" },
                                         ) { index, item ->
                                             val isSelected = item.path in state.selectedPaths
+                                            val searchParentSubtitle = if (isSearchActive) {
+                                                remember(item.path, state.currentPath, state.activeVolume?.path) {
+                                                    formatCompactParentSubtitle(
+                                                        itemPath = item.path,
+                                                        currentRoot = state.currentPath,
+                                                        volumeRoot = state.activeVolume?.path.orEmpty(),
+                                                    )
+                                                }
+                                            } else {
+                                                null
+                                            }
                                             FileListRow(
                                                 item = item,
                                                 selected = isSelected,
@@ -414,11 +495,15 @@ fun BrowserScreen(
                                                     if (selectionMode) {
                                                         onToggleSelection(item.path)
                                                     } else {
+                                                        if (isSearchActive && item.isDirectory) {
+                                                            setSearchExpanded(false)
+                                                        }
                                                         onOpenItem(item, displayedItems)
                                                     }
                                                 },
                                                 onLongClick = { onToggleSelection(item.path) },
                                                 onMoreClick = { onMoreClick(item) },
+                                                pathSubtitle = searchParentSubtitle,
                                             )
                                         }
                                     }
@@ -452,6 +537,9 @@ fun BrowserScreen(
                                                     if (selectionMode) {
                                                         onToggleSelection(item.path)
                                                     } else {
+                                                        if (isSearchActive && item.isDirectory) {
+                                                            setSearchExpanded(false)
+                                                        }
                                                         onOpenItem(item, displayedItems)
                                                     }
                                                 },
@@ -508,6 +596,12 @@ fun BrowserScreen(
                 onExtract = singleArchiveSelected?.let { archive ->
                     { onExtractSelected(archive) }
                 },
+                allSelected = allSelected,
+                onInvertSelection = onInvertSelection,
+                onBatchRename = onBatchRename?.let { cb ->
+                    { cb(selectedItems) }
+                },
+                canShare = canShareSelected,
             )
         }
 
@@ -558,7 +652,7 @@ fun BrowserScreen(
             )
         }
 
-        // Expressive Expandable Create FAB (New Folder / New File 鈥?hidden inside archives)
+        // Expressive Expandable Create FAB (New Folder / New File / Symlink — hidden inside archives)
         AnimatedVisibility(
             visible = !inArchive && !selectionMode && state.clipboard == null && state.currentPath.isNotBlank() && !state.needsAndroidDataSafAccess,
             enter = scaleIn() + fadeIn(),
@@ -580,6 +674,16 @@ fun BrowserScreen(
                         horizontalAlignment = Alignment.End,
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        if (state.capabilities.hasRoot && state.currentPath.startsWith("/") && onCreateSymlink != null) {
+                            FabMenuPill(
+                                label = stringResource(R.string.action_create_symlink),
+                                iconRes = R.drawable.ic_open_in_new,
+                                onClick = {
+                                    fabExpanded = false
+                                    onCreateSymlink()
+                                },
+                            )
+                        }
                         FabMenuPill(
                             label = stringResource(R.string.action_new_file),
                             iconRes = R.drawable.ic_note_add,
@@ -634,6 +738,7 @@ fun BrowserScreen(
                 setShowLocationPicker(false)
                 onRequestJumpToPath()
             },
+            onRemoveBookmark = onRemoveBookmark,
             onDismiss = { setShowLocationPicker(false) },
         )
     }
@@ -1072,18 +1177,40 @@ private fun BrowserEmptyState(
     }
 }
 
+private fun formatCompactParentSubtitle(
+    itemPath: String,
+    currentRoot: String,
+    volumeRoot: String,
+): String? {
+    val parent = File(itemPath).parent?.trimEnd('/') ?: return null
+    val cleanVol = volumeRoot.trimEnd('/')
+    val cleanCur = currentRoot.trimEnd('/')
+    val relative = when {
+        cleanVol.isNotEmpty() && cleanVol != "/" && parent.startsWith("$cleanVol/") ->
+            parent.removePrefix("$cleanVol/")
+        cleanVol.isNotEmpty() && parent == cleanVol ->
+            "/"
+        cleanCur.isNotEmpty() && cleanCur != "/" && parent.startsWith("$cleanCur/") ->
+            parent.removePrefix("$cleanCur/")
+        else -> parent
+    }
+    return relative.ifBlank { null }
+}
+
 @Composable
 private fun ArchiveContextStrip(
     session: ArchiveBrowseSession,
     selectedCount: Int,
     onExtractAll: () -> Unit,
     onExtractSelected: () -> Unit,
+    onChangeCharset: ((String) -> Unit)? = null,
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var charsetMenuExpanded by remember { mutableStateOf(false) }
     val infoText = safeFormatString(
         resId = R.string.archive_bar_info,
-        fallback = "${session.formatLabel} 路 ${session.totalEntryCount} items 路 ${formatBytes(session.totalUncompressedBytes)}",
+        fallback = "${session.formatLabel} · ${session.totalEntryCount} items · ${formatBytes(session.totalUncompressedBytes)}",
         session.formatLabel,
         session.totalEntryCount,
         formatBytes(session.totalUncompressedBytes),
@@ -1093,64 +1220,163 @@ private fun ArchiveContextStrip(
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
         modifier = modifier,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        Column(
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_archive),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.size(18.dp),
-            )
-            Text(
-                text = infoText,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            FilledTonalButton(
-                onClick = if (selectedCount > 0) onExtractSelected else onExtractAll,
-                shape = ExpressiveShapes.PillShape,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                modifier = Modifier.height(32.dp),
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = if (session.truncated) 4.dp else 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Icon(
-                    painter = painterResource(R.drawable.ic_unarchive),
+                    painter = painterResource(R.drawable.ic_archive),
                     contentDescription = null,
-                    modifier = Modifier.size(15.dp),
-                )
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = if (selectedCount > 0) {
-                        safeFormatString(
-                            resId = R.string.archive_extract_selected,
-                            fallback = "Extract ($selectedCount)",
-                            selectedCount,
-                        )
-                    } else {
-                        stringResource(R.string.archive_extract_all)
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-            }
-            IconButton(
-                onClick = onExit,
-                modifier = Modifier.size(32.dp),
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_close),
-                    contentDescription = stringResource(R.string.archive_exit),
                     tint = MaterialTheme.colorScheme.onSecondaryContainer,
                     modifier = Modifier.size(18.dp),
                 )
+                Text(
+                    text = infoText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (onChangeCharset != null) {
+                    Box {
+                        Surface(
+                            onClick = { charsetMenuExpanded = true },
+                            shape = ExpressiveShapes.PillShape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.85f),
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                        ) {
+                            Text(
+                                text = "${session.charsetName} \u25BE",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = charsetMenuExpanded,
+                            onDismissRequest = { charsetMenuExpanded = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(R.string.archive_charset_label),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                },
+                                onClick = {},
+                                enabled = false,
+                            )
+                            ArchiveEngine.SUPPORTED_CHARSETS.forEach { (charsetName, _) ->
+                                val isSelected = session.charsetName.equals(charsetName, ignoreCase = true)
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = charsetName,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        )
+                                    },
+                                    trailingIcon = if (isSelected) {
+                                        {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_check),
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onClick = {
+                                        charsetMenuExpanded = false
+                                        if (!isSelected) {
+                                            onChangeCharset(charsetName)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                FilledTonalButton(
+                    onClick = if (selectedCount > 0) onExtractSelected else onExtractAll,
+                    shape = ExpressiveShapes.PillShape,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_unarchive),
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (selectedCount > 0) {
+                            safeFormatString(
+                                resId = R.string.archive_extract_selected,
+                                fallback = "Extract ($selectedCount)",
+                                selectedCount,
+                            )
+                        } else {
+                            stringResource(R.string.archive_extract_all)
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+                IconButton(
+                    onClick = onExit,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_close),
+                        contentDescription = stringResource(R.string.archive_exit),
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            if (session.truncated) {
+                val shownCount = session.allEntries.size.takeIf { it > 0 } ?: session.totalEntryCount
+                Surface(
+                    shape = ExpressiveShapes.PillShape,
+                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_info),
+                            contentDescription = null,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = safeFormatString(
+                                resId = R.string.archive_truncated_notice,
+                                fallback = "Showing first $shownCount entries",
+                                shownCount,
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
     }
@@ -1237,6 +1463,7 @@ private fun LocationPickerBottomSheet(
     onSelectVolume: (StorageVolumeItem) -> Unit,
     onNavigatePath: (String) -> Unit,
     onJumpToCustomPath: () -> Unit,
+    onRemoveBookmark: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1435,7 +1662,7 @@ private fun LocationPickerBottomSheet(
                                             formatBytes(vol.totalBytes),
                                         )
                                         val freeStr = stringResource(R.string.storage_free, formatBytes(vol.freeBytes))
-                                        "$usedOf 路 $freeStr"
+                                        "$usedOf · $freeStr"
                                     } else {
                                         vol.path
                                     }
@@ -1579,6 +1806,19 @@ private fun LocationPickerBottomSheet(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                }
+                                if (onRemoveBookmark != null) {
+                                    IconButton(
+                                        onClick = { onRemoveBookmark(bm.path) },
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_close),
+                                            contentDescription = stringResource(R.string.action_unbookmark),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
                                 }
                             }
                         }

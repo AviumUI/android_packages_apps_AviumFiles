@@ -43,6 +43,7 @@ import java.io.InputStream
 import java.io.RandomAccessFile
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -151,6 +152,7 @@ data class ExternalVolumeEntry(
     val internalPath: String,
     val isMounted: Boolean,
     val isPublic: Boolean,
+    val blockDevPath: String = "",
 )
 
 data class ExternalDiskInfo(
@@ -163,6 +165,7 @@ data class ExternalDiskInfo(
     val isUsb: Boolean,
     val isAdoptable: Boolean,
     val volumes: List<ExternalVolumeEntry>,
+    val isPublicApiFallback: Boolean = false,
 )
 
 data class DsuPartitionUi(
@@ -626,6 +629,9 @@ class PrivilegedBackend(private val context: Context) {
             rootDaemonPid = if (daemonActive) daemonInfo.pid else 0,
         )
         _capabilities.value = caps
+        if (caps.hasRoot) {
+            runCatching { rediscoverActiveMounts() }
+        }
         caps
     }
 
@@ -898,7 +904,10 @@ class PrivilegedBackend(private val context: Context) {
                                     childCount = -1,
                                     permissions = formatUnixMode(e.mode, e.isDir, e.isSymlink),
                                     canRead = true,
-                                    canWrite = false,
+                                    canWrite = caps.hasRoot,
+                                    uid = e.uid,
+                                    gid = e.gid,
+                                    symlinkTarget = e.symlinkTarget,
                                 ),
                             )
                         }
@@ -919,8 +928,8 @@ class PrivilegedBackend(private val context: Context) {
                       echo "__ERR_NOT_DIR__"
                       exit 2
                     fi
-                    find $qTarget -maxdepth 1 -mindepth 1 -type l -exec sh -c 'for p; do [ -d "${'$'}p" ] && printf "D|%s\n" "${'$'}p"; done' _ {} + 2>/dev/null
-                    find $qTarget -maxdepth 1 -mindepth 1 -exec stat -c 'E|%F|%s|%Y|%A|%n' {} + 2>/dev/null
+                    find $qTarget -maxdepth 1 -mindepth 1 -type l -exec sh -c 'for p; do [ -d "${'$'}p" ] && printf "D|%s\n" "${'$'}p"; t=$(readlink "${'$'}p" 2>/dev/null || true); printf "L|%s|%s\n" "${'$'}p" "${'$'}t"; done' _ {} + 2>/dev/null
+                    find $qTarget -maxdepth 1 -mindepth 1 -exec stat -c 'E|%F|%s|%Y|%A|%u|%g|%n' {} + 2>/dev/null
                     true
                 """.trimIndent()
                 val res = runRoot(script, timeoutSec = 20L)
@@ -928,6 +937,7 @@ class PrivilegedBackend(private val context: Context) {
                     throw IllegalArgumentException("Not a directory: $cleanPath")
                 }
                 val dirSymlinkNames = HashSet<String>()
+                val symlinkTargets = HashMap<String, String>()
                 val items = ArrayList<FileItem>()
                 val mimeMap = MimeTypeMap.getSingleton()
                 for (line in res.stdout.lineSequence()) {
@@ -937,14 +947,24 @@ class PrivilegedBackend(private val context: Context) {
                         if (symName.isNotEmpty()) dirSymlinkNames.add(symName)
                         continue
                     }
+                    if (line.startsWith("L|")) {
+                        val lParts = line.split('|', limit = 3)
+                        if (lParts.size >= 3) {
+                            val symName = lParts[1].trimEnd('/').substringAfterLast('/')
+                            if (symName.isNotEmpty()) symlinkTargets[symName] = lParts[2]
+                        }
+                        continue
+                    }
                     if (!line.startsWith("E|")) continue
-                    val parts = line.split('|', limit = 6)
-                    if (parts.size < 6) continue
+                    val parts = line.split('|', limit = 8)
+                    if (parts.size < 8) continue
                     val typeStr = parts[1]
                     val size = parts[2].toLongOrNull() ?: 0L
                     val mtimeSec = parts[3].toLongOrNull() ?: 0L
                     val perms = parts[4]
-                    val rawPath = parts[5].trimEnd('/')
+                    val uidVal = parts[5].toIntOrNull() ?: -1
+                    val gidVal = parts[6].toIntOrNull() ?: -1
+                    val rawPath = parts[7].trimEnd('/')
                     val name = rawPath.substringAfterLast('/')
                     if (name.isEmpty() || name == "." || name == "..") continue
                     val hidden = name.startsWith(".")
@@ -974,7 +994,10 @@ class PrivilegedBackend(private val context: Context) {
                             childCount = -1,
                             permissions = perms,
                             canRead = true,
-                            canWrite = false,
+                            canWrite = caps.hasRoot,
+                            uid = uidVal,
+                            gid = gidVal,
+                            symlinkTarget = if (isLink) symlinkTargets[name].orEmpty() else "",
                         ),
                     )
                 }
@@ -1107,6 +1130,740 @@ class PrivilegedBackend(private val context: Context) {
                 dest
             }
         }
+
+    private fun isDaemonUnsupportedOpcode(err: Throwable?): Boolean =
+        err is RootDaemonException && (err.errnoVal == 38 || err.errnoVal == 95)
+
+    private fun sha256HexPrefix(input: String, hexChars: Int = 16): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(hexChars)
+        for (b in digest) {
+            if (sb.length >= hexChars) break
+            val v = b.toInt() and 0xFF
+            sb.append("0123456789abcdef"[v ushr 4])
+            if (sb.length < hexChars) {
+                sb.append("0123456789abcdef"[v and 0x0F])
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun sanitizePreviewFileName(rawName: String): String {
+        val trimmed = rawName.trim().ifBlank { "file" }
+        val dot = trimmed.lastIndexOf('.')
+        val ext = if (dot > 0 && dot < trimmed.length - 1) {
+            trimmed.substring(dot + 1).replace(Regex("[^a-zA-Z0-9]"), "").take(12)
+        } else {
+            ""
+        }
+        val stemRaw = if (ext.isNotEmpty()) trimmed.substring(0, dot) else trimmed
+        val stem = stemRaw.replace(Regex("[^a-zA-Z0-9._-]"), "_").trim('_', '.').take(48).ifBlank { "file" }
+        return if (ext.isNotEmpty()) "$stem.$ext" else stem
+    }
+
+    suspend fun writeRootTextFile(path: String, content: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val caps = _capabilities.value
+                if (!caps.hasRoot) {
+                    throw SecurityException("Root access required to write $path")
+                }
+                val data = content.toByteArray(Charsets.UTF_8)
+                if (data.size <= 15 * 1024 * 1024 && ensureRootDaemon()) {
+                    val rpc = rootDaemonClient.writeFile(
+                        path = path,
+                        data = data,
+                        chmodMode = 0,
+                        chownUid = -1,
+                        chownGid = -1,
+                    )
+                    if (rpc.isSuccess) return@runCatching
+                    val err = rpc.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    if (err is RootDaemonException && !isDaemonUnsupportedOpcode(err)) throw err
+                }
+                val tmpDir = File(context.cacheDir, "root_write_tmp").apply { mkdirs() }
+                val tmpFile = File(tmpDir, "w_${UUID.randomUUID().toString().take(12)}.tmp")
+                try {
+                    tmpFile.writeBytes(data)
+                    val res = runRoot(
+                        "cat ${shellQuote(tmpFile.absolutePath)} > ${shellQuote(path)}",
+                        timeoutSec = 30L,
+                    )
+                    if (!res.isSuccess) {
+                        throw IllegalStateException(res.combinedOutput.ifBlank { "Failed to write $path" })
+                    }
+                } finally {
+                    runCatching { tmpFile.delete() }
+                }
+            }
+        }
+
+    suspend fun stageRootFileForRead(path: String): Result<File> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val caps = _capabilities.value
+                val direct = File(path)
+                val directlyReadable = direct.exists() && direct.isFile && direct.canRead()
+
+                var mtimeSec = 0L
+                var fileSize = -1L
+                if (caps.hasRoot && ensureRootDaemon()) {
+                    val st = rootDaemonClient.stat(path).getOrNull()
+                    if (st != null) {
+                        if (!st.exists || st.isDir) {
+                            throw IllegalArgumentException("Not a readable file: $path")
+                        }
+                        mtimeSec = st.mtimeSec
+                        fileSize = st.size
+                    }
+                }
+                if (fileSize < 0L) {
+                    if (directlyReadable) {
+                        mtimeSec = direct.lastModified() / 1000L
+                        fileSize = direct.length()
+                    } else if (caps.hasRoot) {
+                        val stRes = runRoot(
+                            "if [ ! -e ${shellQuote(path)} ] || [ -d ${shellQuote(path)} ]; then echo 'NOFILE'; exit 2; fi; " +
+                                "stat -L -c '%Y %s' ${shellQuote(path)} 2>/dev/null || echo '0 0'",
+                            timeoutSec = 10L,
+                        )
+                        if (stRes.stdout.contains("NOFILE") || !stRes.isSuccess) {
+                            throw IllegalArgumentException("Not a readable file: $path")
+                        }
+                        val parts = stRes.stdout.trim().split(Regex("\\s+"))
+                        mtimeSec = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+                        fileSize = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                    } else {
+                        throw SecurityException("Root access required to read $path")
+                    }
+                }
+
+                val previewDir = File(context.cacheDir, "root_preview").apply { mkdirs() }
+                val hashPrefix = sha256HexPrefix("$path|$mtimeSec|$fileSize", 16)
+                val safeName = sanitizePreviewFileName(File(path).name)
+                val staged = File(previewDir, "${hashPrefix}_$safeName")
+
+                if (staged.exists() && staged.isFile && staged.canRead() &&
+                    (fileSize <= 0L || staged.length() == fileSize)
+                ) {
+                    runCatching { staged.setLastModified(System.currentTimeMillis()) }
+                    return@runCatching staged
+                }
+
+                val myUid = Process.myUid()
+                if (caps.hasRoot && ensureRootDaemon()) {
+                    val rpc = rootDaemonClient.copyFile(
+                        srcPath = path,
+                        dstPath = staged.absolutePath,
+                        srcOffset = 0L,
+                        length = -1L,
+                        chmodMode = 0x1A4,
+                        chownUid = myUid,
+                        chownGid = myUid,
+                    )
+                    if (rpc.isSuccess && staged.exists() && staged.canRead()) {
+                        return@runCatching staged
+                    }
+                    val err = rpc.exceptionOrNull()
+                    runCatching { staged.delete() }
+                    if (err is CancellationException) throw err
+                    if (err is RootDaemonException && !isDaemonUnsupportedOpcode(err)) throw err
+                }
+
+                if (caps.hasRoot) {
+                    val qSrc = shellQuote(path)
+                    val qDst = shellQuote(staged.absolutePath)
+                    val res = runRoot(
+                        "cp -fL $qSrc $qDst && chown $myUid:$myUid $qDst && chmod 0644 $qDst",
+                        timeoutSec = 120L,
+                    )
+                    if (!res.isSuccess || !staged.exists()) {
+                        runCatching { staged.delete() }
+                        throw IllegalStateException(res.combinedOutput.ifBlank { "Failed to stage $path" })
+                    }
+                    return@runCatching staged
+                }
+
+                if (directlyReadable) {
+                    direct.copyTo(staged, overwrite = true)
+                    return@runCatching staged
+                }
+                throw SecurityException("Root access required to stage $path")
+            }
+        }
+
+    suspend fun createRootFolder(path: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (!_capabilities.value.hasRoot) {
+                    throw SecurityException("Root access required")
+                }
+                if (ensureRootDaemon()) {
+                    val rpc = rootDaemonClient.fileOp(RootDaemonClient.FILE_OP_MKDIR_P, path)
+                    if (rpc.isSuccess) return@runCatching
+                    val err = rpc.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    if (err is RootDaemonException && !isDaemonUnsupportedOpcode(err)) throw err
+                }
+                val res = runRoot("mkdir -p -- ${shellQuote(path)}", timeoutSec = 15L)
+                if (!res.isSuccess) {
+                    throw IllegalStateException(res.combinedOutput.ifBlank { "mkdir failed for $path" })
+                }
+            }
+        }
+
+    suspend fun createRootFile(path: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (!_capabilities.value.hasRoot) {
+                    throw SecurityException("Root access required")
+                }
+                if (ensureRootDaemon()) {
+                    val existing = rootDaemonClient.stat(path).getOrNull()
+                    if (existing?.exists == true) {
+                        throw IllegalStateException("File already exists: $path")
+                    }
+                    val rpc = rootDaemonClient.writeFile(
+                        path = path,
+                        data = ByteArray(0),
+                        chmodMode = 0x1A4,
+                        chownUid = -1,
+                        chownGid = -1,
+                    )
+                    if (rpc.isSuccess) return@runCatching
+                    val err = rpc.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    if (err is RootDaemonException && !isDaemonUnsupportedOpcode(err)) throw err
+                }
+                val qPath = shellQuote(path)
+                val res = runRoot(
+                    "if [ -e $qPath ]; then echo 'File already exists' >&2; exit 1; fi; touch -- $qPath",
+                    timeoutSec = 15L,
+                )
+                if (!res.isSuccess) {
+                    throw IllegalStateException(res.combinedOutput.ifBlank { "Failed to create file $path" })
+                }
+            }
+        }
+
+    suspend fun renameRootPath(srcPath: String, dstPath: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (!_capabilities.value.hasRoot) {
+                    throw SecurityException("Root access required")
+                }
+                if (ensureRootDaemon()) {
+                    val rpc = rootDaemonClient.fileOp(RootDaemonClient.FILE_OP_RENAME, srcPath, dstPath)
+                    if (rpc.isSuccess) return@runCatching
+                    val err = rpc.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    // Fall back to `mv` on EXDEV (18) or unsupported opcode
+                    if (err is RootDaemonException && err.errnoVal != 18 && !isDaemonUnsupportedOpcode(err)) {
+                        throw err
+                    }
+                }
+                val res = runRoot(
+                    "mv -f -- ${shellQuote(srcPath)} ${shellQuote(dstPath)}",
+                    timeoutSec = 60L,
+                )
+                if (!res.isSuccess) {
+                    throw IllegalStateException(res.combinedOutput.ifBlank { "Rename failed" })
+                }
+            }
+        }
+
+    suspend fun deleteRootPath(path: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (!_capabilities.value.hasRoot) {
+                    throw SecurityException("Root access required")
+                }
+                val clean = path.trimEnd('/')
+                if (clean.isEmpty()) {
+                    throw SecurityException("Refusing to delete root directory '/'")
+                }
+                if (ensureRootDaemon()) {
+                    val rpc = rootDaemonClient.fileOp(
+                        subOp = RootDaemonClient.FILE_OP_DELETE_RECURSIVE,
+                        path1 = path,
+                        timeoutMs = 120_000L,
+                    )
+                    if (rpc.isSuccess) return@runCatching
+                    val err = rpc.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    if (err is RootDaemonException && !isDaemonUnsupportedOpcode(err)) throw err
+                }
+                val res = runRoot("rm -rf -- ${shellQuote(path)}", timeoutSec = 120L)
+                if (!res.isSuccess) {
+                    throw IllegalStateException(res.combinedOutput.ifBlank { "Delete failed for $path" })
+                }
+            }
+        }
+
+    suspend fun copyOrMoveRootPath(
+        srcPath: String,
+        dstPath: String,
+        isMove: Boolean,
+        onProgress: ((Long, Long) -> Unit)? = null,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!_capabilities.value.hasRoot) {
+                throw SecurityException("Root access required")
+            }
+            if (srcPath == dstPath) return@runCatching
+
+            val useDaemon = ensureRootDaemon()
+            if (isMove && useDaemon) {
+                val renameRes = rootDaemonClient.fileOp(RootDaemonClient.FILE_OP_RENAME, srcPath, dstPath)
+                if (renameRes.isSuccess) {
+                    onProgress?.invoke(1L, 1L)
+                    return@runCatching
+                }
+                val err = renameRes.exceptionOrNull()
+                if (err is CancellationException) throw err
+            }
+
+            val st = if (useDaemon) rootDaemonClient.stat(srcPath).getOrNull() else null
+            val isDirOrLink = if (st != null) {
+                if (!st.exists) throw IllegalArgumentException("Source not found: $srcPath")
+                st.isDir || st.isSymlink
+            } else {
+                val probe = runRoot(
+                    "if [ -L ${shellQuote(srcPath)} ] || [ -d ${shellQuote(srcPath)} ]; then echo DIRLINK; elif [ -e ${shellQuote(srcPath)} ]; then echo FILE; else echo MISSING; fi",
+                    timeoutSec = 10L,
+                ).stdout.trim()
+                if (probe == "MISSING") throw IllegalArgumentException("Source not found: $srcPath")
+                probe == "DIRLINK"
+            }
+
+            if (!isDirOrLink && useDaemon) {
+                val copyRes = rootDaemonClient.copyFile(
+                    srcPath = srcPath,
+                    dstPath = dstPath,
+                    srcOffset = 0L,
+                    length = -1L,
+                    chmodMode = (st?.mode ?: 0) and 0x0FFF,
+                    chownUid = st?.uid ?: -1,
+                    chownGid = st?.gid ?: -1,
+                    onProgress = onProgress,
+                )
+                if (copyRes.isSuccess) {
+                    if (isMove) {
+                        deleteRootPath(srcPath).getOrThrow()
+                    }
+                    return@runCatching
+                }
+                val err = copyRes.exceptionOrNull()
+                if (err is CancellationException) throw err
+                if (err is RootDaemonException && !isDaemonUnsupportedOpcode(err)) throw err
+            }
+
+            val qSrc = shellQuote(srcPath)
+            val qDst = shellQuote(dstPath)
+            val cpRes = runRoot(
+                "cp -a -- $qSrc $qDst 2>&1 || cp -r -- $qSrc $qDst 2>&1",
+                timeoutSec = 600L,
+            )
+            if (!cpRes.isSuccess) {
+                throw IllegalStateException(cpRes.combinedOutput.ifBlank { "Copy failed" })
+            }
+            if (isMove) {
+                deleteRootPath(srcPath).getOrThrow()
+            }
+            onProgress?.invoke(1L, 1L)
+        }
+    }
+
+    suspend fun chmodRootPath(
+        path: String,
+        modeInt: Int,
+        recursive: Boolean = false,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!_capabilities.value.hasRoot) {
+                throw SecurityException("Root access required")
+            }
+            val cleanMode = modeInt and 0x0FFF
+            if (ensureRootDaemon()) {
+                val rpc = if (recursive) {
+                    rootDaemonClient.chmodRecursive(path, cleanMode)
+                } else {
+                    rootDaemonClient.fileOp(RootDaemonClient.FILE_OP_CHMOD, path, "", cleanMode)
+                }
+                if (rpc.isSuccess) return@runCatching
+                val err = rpc.exceptionOrNull()
+                if (err is CancellationException) throw err
+                if (err is RootDaemonException && !isDaemonUnsupportedOpcode(err)) throw err
+            }
+            val octal = String.format(Locale.ROOT, "%04o", cleanMode)
+            val recFlag = if (recursive) "-R " else ""
+            val res = runRoot(
+                "chmod $recFlag$octal -- ${shellQuote(path)}",
+                timeoutSec = if (recursive) 120L else 15L,
+            )
+            if (!res.isSuccess) {
+                throw IllegalStateException(res.combinedOutput.ifBlank { "chmod failed" })
+            }
+        }
+    }
+
+    suspend fun chownRootPath(
+        path: String,
+        uid: Int,
+        gid: Int,
+        recursive: Boolean = false,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!_capabilities.value.hasRoot) {
+                throw SecurityException("Root access required")
+            }
+            if (uid < 0 && gid < 0) return@runCatching
+            if (ensureRootDaemon()) {
+                val rpc = rootDaemonClient.chown(path, uid, gid, recursive)
+                if (rpc.isSuccess) return@runCatching
+                val err = rpc.exceptionOrNull()
+                if (err is CancellationException) throw err
+                if (err is RootDaemonException && !isDaemonUnsupportedOpcode(err)) throw err
+            }
+            val spec = when {
+                uid >= 0 && gid >= 0 -> "$uid:$gid"
+                uid >= 0 -> "$uid"
+                else -> ":$gid"
+            }
+            val recFlag = if (recursive) "-R " else ""
+            val res = runRoot(
+                "chown $recFlag$spec -- ${shellQuote(path)}",
+                timeoutSec = if (recursive) 120L else 15L,
+            )
+            if (!res.isSuccess) {
+                throw IllegalStateException(res.combinedOutput.ifBlank { "chown failed" })
+            }
+        }
+    }
+
+    suspend fun setRootSelinuxContext(path: String, selinuxCtx: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (!_capabilities.value.hasRoot) {
+                    throw SecurityException("Root access required")
+                }
+                val cleanCtx = selinuxCtx.trim()
+                require(cleanCtx.isNotEmpty()) { "SELinux context cannot be empty" }
+                if (ensureRootDaemon()) {
+                    val rpc = rootDaemonClient.setSelinuxContext(path, cleanCtx)
+                    if (rpc.isSuccess) return@runCatching
+                    val err = rpc.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    if (err is RootDaemonException && !isDaemonUnsupportedOpcode(err)) throw err
+                }
+                val res = runRoot(
+                    "chcon ${shellQuote(cleanCtx)} -- ${shellQuote(path)}",
+                    timeoutSec = 15L,
+                )
+                if (!res.isSuccess) {
+                    throw IllegalStateException(res.combinedOutput.ifBlank { "chcon failed" })
+                }
+            }
+        }
+
+    suspend fun getRootSelinuxContext(path: String): String = withContext(Dispatchers.IO) {
+        if (!_capabilities.value.hasRoot) return@withContext ""
+        val qPath = shellQuote(path)
+        val res = runRoot(
+            "out=$(ls -Zd -- $qPath 2>/dev/null || true); " +
+                "if [ -n \"${'$'}out\" ]; then printf 'LS|%s\\n' \"${'$'}out\"; " +
+                "else gf=$(getfattr -n security.selinux --only-values $qPath 2>/dev/null | tr -d '\\0' || true); " +
+                "printf 'GF|%s\\n' \"${'$'}gf\"; fi",
+            timeoutSec = 10L,
+        )
+        for (line in res.stdout.lineSequence()) {
+            if (line.startsWith("LS|")) {
+                val ctx = line.removePrefix("LS|").trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+                if (ctx.isNotEmpty() && ctx != "?") return@withContext ctx
+            } else if (line.startsWith("GF|")) {
+                val ctx = line.removePrefix("GF|").trim()
+                if (ctx.isNotEmpty()) return@withContext ctx
+            }
+        }
+        ""
+    }
+
+    suspend fun createRootSymlink(target: String, linkPath: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (!_capabilities.value.hasRoot) {
+                    throw SecurityException("Root access required")
+                }
+                require(target.isNotBlank() && linkPath.isNotBlank()) { "Target and link path are required" }
+                if (ensureRootDaemon()) {
+                    val rpc = rootDaemonClient.createSymlink(target, linkPath)
+                    if (rpc.isSuccess) return@runCatching
+                    val err = rpc.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    if (err is RootDaemonException && !isDaemonUnsupportedOpcode(err)) throw err
+                }
+                val res = runRoot(
+                    "ln -s -- ${shellQuote(target)} ${shellQuote(linkPath)}",
+                    timeoutSec = 15L,
+                )
+                if (!res.isSuccess) {
+                    throw IllegalStateException(res.combinedOutput.ifBlank { "ln -s failed" })
+                }
+            }
+        }
+
+    suspend fun searchRootDirectory(
+        basePath: String,
+        query: String,
+        maxResults: Int = 200,
+    ): Result<List<FileItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val caps = _capabilities.value
+            if (!caps.hasRoot) {
+                throw SecurityException("Root access required to search $basePath")
+            }
+            val cleanQuery = query.trim()
+            if (cleanQuery.isEmpty()) return@runCatching emptyList()
+            val cleanBase = if (basePath == "/") "/" else basePath.trimEnd('/')
+            val escapedQuery = buildString(cleanQuery.length + 8) {
+                for (ch in cleanQuery) {
+                    if (ch == '*' || ch == '?' || ch == '[' || ch == ']' || ch == '\\') {
+                        append('\\')
+                    }
+                    append(ch)
+                }
+            }
+            val limit = maxResults.coerceIn(1, 2000)
+            val qBase = shellQuote(cleanBase)
+            val qPattern = shellQuote("*$escapedQuery*")
+            val script = """
+                find $qBase -maxdepth 6 -iname $qPattern 2>/dev/null | head -n $limit | while IFS= read -r p; do
+                  [ -n "${'$'}p" ] || continue
+                  [ "${'$'}p" = $qBase ] && continue
+                  st=$(stat -c '%F|%s|%Y|%A|%u|%g' "${'$'}p" 2>/dev/null || continue)
+                  isdir="0"
+                  sym=""
+                  if [ -L "${'$'}p" ]; then
+                    [ -d "${'$'}p" ] && isdir="1"
+                    sym=$(readlink "${'$'}p" 2>/dev/null || true)
+                  elif [ -d "${'$'}p" ]; then
+                    isdir="1"
+                  fi
+                  printf 'R|%s|%s|%s\n' "${'$'}isdir" "${'$'}st" "${'$'}p"
+                  if [ -n "${'$'}sym" ]; then
+                    printf 'S|%s\n' "${'$'}sym"
+                  fi
+                done
+                true
+            """.trimIndent()
+            val res = runRoot(script, timeoutSec = 30L)
+            val items = ArrayList<FileItem>()
+            val mimeMap = MimeTypeMap.getSingleton()
+            for (line in res.stdout.lineSequence()) {
+                if (line.startsWith("S|") && items.isNotEmpty()) {
+                    val lastIdx = items.lastIndex
+                    items[lastIdx] = items[lastIdx].copy(symlinkTarget = line.substring(2))
+                    continue
+                }
+                if (!line.startsWith("R|")) continue
+                val parts = line.split('|', limit = 9)
+                if (parts.size < 9) continue
+                val isDirFlag = parts[1] == "1"
+                val typeStr = parts[2]
+                val size = parts[3].toLongOrNull() ?: 0L
+                val mtimeSec = parts[4].toLongOrNull() ?: 0L
+                val perms = parts[5]
+                val uidVal = parts[6].toIntOrNull() ?: -1
+                val gidVal = parts[7].toIntOrNull() ?: -1
+                val fullPath = parts[8].trimEnd('/').ifEmpty { "/" }
+                val name = fullPath.substringAfterLast('/')
+                if (name.isEmpty()) continue
+                val isLink = typeStr.contains("link", ignoreCase = true) || perms.startsWith("l")
+                val isDir = isDirFlag || typeStr.equals("directory", ignoreCase = true) || perms.startsWith("d")
+                val ext = if (isDir) "" else name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                val mime = if (isDir) {
+                    "vnd.android.document/directory"
+                } else {
+                    mimeMap.getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                }
+                items.add(
+                    FileItem(
+                        path = fullPath,
+                        name = name,
+                        isDirectory = isDir,
+                        sizeBytes = if (isDir) 0L else size,
+                        lastModifiedMillis = mtimeSec * 1000L,
+                        extension = ext,
+                        mimeType = mime,
+                        isHidden = name.startsWith("."),
+                        isSymlink = isLink,
+                        childCount = -1,
+                        permissions = perms,
+                        canRead = true,
+                        canWrite = caps.hasRoot,
+                        uid = uidVal,
+                        gid = gidVal,
+                    ),
+                )
+            }
+            items
+        }
+    }
+
+    suspend fun computeRootDirectorySize(path: String): Pair<Long, Int> = withContext(Dispatchers.IO) {
+        if (!_capabilities.value.hasRoot) return@withContext (0L to 0)
+        val qPath = shellQuote(path)
+        val script = """
+            sz=$(du -sb -- $qPath 2>/dev/null | awk 'NR==1{print ${'$'}1}')
+            if [ -z "${'$'}sz" ]; then
+              sz_kb=$(du -sk -- $qPath 2>/dev/null | awk 'NR==1{print ${'$'}1}')
+              sz=$(( ${'$'}{sz_kb:-0} * 1024 ))
+            fi
+            cnt=$(find $qPath -mindepth 1 2>/dev/null | wc -l | tr -d ' \t\r\n')
+            printf '%s|%s\n' "${'$'}{sz:-0}" "${'$'}{cnt:-0}"
+        """.trimIndent()
+        val res = runRoot(script, timeoutSec = 30L)
+        val line = res.stdout.trim().lineSequence().lastOrNull().orEmpty()
+        val parts = line.split('|')
+        val bytes = parts.getOrNull(0)?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        val count = parts.getOrNull(1)?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        bytes to count
+    }
+
+    suspend fun listKernelMounts(): Result<List<KernelMountEntry>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val caps = _capabilities.value
+            if (caps.hasRoot && ensureRootDaemon()) {
+                val rpc = rootDaemonClient.listMounts()
+                val daemonList = rpc.getOrNull()
+                if (daemonList != null) {
+                    return@runCatching daemonList
+                }
+                val err = rpc.exceptionOrNull()
+                if (err is CancellationException) throw err
+            }
+
+            val text = if (caps.hasRoot) {
+                runRoot("cat /proc/mounts 2>/dev/null || true", timeoutSec = 5L).stdout
+            } else {
+                runCatching { File("/proc/mounts").readText() }.getOrDefault("")
+            }
+            val loopBackingByDev = HashMap<String, String>()
+            if (caps.hasRoot) {
+                val byBacking = scanAttachedLoopBackingsRoot()
+                for ((backing, dev) in byBacking) {
+                    for (variant in normalizeLoopDevVariants(dev)) {
+                        loopBackingByDev.putIfAbsent(variant, backing)
+                    }
+                }
+            }
+            val entries = ArrayList<KernelMountEntry>(64)
+            for (line in text.lineSequence()) {
+                val cols = line.split(' ')
+                if (cols.size < 4) continue
+                val src = cols[0].replace("\\040", " ")
+                val mnt = cols[1].replace("\\040", " ")
+                val fs = cols[2]
+                val opts = cols[3]
+                val ro = opts.split(',').any { it == "ro" }
+                val backing = loopBackingByDev[src].orEmpty()
+                if (src.isNotBlank() && mnt.isNotBlank()) {
+                    entries.add(
+                        KernelMountEntry(
+                            source = src,
+                            mountPoint = mnt,
+                            fsType = fs,
+                            options = opts,
+                            readOnly = ro,
+                            loopBackingFile = backing,
+                        ),
+                    )
+                }
+            }
+            entries
+        }
+    }
+
+    suspend fun remountPath(mountPoint: String, readOnly: Boolean): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                if (!_capabilities.value.hasRoot) {
+                    throw SecurityException("Root access required to remount $mountPoint")
+                }
+                val cleanMnt = mountPoint.trim()
+                require(cleanMnt.isNotEmpty()) { "Mount point cannot be empty" }
+                val mode = if (readOnly) "ro" else "rw"
+                val qMnt = shellQuote(cleanMnt)
+                val res = runRoot(
+                    "mount -o remount,$mode $qMnt 2>&1 || mount -o remount,$mode -- $qMnt 2>&1",
+                    timeoutSec = 15L,
+                )
+                if (!res.isSuccess) {
+                    throw IllegalStateException(res.combinedOutput.ifBlank { "Remount ($mode) failed for $cleanMnt" })
+                }
+                _activeMounts.value = _activeMounts.value.map { entry ->
+                    if (entry.mountPoint == cleanMnt) entry.copy(readOnly = readOnly) else entry
+                }
+            }
+        }
+
+    suspend fun rediscoverActiveMounts() = withContext(Dispatchers.IO) {
+        if (!_capabilities.value.hasRoot) return@withContext
+        val mounts = listKernelMounts().getOrNull() ?: return@withContext
+        val prefix = "$MOUNT_BASE_DIR/"
+        val liveByPoint = LinkedHashMap<String, KernelMountEntry>()
+        for (m in mounts) {
+            if (m.mountPoint.startsWith(prefix)) {
+                liveByPoint[m.mountPoint] = m
+            }
+        }
+        val existing = _activeMounts.value
+        val existingPoints = existing.mapTo(HashSet()) { it.mountPoint }
+        val discovered = ArrayList<ActiveImageMount>()
+        val cacheRoot = context.cacheDir.absolutePath
+
+        for ((mntPoint, m) in liveByPoint) {
+            if (mntPoint in existingPoints) continue
+            val dirName = mntPoint.removePrefix(prefix).substringBefore('/')
+            val isLoop = m.source.startsWith("/dev/block/loop") || m.source.startsWith("/dev/loop")
+            val dmName = if (m.source.startsWith("/dev/block/mapper/")) {
+                m.source.substringAfterLast('/')
+            } else {
+                null
+            }
+            val backing = m.loopBackingFile
+            val sourcePath = backing.ifBlank { m.source }
+            val displayName = if (backing.isNotBlank()) {
+                File(backing).name.ifBlank { dirName }
+            } else {
+                dirName
+            }
+            val tempFile = backing.takeIf { it.isNotBlank() && it.startsWith(cacheRoot) }
+            val backend = when {
+                dirName.startsWith("dsu_") -> "Root-DSU"
+                dmName != null -> "Root-DM"
+                else -> "Root"
+            }
+            discovered.add(
+                ActiveImageMount(
+                    id = "redisc_${sanitizeMountName(dirName)}",
+                    sourcePath = sourcePath,
+                    displayName = displayName,
+                    mountPoint = mntPoint,
+                    loopDev = if (isLoop) m.source else "",
+                    dmName = dmName,
+                    fsType = m.fsType.ifBlank { "auto" },
+                    readOnly = m.readOnly,
+                    backend = backend,
+                    tempExtractedFile = tempFile,
+                ),
+            )
+        }
+        if (discovered.isNotEmpty()) {
+            _activeMounts.value = existing + discovered
+        }
+    }
 
     // =========================================================================
     // 2. Partition Listing & Dumper
@@ -1364,8 +2121,15 @@ class PrivilegedBackend(private val context: Context) {
             val caps = _capabilities.value
             val directlyReadable = file.exists() && file.isFile && file.canRead()
             if (!file.exists() || !file.isFile) {
-                val rootExists = caps.hasRoot && ensureRootDaemon() &&
-                    rootDaemonClient.stat(filePath).getOrNull()?.let { it.exists && !it.isDir } == true
+                val rootExists = if (caps.hasRoot) {
+                    if (ensureRootDaemon()) {
+                        rootDaemonClient.stat(filePath).getOrNull()?.let { it.exists && !it.isDir } == true
+                    } else {
+                        runRoot("test -f ${shellQuote(filePath)}", timeoutSec = 5L).isSuccess
+                    }
+                } else {
+                    false
+                }
                 if (!rootExists) {
                     throw IllegalArgumentException("Image file not found: $filePath")
                 }
@@ -1995,7 +2759,7 @@ class PrivilegedBackend(private val context: Context) {
               printf '__AVIUM_MOUNT_ERR__:Failed to create mount point %s\n' "${'$'}MNT"
               exit 1
             fi
-            chmod 0755 $qBase 2>/dev/null || true
+            chmod 0755 $qBase "${'$'}MNT" 2>/dev/null || true
             if [ "$isIsoFlag" = "1" ]; then
               if ! grep -Eq '(^|[[:space:]])(iso9660|udf)$' /proc/filesystems 2>/dev/null; then
                 printf '__AVIUM_MOUNT_ERR__:Kernel does not support iso9660/udf mount; use '\''Open as Archive'\'' to browse ISO directly\n'
@@ -2127,8 +2891,25 @@ class PrivilegedBackend(private val context: Context) {
                 }
             }.getOrNull()
         }
-        if (_capabilities.value.hasRoot && ensureRootDaemon()) {
-            return rootDaemonClient.readFile(filePath, 0L, maxBytes).getOrNull()?.data
+        if (_capabilities.value.hasRoot) {
+            if (ensureRootDaemon()) {
+                val daemonData = rootDaemonClient.readFile(filePath, 0L, maxBytes).getOrNull()?.data
+                if (daemonData != null) return daemonData
+            }
+            val hex = runRoot(
+                "dd if=${shellQuote(filePath)} bs=${maxBytes.coerceAtMost(65_536)} count=1 status=none 2>/dev/null | od -An -tx1 -v | tr -d ' \\t\\r\\n'",
+                timeoutSec = 10L,
+            ).stdout.trim()
+            if (hex.length >= 2) {
+                val byteLen = minOf(hex.length / 2, maxBytes)
+                val out = ByteArray(byteLen)
+                for (i in 0 until byteLen) {
+                    val hi = Character.digit(hex[i * 2], 16)
+                    val lo = Character.digit(hex[i * 2 + 1], 16)
+                    out[i] = if (hi >= 0 && lo >= 0) ((hi shl 4) or lo).toByte() else 0
+                }
+                return out
+            }
         }
         return null
     }
@@ -2796,7 +3577,7 @@ class PrivilegedBackend(private val context: Context) {
                                 syncDsuActiveMountIfMissing(
                                     id = "dsu_${sanitizeMountName(slotName)}_${sanitizeMountName(partName)}",
                                     sourcePath = "dsu://$slotName/$partName",
-                                    displayName = "DSU $slotName 路 $partName",
+                                    displayName = "DSU $slotName · $partName",
                                     mountPoint = partMnt,
                                     loopDev = p.blockDevice.orEmpty(),
                                     fsType = p.fsType.orEmpty().ifBlank { "auto" },
@@ -2824,7 +3605,7 @@ class PrivilegedBackend(private val context: Context) {
                             syncDsuActiveMountIfMissing(
                                 id = "dsu_userdata_${sanitizeMountName(slotName)}",
                                 sourcePath = "dsu://$slotName/userdata_gsi",
-                                displayName = "DSU $slotName 路 userdata",
+                                displayName = "DSU $slotName · userdata",
                                 mountPoint = extPath,
                                 loopDev = "",
                                 fsType = "fbe",
@@ -2944,7 +3725,7 @@ class PrivilegedBackend(private val context: Context) {
                                     syncDsuActiveMountIfMissing(
                                         id = "dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partName)}",
                                         sourcePath = devPath,
-                                        displayName = "DSU $slot 路 $partName",
+                                        displayName = "DSU $slot · $partName",
                                         mountPoint = mnt,
                                         loopDev = if (devPath.contains("loop")) devPath else "",
                                         fsType = resolvedFs,
@@ -3018,7 +3799,7 @@ class PrivilegedBackend(private val context: Context) {
                                     syncDsuActiveMountIfMissing(
                                         id = "dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partName)}",
                                         sourcePath = backingPath.ifBlank { effectiveLoop.orEmpty() },
-                                        displayName = "DSU $slot 路 $partName",
+                                        displayName = "DSU $slot · $partName",
                                         mountPoint = mnt,
                                         loopDev = effectiveLoop?.takeIf { it.contains("loop") }.orEmpty(),
                                         fsType = resolvedFs,
@@ -3176,7 +3957,7 @@ class PrivilegedBackend(private val context: Context) {
                         syncDsuActiveMountIfMissing(
                             id = "dsu_${sanitizeMountName(defaultSlot)}_${sanitizeMountName(name)}",
                             sourcePath = blockDev,
-                            displayName = "DSU $defaultSlot 路 $name",
+                            displayName = "DSU $defaultSlot · $name",
                             mountPoint = mnt,
                             loopDev = if (blockDev.contains("loop")) blockDev else "",
                             fsType = resolvedFs,
@@ -3255,7 +4036,7 @@ class PrivilegedBackend(private val context: Context) {
                         syncDsuActiveMountIfMissing(
                             id = "dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partName)}",
                             sourcePath = backingPath,
-                            displayName = "DSU $slot 路 $partName",
+                            displayName = "DSU $slot · $partName",
                             mountPoint = mnt,
                             loopDev = effectiveLoop?.takeIf { it.contains("loop") }.orEmpty(),
                             fsType = resolvedFs,
@@ -3565,7 +4346,7 @@ class PrivilegedBackend(private val context: Context) {
                                 ActiveImageMount(
                                     id = "dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partitionName)}",
                                     sourcePath = "dsu://$slot/$partitionName",
-                                    displayName = "DSU $slot 路 $partitionName",
+                                    displayName = "DSU $slot · $partitionName",
                                     mountPoint = mntPath,
                                     loopDev = "",
                                     dmName = null,
@@ -3618,7 +4399,7 @@ class PrivilegedBackend(private val context: Context) {
                     ActiveImageMount(
                         id = "dsu_${sanitizeMountName(slot)}_${sanitizeMountName(partitionName)}",
                         sourcePath = rootDsuBackingMap[key] ?: dev,
-                        displayName = "DSU $slot 路 $partitionName",
+                        displayName = "DSU $slot · $partitionName",
                         mountPoint = mnt,
                         loopDev = if (dev.contains("loop")) dev else "",
                         dmName = null,
@@ -3690,7 +4471,7 @@ class PrivilegedBackend(private val context: Context) {
                         ActiveImageMount(
                             id = "dsu_userdata_${sanitizeMountName(slot)}",
                             sourcePath = "dsu://$slot/userdata_gsi",
-                            displayName = "DSU $slot 路 userdata",
+                            displayName = "DSU $slot · userdata",
                             mountPoint = path,
                             loopDev = "",
                             dmName = null,
@@ -3733,7 +4514,7 @@ class PrivilegedBackend(private val context: Context) {
                                     ActiveImageMount(
                                         id = "dsu_userdata_${sanitizeMountName(slot)}",
                                         sourcePath = rootDsuBackingMap[key] ?: dev,
-                                        displayName = "DSU $slot 路 userdata",
+                                        displayName = "DSU $slot · userdata",
                                         mountPoint = mnt,
                                         loopDev = if (dev.contains("loop")) dev else "",
                                         dmName = null,
@@ -3756,7 +4537,7 @@ class PrivilegedBackend(private val context: Context) {
                 )
             }
             throw IllegalStateException(
-                "Cannot bind AviumMountManager ($MM_PACKAGE) 鈥?standalone APK lacks platform signature; open AviumMountManager or use system-signed AviumFiles to decrypt & mount encrypted DSU userdata",
+                "Cannot bind AviumMountManager ($MM_PACKAGE) — standalone APK lacks platform signature; open AviumMountManager or use system-signed AviumFiles to decrypt & mount encrypted DSU userdata",
             )
         }
     }
@@ -3838,6 +4619,7 @@ class PrivilegedBackend(private val context: Context) {
                     val type = (reflectField(vol, "type") as? Int) ?: -1
                     val pathFile = reflectCall(vol, "getPath") as? File
                     val internalFile = reflectCall(vol, "getInternalPath") as? File
+                    val resolvedVolDev = resolveVolumeBlockDev(volId)
                     ExternalVolumeEntry(
                         id = volId,
                         diskId = diskId,
@@ -3851,6 +4633,7 @@ class PrivilegedBackend(private val context: Context) {
                         internalPath = internalFile?.absolutePath.orEmpty(),
                         isMounted = state == VOL_STATE_MOUNTED || state == VOL_STATE_MOUNTED_READ_ONLY,
                         isPublic = type == VOL_TYPE_PUBLIC,
+                        blockDevPath = resolvedVolDev,
                     )
                 }
                 val sysPath = (reflectField(disk, "sysPath") as? String).orEmpty()
@@ -3867,6 +4650,7 @@ class PrivilegedBackend(private val context: Context) {
                     isUsb = (reflectCall(disk, "isUsb") as? Boolean) == true,
                     isAdoptable = (reflectCall(disk, "isAdoptable") as? Boolean) == true,
                     volumes = childVols,
+                    isPublicApiFallback = false,
                 )
             }
         }
@@ -3893,6 +4677,7 @@ class PrivilegedBackend(private val context: Context) {
                 internalPath = dir.absolutePath,
                 isMounted = true,
                 isPublic = true,
+                blockDevPath = "",
             )
             ExternalDiskInfo(
                 id = volEntry.diskId,
@@ -3904,6 +4689,7 @@ class PrivilegedBackend(private val context: Context) {
                 isUsb = false,
                 isAdoptable = false,
                 volumes = listOf(volEntry),
+                isPublicApiFallback = true,
             )
         }
     }
@@ -4010,11 +4796,148 @@ class PrivilegedBackend(private val context: Context) {
         }
     }
 
+    private suspend fun resolveBlockMajorMinor(devPath: String): Pair<Int, Int>? {
+        val qDev = shellQuote(devPath)
+        val out = runRoot(
+            "stat -L -c '%t %T' $qDev 2>/dev/null || true",
+            timeoutSec = 5L,
+        ).stdout.trim()
+        val parts = out.split(Regex("\\s+"))
+        if (parts.size >= 2) {
+            val maj = parts[0].toIntOrNull(16)
+            val min = parts[1].toIntOrNull(16)
+            if (maj != null && min != null) return maj to min
+        }
+        return null
+    }
+
+    private suspend fun findMountPointForTarget(targetPath: String, isBlockDev: Boolean): String? {
+        val mounts = listKernelMounts().getOrDefault(emptyList())
+        if (mounts.isEmpty()) return null
+
+        if (isBlockDev) {
+            val qTarget = shellQuote(targetPath)
+            val probe = runRoot(
+                "rp=$(readlink -f $qTarget 2>/dev/null || echo $qTarget); " +
+                    "mm=$(stat -L -c '%t %T' $qTarget 2>/dev/null || stat -L -c '%t %T' \"${'$'}rp\" 2>/dev/null || true); " +
+                    "printf '%s|%s\\n' \"${'$'}rp\" \"${'$'}mm\"",
+                timeoutSec = 8L,
+            ).stdout.trim().lineSequence().lastOrNull().orEmpty()
+            val probeParts = probe.split('|', limit = 2)
+            val realPath = probeParts.getOrNull(0)?.trim().orEmpty().ifBlank { targetPath }
+            val mmParts = probeParts.getOrNull(1)?.trim().orEmpty().split(Regex("\\s+"))
+            val major = mmParts.getOrNull(0)?.toIntOrNull(16)
+            val minor = mmParts.getOrNull(1)?.toIntOrNull(16)
+
+            val exactCandidates = HashSet<String>(6).apply {
+                add(targetPath)
+                add(realPath)
+                if (major != null && minor != null) {
+                    add("/dev/block/vold/public:$major,$minor")
+                    add("/dev/block/vold/private:$major,$minor")
+                }
+            }
+            for (m in mounts) {
+                if (m.source in exactCandidates) {
+                    return m.mountPoint
+                }
+                if (major != null && minor != null &&
+                    m.source.startsWith("/dev/block/vold/") &&
+                    m.source.endsWith(":$major,$minor")
+                ) {
+                    return m.mountPoint
+                }
+            }
+            return null
+        }
+
+        // Regular .img file: resolve lower storage path and match against mounted loop backing files
+        val lowerPath = resolveLowerStoragePath(targetPath)
+        val pathCandidates = HashSet<String>(4).apply {
+            add(targetPath)
+            add(lowerPath)
+            runCatching { File(targetPath).canonicalPath }.getOrNull()?.let { add(it) }
+            runCatching { File(lowerPath).canonicalPath }.getOrNull()?.let { add(it) }
+        }
+        for (m in mounts) {
+            if (m.loopBackingFile.isNotBlank() && m.loopBackingFile in pathCandidates) {
+                return m.mountPoint
+            }
+        }
+        // Double-check /sys/block/loop*/loop/backing_file directly
+        val attachedLoops = scanAttachedLoopBackingsRoot()
+        val matchingLoopDevs = HashSet<String>()
+        for ((backing, loopDev) in attachedLoops) {
+            if (backing in pathCandidates) {
+                matchingLoopDevs.addAll(normalizeLoopDevVariants(loopDev))
+            }
+        }
+        if (matchingLoopDevs.isNotEmpty()) {
+            for (m in mounts) {
+                if (m.source in matchingLoopDevs) {
+                    return m.mountPoint
+                }
+            }
+        }
+        return null
+    }
+
+    private suspend fun unmountAllPartitionsOnDisk(diskBlockDev: String) {
+        val base = diskBlockDev.substringAfterLast('/')
+        val mounts = listKernelMounts().getOrDefault(emptyList())
+        if (mounts.isEmpty()) return
+
+        // Gather exact (major, minor) pairs for this disk and all of its child partitions from sysfs
+        val devPairsOut = runRoot(
+            "for f in /sys/class/block/$base/dev /sys/class/block/$base/${base}*/dev; do " +
+                "[ -r \"${'$'}f\" ] && cat \"${'$'}f\" 2>/dev/null; done; true",
+            timeoutSec = 8L,
+        ).stdout
+        val exactMajMin = HashSet<String>()
+        for (line in devPairsOut.lineSequence()) {
+            val clean = line.trim().replace(':', ',')
+            if (clean.contains(',')) exactMajMin.add(clean)
+        }
+        val diskMajMin = resolveBlockMajorMinor(diskBlockDev)
+        val diskMajorPrefix = diskMajMin?.first?.let { "$it," }
+
+        val mountPointsToUnmount = LinkedHashSet<String>()
+        for (m in mounts) {
+            val src = m.source
+            val matchesBlockPrefix = src == diskBlockDev ||
+                (src.startsWith("/dev/block/$base") && src.length > "/dev/block/$base".length &&
+                    (src["/dev/block/$base".length].isDigit() || src["/dev/block/$base".length] == 'p'))
+            val matchesVold = if (src.startsWith("/dev/block/vold/")) {
+                val afterColon = src.substringAfter(':', "")
+                if (exactMajMin.isNotEmpty()) {
+                    afterColon in exactMajMin
+                } else {
+                    diskMajorPrefix != null && afterColon.startsWith(diskMajorPrefix)
+                }
+            } else {
+                false
+            }
+            if ((matchesBlockPrefix || matchesVold) && !isProtectedSystemMount(m.mountPoint)) {
+                mountPointsToUnmount.add(m.mountPoint)
+            }
+        }
+
+        if (mountPointsToUnmount.isEmpty()) return
+        // Unmount deepest mount points first
+        val sorted = mountPointsToUnmount.sortedByDescending { it.length }
+        val cmd = sorted.joinToString("; ") { mp ->
+            val qm = shellQuote(mp)
+            "(umount $qm 2>/dev/null || umount -f $qm 2>/dev/null || umount -l $qm 2>/dev/null || true)"
+        }
+        runRoot("$cmd; true", timeoutSec = 20L)
+    }
+
     suspend fun deleteExternalPartition(blockDev: String, partNum: Int): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
                 if (partNum <= 0) throw IllegalArgumentException("Invalid partition number: $partNum")
                 val safeDev = verifyRemovableExternalDisk(blockDev)
+                unmountAllPartitionsOnDisk(safeDev)
                 val qDev = shellQuote(safeDev)
                 val res = runRoot(
                     "sgdisk -d $partNum $qDev 2>&1 && (blockdev --rereadpt $qDev 2>/dev/null || true)",
@@ -4028,14 +4951,123 @@ class PrivilegedBackend(private val context: Context) {
     suspend fun zapAndInitGpt(blockDev: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val safeDev = verifyRemovableExternalDisk(blockDev)
+            unmountAllPartitionsOnDisk(safeDev)
             val qDev = shellQuote(safeDev)
             val res = runRoot(
-                "for m in $(grep -F ${shellQuote(safeDev)} /proc/mounts | cut -d' ' -f2); do umount \"${'$'}m\" 2>/dev/null || true; done; " +
-                    "sgdisk --zap-all $qDev 2>&1 && sgdisk -o $qDev 2>&1 && (blockdev --rereadpt $qDev 2>/dev/null || true)",
+                "sgdisk --zap-all $qDev 2>&1 && sgdisk -o $qDev 2>&1 && (blockdev --rereadpt $qDev 2>/dev/null || true)",
                 timeoutSec = 30L,
             )
             if (!res.isSuccess) throw IllegalStateException(res.combinedOutput.ifBlank { "GPT init failed" })
             res.combinedOutput
+        }
+    }
+
+    suspend fun formatPartitionWithRoot(
+        blockDev: String,
+        fsType: String,
+        label: String,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!_capabilities.value.hasRoot) {
+                throw SecurityException("Root access required to format partitions")
+            }
+            val cleanDev = blockDev.trim()
+            val partMatch = Regex("^/dev/block/(sd[a-z]+)([0-9]*)$").matchEntire(cleanDev)
+                ?: Regex("^/dev/block/(mmcblk[0-9]+)(?:p([0-9]+))?$").matchEntire(cleanDev)
+                ?: throw SecurityException("Refusing to format non-removable or unrecognized device: $cleanDev")
+            val parentDisk = "/dev/block/${partMatch.groupValues[1]}"
+            verifyRemovableExternalDisk(parentDisk)
+
+            // Unmount target partition if currently mounted (including vold mounts)
+            findMountPointForTarget(cleanDev, isBlockDev = true)?.let { mnt ->
+                if (isProtectedSystemMount(mnt)) {
+                    throw SecurityException("Refusing to format protected system mount: $mnt ($cleanDev)")
+                }
+                val qm = shellQuote(mnt)
+                runRoot("(umount $qm 2>/dev/null || umount -f $qm 2>/dev/null || umount -l $qm 2>/dev/null || true)", timeoutSec = 15L)
+            }
+
+            val fs = fsType.trim().lowercase(Locale.ROOT)
+            val cleanLabel = label.trim().replace(Regex("[\\r\\n\\t/\\\\:*?\"<>|]"), "")
+            val qDev = shellQuote(cleanDev)
+            val script = when (fs) {
+                "exfat" -> {
+                    val lbl = cleanLabel.take(15)
+                    val qLbl = shellQuote(lbl)
+                    if (lbl.isNotEmpty()) {
+                        """
+                            if command -v mkfs.exfat >/dev/null 2>&1; then
+                              mkfs.exfat -L $qLbl $qDev 2>&1 || mkfs.exfat -n $qLbl $qDev 2>&1
+                            else
+                              echo 'mkfs.exfat not found on this device' >&2
+                              exit 127
+                            fi
+                        """.trimIndent()
+                    } else {
+                        """
+                            if command -v mkfs.exfat >/dev/null 2>&1; then
+                              mkfs.exfat $qDev 2>&1
+                            else
+                              echo 'mkfs.exfat not found on this device' >&2
+                              exit 127
+                            fi
+                        """.trimIndent()
+                    }
+                }
+                "vfat", "fat32", "fat" -> {
+                    val lbl = cleanLabel.uppercase(Locale.ROOT).replace(Regex("[^A-Z0-9_ -]"), "").take(11)
+                    val qLbl = shellQuote(lbl)
+                    val vfatLblFlag = if (lbl.isNotEmpty()) "-n $qLbl " else ""
+                    val msdosLblFlag = if (lbl.isNotEmpty()) "-L $qLbl " else ""
+                    """
+                        if command -v mkfs.vfat >/dev/null 2>&1; then
+                          mkfs.vfat -F 32 $vfatLblFlag$qDev 2>&1
+                        elif command -v newfs_msdos >/dev/null 2>&1; then
+                          newfs_msdos -F 32 $msdosLblFlag$qDev 2>&1
+                        else
+                          echo 'mkfs.vfat / newfs_msdos not found on this device' >&2
+                          exit 127
+                        fi
+                    """.trimIndent()
+                }
+                "ext4" -> {
+                    val lbl = cleanLabel.take(16)
+                    val qLbl = shellQuote(lbl)
+                    val lblFlag = if (lbl.isNotEmpty()) "-L $qLbl " else ""
+                    """
+                        if command -v mke2fs >/dev/null 2>&1; then
+                          mke2fs -t ext4 -F $lblFlag$qDev 2>&1
+                        elif command -v mkfs.ext4 >/dev/null 2>&1; then
+                          mkfs.ext4 -F $lblFlag$qDev 2>&1
+                        else
+                          echo 'mke2fs / mkfs.ext4 not found on this device' >&2
+                          exit 127
+                        fi
+                    """.trimIndent()
+                }
+                "f2fs" -> {
+                    val lbl = cleanLabel.take(16)
+                    val qLbl = shellQuote(lbl)
+                    val lblFlag = if (lbl.isNotEmpty()) "-l $qLbl " else ""
+                    """
+                        if command -v mkfs.f2fs >/dev/null 2>&1; then
+                          mkfs.f2fs -f $lblFlag$qDev 2>&1
+                        elif command -v make_f2fs >/dev/null 2>&1; then
+                          make_f2fs -f $lblFlag$qDev 2>&1
+                        else
+                          echo 'mkfs.f2fs / make_f2fs not found on this device' >&2
+                          exit 127
+                        fi
+                    """.trimIndent()
+                }
+                else -> throw IllegalArgumentException("Unsupported filesystem for format: $fsType")
+            }
+
+            val res = runRoot(script, timeoutSec = 180L)
+            if (!res.isSuccess) {
+                throw IllegalStateException(res.combinedOutput.ifBlank { "Format ($fs) failed on $cleanDev" })
+            }
+            res.combinedOutput.ifBlank { "Formatted $cleanDev as $fs" }
         }
     }
 
@@ -4084,23 +5116,18 @@ class PrivilegedBackend(private val context: Context) {
             }
 
             var loopDev: String? = null
-            val workTarget = if (isBlockDev) {
-                val mountCheck = runRoot(
-                    "real=$(readlink -f ${shellQuote(cleanTarget)} 2>/dev/null || echo ${shellQuote(cleanTarget)}); " +
-                        "grep -E \"^(${'$'}real|${cleanTarget}) \" /proc/mounts 2>/dev/null || true",
-                    timeoutSec = 10L,
-                )
-                for (line in mountCheck.stdout.lineSequence()) {
-                    val mnt = line.split(' ').getOrNull(1).orEmpty()
-                    if (isProtectedSystemMount(mnt)) {
-                        throw SecurityException("Refusing fsck on active system mount: $mnt ($cleanTarget)")
-                    }
-                    if (mnt.isNotBlank() && mode != FsRepairMode.CHECK_ONLY) {
-                        throw IllegalStateException(
-                            "Target is currently mounted at $mnt 鈥?please unmount it first before repairing",
-                        )
-                    }
+            val liveMountPoint = findMountPointForTarget(cleanTarget, isBlockDev)
+            if (liveMountPoint != null) {
+                if (isProtectedSystemMount(liveMountPoint)) {
+                    throw SecurityException("Refusing fsck on active system mount: $liveMountPoint ($cleanTarget)")
                 }
+                if (mode != FsRepairMode.CHECK_ONLY) {
+                    throw IllegalStateException(
+                        "Target is currently mounted at $liveMountPoint — please unmount it first before repairing",
+                    )
+                }
+            }
+            val workTarget = if (isBlockDev) {
                 cleanTarget
             } else {
                 // Check raw .img directly (resolved to lower-FS path to bypass FUSE) without losetup
@@ -4283,6 +5310,39 @@ class PrivilegedBackend(private val context: Context) {
     // =========================================================================
     // Helpers
     // =========================================================================
+
+    private suspend fun resolveVolumeBlockDev(volId: String): String {
+        val rawMajMin = when {
+            volId.startsWith("public:") -> volId.removePrefix("public:")
+            volId.startsWith("private:") -> volId.removePrefix("private:")
+            else -> return ""
+        }
+        val parts = rawMajMin.split(',')
+        if (parts.size != 2 || parts[0].toIntOrNull() == null || parts[1].toIntOrNull() == null) {
+            return ""
+        }
+        val majMin = "${parts[0]}:${parts[1]}"
+        val sysNode = "/sys/dev/block/$majMin"
+        val directName = runCatching { File(sysNode).canonicalFile.name }.getOrNull()
+        if (!directName.isNullOrBlank() && directName != majMin) {
+            return "/dev/block/$directName"
+        }
+        if (_capabilities.value.hasRoot) {
+            if (ensureRootDaemon()) {
+                val rp = rootDaemonClient.stat(sysNode).getOrNull()?.realPath.orEmpty()
+                val base = rp.trimEnd('/').substringAfterLast('/')
+                if (base.isNotBlank() && base != majMin) {
+                    return "/dev/block/$base"
+                }
+            }
+            val resolved = runRoot("readlink -f ${shellQuote(sysNode)} 2>/dev/null || true", timeoutSec = 5L)
+                .stdout.trim().trimEnd('/').substringAfterLast('/')
+            if (resolved.isNotBlank() && resolved != majMin) {
+                return "/dev/block/$resolved"
+            }
+        }
+        return ""
+    }
 
     private fun resolveDiskBlockDev(sysPath: String, diskId: String): String? {
         if (sysPath.isNotBlank()) {

@@ -11,110 +11,172 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
+import kotlin.coroutines.coroutineContext
 
 object SafAccessHelper {
 
     const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
-    private const val PRIMARY_ROOT = "/storage/emulated/0"
-    private const val ROOT_DATA_MEDIA_PREFIX = "/data/media/0"
+    private const val FALLBACK_PRIMARY_ROOT = "/storage/emulated/0"
     private const val PRIMARY_DOC_PREFIX = "primary:"
+    private val EMULATED_STORAGE_REGEX = Regex("^/storage/emulated/(\\d+)(/.*)?$")
+    private val EXTERNAL_UUID_STORAGE_REGEX = Regex("^/storage/([A-Za-z0-9._-]+)(/.*)?$")
+    private val DATA_MEDIA_REGEX = Regex("^/data/media/(\\d+)(/.*)?$")
+    private val ANDROID_RESTRICTED_REGEX = Regex("^(/storage/emulated/\\d+|/storage/(?!emulated(?:/|$)|self(?:/|$))[A-Za-z0-9._-]+)/Android/(data|obb)(/.*)?$")
 
     private val DOCUMENTS_UI_PACKAGES = listOf(
         "com.android.documentsui",
         "com.google.android.documentsui",
     )
 
+    private fun primaryStorageRoot(): String {
+        val extRoot = runCatching {
+            @Suppress("DEPRECATION")
+            Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
+        }.getOrNull()
+        return if (!extRoot.isNullOrBlank()) extRoot else FALLBACK_PRIMARY_ROOT
+    }
+
     fun normalizePath(path: String): String {
         var clean = path.replace('\\', '/').trim()
         if (clean.length > 1) {
             clean = clean.trimEnd('/')
         }
-        if (clean == "/sdcard") {
-            return PRIMARY_ROOT
+        val primary = primaryStorageRoot()
+        if (clean == "/sdcard" || clean == "/storage/self/primary") {
+            return primary
         }
         if (clean.startsWith("/sdcard/")) {
-            return PRIMARY_ROOT + clean.removePrefix("/sdcard")
+            return primary + clean.removePrefix("/sdcard")
         }
-        val extRoot = runCatching {
-            @Suppress("DEPRECATION")
-            Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
-        }.getOrNull()
-        if (!extRoot.isNullOrBlank() && extRoot != PRIMARY_ROOT) {
-            if (clean == extRoot) return PRIMARY_ROOT
-            if (clean.startsWith("$extRoot/")) {
-                return PRIMARY_ROOT + clean.removePrefix(extRoot)
-            }
+        if (clean.startsWith("/storage/self/primary/")) {
+            return primary + clean.removePrefix("/storage/self/primary")
         }
         return clean
     }
 
     fun isRestrictedAndroidDataPath(path: String): Boolean {
         val norm = normalizePath(path)
-        return norm == "$PRIMARY_ROOT/Android/data" ||
-            norm == "$PRIMARY_ROOT/Android/obb" ||
-            norm.startsWith("$PRIMARY_ROOT/Android/data/") ||
-            norm.startsWith("$PRIMARY_ROOT/Android/obb/")
+        return ANDROID_RESTRICTED_REGEX.matches(norm)
     }
 
     fun isExactAndroidDataOrObbRoot(path: String): Boolean {
         val norm = normalizePath(path)
-        return norm == "$PRIMARY_ROOT/Android/data" || norm == "$PRIMARY_ROOT/Android/obb"
+        val match = ANDROID_RESTRICTED_REGEX.matchEntire(norm) ?: return false
+        return match.groupValues[3].isEmpty()
     }
 
     fun androidDataBaseDirFor(path: String): String {
         val norm = normalizePath(path)
-        return if (norm == "$PRIMARY_ROOT/Android/obb" || norm.startsWith("$PRIMARY_ROOT/Android/obb/")) {
-            "$PRIMARY_ROOT/Android/obb"
-        } else {
-            "$PRIMARY_ROOT/Android/data"
+        val match = ANDROID_RESTRICTED_REGEX.matchEntire(norm)
+        if (match != null) {
+            val volRoot = match.groupValues[1]
+            val kind = match.groupValues[2]
+            return "$volRoot/Android/$kind"
         }
+        return "${primaryStorageRoot()}/Android/data"
     }
 
     fun extractPackageSegment(path: String): String? {
         val norm = normalizePath(path)
-        val remainder = when {
-            norm.startsWith("$PRIMARY_ROOT/Android/data/") ->
-                norm.removePrefix("$PRIMARY_ROOT/Android/data/")
-            norm.startsWith("$PRIMARY_ROOT/Android/obb/") ->
-                norm.removePrefix("$PRIMARY_ROOT/Android/obb/")
-            else -> return null
-        }
-        return remainder.substringBefore('/').takeIf { it.isNotBlank() }
+        val match = ANDROID_RESTRICTED_REGEX.matchEntire(norm) ?: return null
+        val tail = match.groupValues[3].trimStart('/')
+        return tail.substringBefore('/').takeIf { it.isNotBlank() }
     }
 
     fun toExternalStorageDocId(path: String): String? {
         val norm = normalizePath(path)
-        if (norm == PRIMARY_ROOT) return PRIMARY_DOC_PREFIX
-        if (norm.startsWith("$PRIMARY_ROOT/")) {
-            val rel = norm.removePrefix("$PRIMARY_ROOT/")
+        val primary = primaryStorageRoot()
+        if (norm == primary) return PRIMARY_DOC_PREFIX
+        if (norm.startsWith("$primary/")) {
+            val rel = norm.removePrefix("$primary/")
             return "$PRIMARY_DOC_PREFIX$rel"
+        }
+        val emuMatch = EMULATED_STORAGE_REGEX.matchEntire(norm)
+        if (emuMatch != null) {
+            val rel = emuMatch.groupValues[2].trimStart('/')
+            return "$PRIMARY_DOC_PREFIX$rel"
+        }
+        val uuidMatch = EXTERNAL_UUID_STORAGE_REGEX.matchEntire(norm)
+        if (uuidMatch != null) {
+            val volId = uuidMatch.groupValues[1]
+            if (volId != "emulated" && volId != "self") {
+                val rel = uuidMatch.groupValues[2].trimStart('/')
+                return "$volId:$rel"
+            }
         }
         return null
     }
 
     fun toRealPathFromDocId(docId: String): String? {
-        if (!docId.startsWith(PRIMARY_DOC_PREFIX)) return null
-        val rel = docId.removePrefix(PRIMARY_DOC_PREFIX).trim('/')
-        return if (rel.isEmpty()) PRIMARY_ROOT else "$PRIMARY_ROOT/$rel"
+        if (docId.startsWith("raw:")) {
+            val rawPath = docId.removePrefix("raw:").trim()
+            return rawPath.takeIf { it.startsWith("/") }?.let { normalizePath(it) }
+        }
+        val colon = docId.indexOf(':')
+        if (colon <= 0) return null
+        val volId = docId.substring(0, colon)
+        val rel = docId.substring(colon + 1).trim('/')
+        return if (volId.equals("primary", ignoreCase = true)) {
+            val primary = primaryStorageRoot()
+            if (rel.isEmpty()) primary else "$primary/$rel"
+        } else {
+            if (rel.isEmpty()) "/storage/$volId" else "/storage/$volId/$rel"
+        }
+    }
+
+    fun resolveContentFolderPath(context: Context, uri: Uri): String? {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            return uri.path?.takeIf { it.isNotBlank() }?.let { normalizePath(it) }
+        }
+        val docId = runCatching {
+            when {
+                DocumentsContract.isDocumentUri(context, uri) -> DocumentsContract.getDocumentId(uri)
+                DocumentsContract.isTreeUri(uri) -> DocumentsContract.getTreeDocumentId(uri)
+                else -> null
+            }
+        }.getOrNull()
+        if (!docId.isNullOrBlank()) {
+            toRealPathFromDocId(docId)?.let { return it }
+        }
+        if (uri.authority == EXTERNAL_STORAGE_AUTHORITY) {
+            val fallbackId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+                ?: uri.lastPathSegment
+            if (!fallbackId.isNullOrBlank()) {
+                toRealPathFromDocId(fallbackId)?.let { return it }
+            }
+        }
+        return null
     }
 
     fun toRootDataMediaPath(path: String): String? {
         val norm = normalizePath(path)
-        if (norm == PRIMARY_ROOT) return ROOT_DATA_MEDIA_PREFIX
-        if (norm.startsWith("$PRIMARY_ROOT/")) {
-            return ROOT_DATA_MEDIA_PREFIX + norm.removePrefix(PRIMARY_ROOT)
+        val emuMatch = EMULATED_STORAGE_REGEX.matchEntire(norm)
+        if (emuMatch != null) {
+            val userId = emuMatch.groupValues[1]
+            val tail = emuMatch.groupValues[2]
+            return "/data/media/$userId$tail"
         }
         return null
     }
 
     fun fromRootDataMediaPath(path: String): String {
         val clean = if (path.length > 1) path.trimEnd('/') else path
-        if (clean == ROOT_DATA_MEDIA_PREFIX) return PRIMARY_ROOT
-        if (clean.startsWith("$ROOT_DATA_MEDIA_PREFIX/")) {
-            return PRIMARY_ROOT + clean.removePrefix(ROOT_DATA_MEDIA_PREFIX)
+        val match = DATA_MEDIA_REGEX.matchEntire(clean)
+        if (match != null) {
+            val userId = match.groupValues[1]
+            val tail = match.groupValues[2]
+            return "/storage/emulated/$userId$tail"
         }
         return clean
     }
@@ -138,7 +200,7 @@ object SafAccessHelper {
                 ?: continue
 
             val matches = when {
-                treeDocId == PRIMARY_DOC_PREFIX -> targetDocId.startsWith(PRIMARY_DOC_PREFIX)
+                treeDocId.endsWith(":") -> targetDocId.startsWith(treeDocId)
                 targetDocId == treeDocId -> true
                 targetDocId.startsWith("$treeDocId/") -> true
                 else -> false
@@ -194,8 +256,9 @@ object SafAccessHelper {
     fun buildOpenSystemFilesIntent(context: Context, targetPath: String): Intent? {
         val pm = context.packageManager
         val docId = toExternalStorageDocId(targetPath) ?: "${PRIMARY_DOC_PREFIX}Android/data"
+        val rootId = docId.substringBefore(':').ifBlank { "primary" }
         val docUri = DocumentsContract.buildDocumentUri(EXTERNAL_STORAGE_AUTHORITY, docId)
-        val rootUri = DocumentsContract.buildRootUri(EXTERNAL_STORAGE_AUTHORITY, "primary")
+        val rootUri = DocumentsContract.buildRootUri(EXTERNAL_STORAGE_AUTHORITY, rootId)
 
         val candidates = ArrayList<Intent>()
         for (pkg in DOCUMENTS_UI_PACKAGES) {
@@ -442,6 +505,503 @@ object SafAccessHelper {
                 name,
             ) != null
         }.getOrDefault(false)
+    }
+
+    suspend fun copyFromSafToLocal(
+        context: Context,
+        srcPath: String,
+        destDir: File,
+        isMove: Boolean = false,
+        conflictResolution: ConflictResolution = ConflictResolution.RENAME,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (OperationProgress) -> Unit = {},
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            checkSafNotCancelled(isCancelled)
+            val normSrc = normalizePath(srcPath)
+            val treeUri = findPersistedTreeForPath(context, normSrc)
+                ?: throw SecurityException("No persisted SAF permission for $normSrc")
+            val srcDocId = toExternalStorageDocId(normSrc)
+                ?: throw IllegalArgumentException("Unsupported SAF path: $normSrc")
+            val srcDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, srcDocId)
+
+            val meta = querySafDocMeta(context, srcDocUri)
+                ?: throw IllegalArgumentException("SAF source not found: $normSrc")
+
+            if (!destDir.exists() && !destDir.mkdirs()) {
+                throw IllegalStateException("Cannot create destination directory: ${destDir.absolutePath}")
+            }
+
+            val label = if (isMove) "move" else "copy"
+            val targetName = meta.displayName.ifBlank { normSrc.substringAfterLast('/') }
+            val existing = File(destDir, targetName)
+            val targetFile: File = when {
+                !existing.exists() -> existing
+                conflictResolution == ConflictResolution.SKIP -> return@runCatching existing
+                conflictResolution == ConflictResolution.RENAME -> resolveUniqueLocalTarget(destDir, targetName, meta.isDirectory)
+                conflictResolution == ConflictResolution.REPLACE -> {
+                    existing.deleteRecursively()
+                    existing
+                }
+                conflictResolution == ConflictResolution.MERGE -> {
+                    if (meta.isDirectory && existing.isDirectory) {
+                        existing
+                    } else {
+                        existing.deleteRecursively()
+                        existing
+                    }
+                }
+                else -> resolveUniqueLocalTarget(destDir, targetName, meta.isDirectory)
+            }
+
+            val totalBytes = if (meta.isDirectory) {
+                computeSafTreeBytes(context, treeUri, srcDocId, isCancelled)
+            } else {
+                meta.sizeBytes
+            }
+            var bytesProcessed = 0L
+            val tracker = TransferSpeedTracker()
+            var lastEmitNs = 0L
+
+            fun emit(name: String, done: Int, total: Int, force: Boolean = false) {
+                val now = System.nanoTime()
+                if (!force && lastEmitNs != 0L && (now - lastEmitNs) < 80_000_000L) return
+                lastEmitNs = now
+                val (speed, eta) = tracker.record(bytesProcessed, totalBytes)
+                onProgress(
+                    OperationProgress(
+                        label = label,
+                        current = done,
+                        total = total,
+                        currentFileName = name,
+                        bytesProcessed = bytesProcessed,
+                        totalBytes = totalBytes,
+                        speedBytesPerSec = speed,
+                        etaSeconds = eta,
+                        cancellable = true,
+                    ),
+                )
+            }
+
+            emit(targetName, 0, 1, force = true)
+            copySafDocToLocalRecursive(
+                context = context,
+                treeUri = treeUri,
+                docId = srcDocId,
+                isDirectory = meta.isDirectory,
+                destTarget = targetFile,
+                conflictResolution = conflictResolution,
+                isCancelled = isCancelled,
+            ) { delta, activeName ->
+                bytesProcessed += delta
+                emit(activeName, 0, 1)
+            }
+
+            if (isMove) {
+                val deleted = runCatching {
+                    DocumentsContract.deleteDocument(context.contentResolver, srcDocUri)
+                }.getOrDefault(false)
+                if (!deleted) {
+                    throw IllegalStateException("Copied \"$targetName\" from SAF but failed to remove original")
+                }
+            }
+
+            val finalBytes = maxOf(bytesProcessed, totalBytes)
+            val (finalSpeed, _) = tracker.record(finalBytes, finalBytes)
+            onProgress(
+                OperationProgress(
+                    label = label,
+                    current = 1,
+                    total = 1,
+                    currentFileName = targetFile.name,
+                    bytesProcessed = finalBytes,
+                    totalBytes = finalBytes,
+                    speedBytesPerSec = finalSpeed,
+                    etaSeconds = 0L,
+                    cancellable = true,
+                ),
+            )
+            targetFile
+        }
+    }
+
+    suspend fun copyFromLocalToSaf(
+        context: Context,
+        srcFile: File,
+        destSafDir: String,
+        isMove: Boolean = false,
+        conflictResolution: ConflictResolution = ConflictResolution.RENAME,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (OperationProgress) -> Unit = {},
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            checkSafNotCancelled(isCancelled)
+            if (!srcFile.exists()) {
+                throw IllegalArgumentException("Source file not found: ${srcFile.absolutePath}")
+            }
+            val normDestDir = normalizePath(destSafDir)
+            val treeUri = findPersistedTreeForPath(context, normDestDir)
+                ?: throw SecurityException("No persisted SAF permission for $normDestDir")
+            val destDirDocId = toExternalStorageDocId(normDestDir)
+                ?: throw IllegalArgumentException("Unsupported SAF destination path: $normDestDir")
+
+            val label = if (isMove) "move" else "copy"
+            val totalBytes = computeLocalTreeBytes(srcFile, isCancelled)
+            var bytesProcessed = 0L
+            val tracker = TransferSpeedTracker()
+            var lastEmitNs = 0L
+
+            fun emit(name: String, done: Int, total: Int, force: Boolean = false) {
+                val now = System.nanoTime()
+                if (!force && lastEmitNs != 0L && (now - lastEmitNs) < 80_000_000L) return
+                lastEmitNs = now
+                val (speed, eta) = tracker.record(bytesProcessed, totalBytes)
+                onProgress(
+                    OperationProgress(
+                        label = label,
+                        current = done,
+                        total = total,
+                        currentFileName = name,
+                        bytesProcessed = bytesProcessed,
+                        totalBytes = totalBytes,
+                        speedBytesPerSec = speed,
+                        etaSeconds = eta,
+                        cancellable = true,
+                    ),
+                )
+            }
+
+            emit(srcFile.name, 0, 1, force = true)
+            val createdPath = copyLocalFileToSafRecursive(
+                context = context,
+                treeUri = treeUri,
+                parentDocId = destDirDocId,
+                parentRealPath = normDestDir,
+                src = srcFile,
+                conflictResolution = conflictResolution,
+                isCancelled = isCancelled,
+            ) { delta, activeName ->
+                bytesProcessed += delta
+                emit(activeName, 0, 1)
+            }
+
+            if (isMove) {
+                val deleted = srcFile.deleteRecursively()
+                if (!deleted) {
+                    throw IllegalStateException("Copied \"${srcFile.name}\" to SAF but failed to remove original")
+                }
+            }
+
+            val finalBytes = maxOf(bytesProcessed, totalBytes)
+            val (finalSpeed, _) = tracker.record(finalBytes, finalBytes)
+            onProgress(
+                OperationProgress(
+                    label = label,
+                    current = 1,
+                    total = 1,
+                    currentFileName = srcFile.name,
+                    bytesProcessed = finalBytes,
+                    totalBytes = finalBytes,
+                    speedBytesPerSec = finalSpeed,
+                    etaSeconds = 0L,
+                    cancellable = true,
+                ),
+            )
+            createdPath
+        }
+    }
+
+    private data class SafDocMeta(
+        val docId: String,
+        val displayName: String,
+        val isDirectory: Boolean,
+        val sizeBytes: Long,
+    )
+
+    private suspend fun checkSafNotCancelled(isCancelled: () -> Boolean) {
+        coroutineContext.ensureActive()
+        if (isCancelled()) throw CancellationException("SAF operation cancelled")
+    }
+
+    private fun querySafDocMeta(context: Context, docUri: Uri): SafDocMeta? {
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+        )
+        return runCatching {
+            context.contentResolver.query(docUri, projection, null, null, null)?.use { c ->
+                if (!c.moveToFirst()) return@use null
+                val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                val id = if (idIdx >= 0) c.getString(idIdx).orEmpty() else ""
+                val name = if (nameIdx >= 0) c.getString(nameIdx).orEmpty() else ""
+                val mime = if (mimeIdx >= 0) c.getString(mimeIdx).orEmpty() else ""
+                val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                val sz = if (isDir || sizeIdx < 0 || c.isNull(sizeIdx)) 0L else c.getLong(sizeIdx).coerceAtLeast(0L)
+                SafDocMeta(id, name, isDir, sz)
+            }
+        }.getOrNull()
+    }
+
+    private fun listSafChildrenMeta(context: Context, treeUri: Uri, parentDocId: String): List<SafDocMeta> {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+        )
+        val list = ArrayList<SafDocMeta>()
+        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+            val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            while (c.moveToNext()) {
+                val id = if (idIdx >= 0) c.getString(idIdx) else null
+                val name = if (nameIdx >= 0) c.getString(nameIdx) else null
+                if (id.isNullOrBlank() || name.isNullOrBlank()) continue
+                val mime = if (mimeIdx >= 0) c.getString(mimeIdx).orEmpty() else ""
+                val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                val sz = if (isDir || sizeIdx < 0 || c.isNull(sizeIdx)) 0L else c.getLong(sizeIdx).coerceAtLeast(0L)
+                list.add(SafDocMeta(id, name, isDir, sz))
+            }
+        }
+        return list
+    }
+
+    private suspend fun computeSafTreeBytes(
+        context: Context,
+        treeUri: Uri,
+        dirDocId: String,
+        isCancelled: () -> Boolean,
+    ): Long {
+        checkSafNotCancelled(isCancelled)
+        var total = 0L
+        for (child in listSafChildrenMeta(context, treeUri, dirDocId)) {
+            checkSafNotCancelled(isCancelled)
+            total += if (child.isDirectory) {
+                computeSafTreeBytes(context, treeUri, child.docId, isCancelled)
+            } else {
+                child.sizeBytes
+            }
+        }
+        return total
+    }
+
+    private suspend fun computeLocalTreeBytes(root: File, isCancelled: () -> Boolean): Long {
+        checkSafNotCancelled(isCancelled)
+        if (FileRepository.isSymlink(root)) return 0L
+        if (!root.isDirectory) return root.length().coerceAtLeast(0L)
+        var sum = 0L
+        val children = root.listFiles() ?: return 0L
+        for (child in children) {
+            sum += computeLocalTreeBytes(child, isCancelled)
+        }
+        return sum
+    }
+
+    private suspend fun copySafDocToLocalRecursive(
+        context: Context,
+        treeUri: Uri,
+        docId: String,
+        isDirectory: Boolean,
+        destTarget: File,
+        conflictResolution: ConflictResolution,
+        isCancelled: () -> Boolean,
+        onBytes: (Long, String) -> Unit,
+    ) {
+        checkSafNotCancelled(isCancelled)
+        if (isDirectory) {
+            if (!destTarget.exists() && !destTarget.mkdirs()) {
+                throw IllegalStateException("Failed to create folder: ${destTarget.absolutePath}")
+            }
+            for (child in listSafChildrenMeta(context, treeUri, docId)) {
+                checkSafNotCancelled(isCancelled)
+                val childDest = File(destTarget, child.displayName)
+                val resolvedChildDest = when {
+                    !childDest.exists() -> childDest
+                    conflictResolution == ConflictResolution.SKIP -> continue
+                    conflictResolution == ConflictResolution.RENAME ->
+                        resolveUniqueLocalTarget(destTarget, child.displayName, child.isDirectory)
+                    conflictResolution == ConflictResolution.MERGE && child.isDirectory && childDest.isDirectory ->
+                        childDest
+                    else -> {
+                        childDest.deleteRecursively()
+                        childDest
+                    }
+                }
+                copySafDocToLocalRecursive(
+                    context = context,
+                    treeUri = treeUri,
+                    docId = child.docId,
+                    isDirectory = child.isDirectory,
+                    destTarget = resolvedChildDest,
+                    conflictResolution = conflictResolution,
+                    isCancelled = isCancelled,
+                    onBytes = onBytes,
+                )
+            }
+        } else {
+            destTarget.parentFile?.mkdirs()
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            val temp = File(destTarget.parentFile ?: File("."), "${destTarget.name}.aviumtmp")
+            val buffer = ByteArray(64 * 1024)
+            try {
+                context.contentResolver.openInputStream(docUri)?.use { input ->
+                    BufferedOutputStream(FileOutputStream(temp), buffer.size).use { output ->
+                        while (true) {
+                            checkSafNotCancelled(isCancelled)
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            onBytes(read.toLong(), destTarget.name)
+                        }
+                        output.flush()
+                    }
+                } ?: throw IllegalStateException("Unable to open SAF input stream for ${destTarget.name}")
+                if (destTarget.exists()) destTarget.delete()
+                if (!temp.renameTo(destTarget)) {
+                    FileInputStream(temp).use { ins ->
+                        FileOutputStream(destTarget).use { outs ->
+                            ins.copyTo(outs, buffer.size)
+                            outs.flush()
+                        }
+                    }
+                    runCatching { temp.delete() }
+                }
+            } catch (t: Throwable) {
+                runCatching { temp.delete() }
+                throw t
+            }
+        }
+    }
+
+    private suspend fun copyLocalFileToSafRecursive(
+        context: Context,
+        treeUri: Uri,
+        parentDocId: String,
+        parentRealPath: String,
+        src: File,
+        conflictResolution: ConflictResolution,
+        isCancelled: () -> Boolean,
+        onBytes: (Long, String) -> Unit,
+    ): String {
+        checkSafNotCancelled(isCancelled)
+        val existingChildren = listSafChildrenMeta(context, treeUri, parentDocId)
+        val existingByName = existingChildren.associateBy { it.displayName }
+        val existingMatch = existingByName[src.name]
+        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+
+        var targetName = src.name
+        var reuseDirDocId: String? = null
+        if (existingMatch != null) {
+            when (conflictResolution) {
+                ConflictResolution.SKIP -> {
+                    return toRealPathFromDocId(existingMatch.docId) ?: "$parentRealPath/${existingMatch.displayName}"
+                }
+                ConflictResolution.RENAME -> {
+                    targetName = resolveUniqueSafName(existingByName.keys, src.name, src.isDirectory)
+                }
+                ConflictResolution.REPLACE -> {
+                    val existUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, existingMatch.docId)
+                    DocumentsContract.deleteDocument(context.contentResolver, existUri)
+                }
+                ConflictResolution.MERGE -> {
+                    if (src.isDirectory && existingMatch.isDirectory) {
+                        reuseDirDocId = existingMatch.docId
+                    } else {
+                        val existUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, existingMatch.docId)
+                        DocumentsContract.deleteDocument(context.contentResolver, existUri)
+                    }
+                }
+            }
+        }
+
+        if (src.isDirectory) {
+            val dirDocId = reuseDirDocId ?: run {
+                val createdDirUri = DocumentsContract.createDocument(
+                    context.contentResolver,
+                    parentDocUri,
+                    DocumentsContract.Document.MIME_TYPE_DIR,
+                    targetName,
+                ) ?: throw IllegalStateException("Failed to create SAF folder \"$targetName\"")
+                DocumentsContract.getDocumentId(createdDirUri)
+            }
+            val dirRealPath = toRealPathFromDocId(dirDocId) ?: "$parentRealPath/$targetName"
+            val children = src.listFiles() ?: emptyArray()
+            for (child in children) {
+                checkSafNotCancelled(isCancelled)
+                if (FileRepository.isSymlink(child)) continue
+                copyLocalFileToSafRecursive(
+                    context = context,
+                    treeUri = treeUri,
+                    parentDocId = dirDocId,
+                    parentRealPath = dirRealPath,
+                    src = child,
+                    conflictResolution = conflictResolution,
+                    isCancelled = isCancelled,
+                    onBytes = onBytes,
+                )
+            }
+            return dirRealPath
+        } else {
+            val mime = FileRepository.getMimeType(targetName, isDirectory = false)
+            val createdUri = DocumentsContract.createDocument(
+                context.contentResolver,
+                parentDocUri,
+                mime,
+                targetName,
+            ) ?: throw IllegalStateException("Failed to create SAF file \"$targetName\"")
+            val buffer = ByteArray(64 * 1024)
+            try {
+                BufferedInputStream(FileInputStream(src), buffer.size).use { input ->
+                    context.contentResolver.openOutputStream(createdUri, "wt")?.use { out ->
+                        while (true) {
+                            checkSafNotCancelled(isCancelled)
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            out.write(buffer, 0, read)
+                            onBytes(read.toLong(), src.name)
+                        }
+                        out.flush()
+                    } ?: throw IllegalStateException("Unable to open SAF output stream for $targetName")
+                }
+            } catch (t: Throwable) {
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, createdUri) }
+                throw t
+            }
+            val createdDocId = runCatching { DocumentsContract.getDocumentId(createdUri) }.getOrNull()
+            return createdDocId?.let { toRealPathFromDocId(it) } ?: "$parentRealPath/$targetName"
+        }
+    }
+
+    private fun resolveUniqueLocalTarget(destDir: File, originalName: String, isDir: Boolean): File {
+        var candidate = File(destDir, originalName)
+        if (!candidate.exists()) return candidate
+        val (stem, ext) = FileRepository.splitNameAndExtension(originalName, isDir)
+        var counter = 1
+        while (candidate.exists()) {
+            candidate = File(destDir, "$stem ($counter)$ext")
+            counter++
+        }
+        return candidate
+    }
+
+    private fun resolveUniqueSafName(existingNames: Set<String>, originalName: String, isDir: Boolean): String {
+        if (originalName !in existingNames) return originalName
+        val (stem, ext) = FileRepository.splitNameAndExtension(originalName, isDir)
+        var counter = 1
+        var candidate = "$stem ($counter)$ext"
+        while (candidate in existingNames) {
+            counter++
+            candidate = "$stem ($counter)$ext"
+        }
+        return candidate
     }
 
     fun listInstalledPackagesForAndroidData(context: Context): List<Pair<String, String>> {

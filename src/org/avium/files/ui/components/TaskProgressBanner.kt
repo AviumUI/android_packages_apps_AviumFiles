@@ -16,6 +16,7 @@
 
 package org.avium.files.ui.components
 
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
@@ -141,7 +142,7 @@ private fun TaskProgressDockBannerCard(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_unarchive),
+                        painter = painterResource(taskIconRes(progress.label)),
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.size(18.dp),
@@ -383,11 +384,11 @@ fun TaskProgressDetailSheet(
                         )
                     }
                     MetricRow(
-                        label = "Speed",
+                        label = stringResource(R.string.task_speed_label),
                         value = speedText,
                     )
                     MetricRow(
-                        label = "ETA",
+                        label = stringResource(R.string.task_eta_label),
                         value = etaText,
                     )
                 }
@@ -480,5 +481,27 @@ private fun buildMetricsSummary(progress: OperationProgress): String {
         progress.total > 0 ->
             "${progress.current}/${progress.total}"
         else -> ""
+    }
+}
+
+@DrawableRes
+private fun taskIconRes(label: String): Int {
+    val lower = label.lowercase()
+    return when {
+        "compress" in lower || "pack" in lower || "压缩" in lower || "打包" in lower ||
+            "壓縮" in lower || "圧縮" in lower -> R.drawable.ic_archive
+        "extract" in lower || "decompress" in lower || "unpack" in lower ||
+            "解压" in lower || "解壓" in lower || "展開" in lower || "解凍" in lower -> R.drawable.ic_unarchive
+        "delete" in lower || "remove" in lower || "wipe" in lower ||
+            "删除" in lower || "刪除" in lower || "削除" in lower -> R.drawable.ic_delete
+        "copy" in lower || "move" in lower || "paste" in lower || "backup" in lower ||
+            "复制" in lower || "移动" in lower || "複製" in lower || "移動" in lower ||
+            "コピー" in lower || "备份" in lower || "備份" in lower || "バックアップ" in lower -> R.drawable.ic_copy
+        "dump" in lower || "partition" in lower || "分区" in lower || "分區" in lower -> R.drawable.ic_storage
+        "mount" in lower || "super" in lower || "simg" in lower || "sparse" in lower ||
+            "repair" in lower || "check" in lower || "image" in lower ||
+            "挂载" in lower || "掛載" in lower || "マウント" in lower ||
+            "镜像" in lower || "映像" in lower -> R.drawable.ic_disc
+        else -> R.drawable.ic_unarchive
     }
 }

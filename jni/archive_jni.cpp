@@ -59,7 +59,7 @@ STDAPI GetIsArc(UInt32 formatIndex, Func_IsArc *isArc);
 
 namespace {
 
-static constexpr UInt32 kMaxInspectEntries = 10000;
+static constexpr UInt32 kMaxInspectEntries = 100000;
 static constexpr size_t kHeaderProbeSize = 64 * 1024;
 static constexpr uint64_t kWindowsEpochDiff = 116444736000000000ULL;
 static constexpr UInt32 kWinAttrDirectory = 0x00000010U;
@@ -439,6 +439,81 @@ bool ResolveSafeOutputFile(
     return true;
 }
 
+// Validates that a symlink at normalizedRelPath pointing to symTarget cannot escape canonDestDir.
+bool IsSafeSymlinkTarget(
+    const std::string &canonDestDir,
+    const std::string &normalizedRelPath,
+    const std::string &symTarget
+) {
+    if (symTarget.empty() || symTarget.find('\0') != std::string::npos) {
+        return false;
+    }
+
+    std::string target = symTarget;
+    for (char &c : target) {
+        if (c == '\\') c = '/';
+    }
+
+    // Reject absolute symlink targets outright to prevent escaping destDir.
+    if (!target.empty() && target[0] == '/') {
+        return false;
+    }
+
+    // Start from the parent directory of the symlink inside canonDestDir.
+    std::vector<std::string> stack;
+    size_t lastSlash = normalizedRelPath.find_last_of('/');
+    if (lastSlash != std::string::npos) {
+        std::string parentRel = normalizedRelPath.substr(0, lastSlash);
+        size_t i = 0;
+        while (i < parentRel.size()) {
+            size_t j = parentRel.find('/', i);
+            if (j == std::string::npos) j = parentRel.size();
+            std::string comp = parentRel.substr(i, j - i);
+            if (!comp.empty() && comp != ".") {
+                stack.push_back(std::move(comp));
+            }
+            i = j + 1;
+        }
+    }
+
+    // Lexically resolve the relative symlink target and reject any upward escape past destDir.
+    size_t i = 0;
+    while (i < target.size()) {
+        size_t j = target.find('/', i);
+        if (j == std::string::npos) j = target.size();
+        std::string comp = target.substr(i, j - i);
+        if (comp == "..") {
+            if (stack.empty()) {
+                return false;
+            }
+            stack.pop_back();
+        } else if (!comp.empty() && comp != ".") {
+            stack.push_back(std::move(comp));
+        }
+        i = j + 1;
+    }
+
+    // Defense-in-depth: if the resolved target (or any existing ancestor) exists on disk,
+    // verify its canonical path stays within canonDestDir.
+    std::string probe = canonDestDir;
+    for (const auto &comp : stack) {
+        probe += "/";
+        probe += comp;
+        char resolved[PATH_MAX];
+        if (realpath(probe.c_str(), resolved)) {
+            std::string resolvedStr(resolved);
+            if (resolvedStr != canonDestDir &&
+                (resolvedStr.size() <= canonDestDir.size() ||
+                 resolvedStr.compare(0, canonDestDir.size(), canonDestDir) != 0 ||
+                 resolvedStr[canonDestDir.size()] != '/')) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 // =============================================================================
 // Stream Implementations for 7-Zip COM Interfaces
 // =============================================================================
@@ -682,12 +757,40 @@ private:
     int fd_;
 };
 
-class CArchiveOpenCallbackStub final : public IArchiveOpenCallback, public CMyUnknownImp {
+class CArchiveOpenCallback final
+    : public IArchiveOpenCallback,
+      public ICryptoGetTextPassword,
+      public CMyUnknownImp {
 public:
-    Z7_COM_UNKNOWN_IMP_1(IArchiveOpenCallback)
+    Z7_COM_UNKNOWN_IMP_2(IArchiveOpenCallback, ICryptoGetTextPassword)
 public:
+    explicit CArchiveOpenCallback(std::string password)
+        : password_(std::move(password)) {}
+
     Z7_COM7F_IMF(SetTotal(const UInt64 *, const UInt64 *)) override { return S_OK; }
     Z7_COM7F_IMF(SetCompleted(const UInt64 *, const UInt64 *)) override { return S_OK; }
+
+    Z7_COM7F_IMF(CryptoGetTextPassword(BSTR *password)) override {
+        passwordRequested_.store(true, std::memory_order_release);
+        if (password_.empty()) {
+            if (password) *password = nullptr;
+            return E_ABORT;
+        }
+        if (password) {
+            UString u = Utf8ToUString(password_);
+            *password = ::SysAllocString(u.Ptr());
+            if (!*password) return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+
+    bool PasswordRequested() const {
+        return passwordRequested_.load(std::memory_order_acquire);
+    }
+
+private:
+    std::string password_;
+    std::atomic<bool> passwordRequested_{false};
 };
 
 // =============================================================================
@@ -846,10 +949,14 @@ std::vector<FormatInfo> LoadAllFormats() {
 
 bool OpenArchiveWith7z(
     const std::string &archivePath,
+    const std::string &password,
+    int codepage,
     CMyComPtr<IInArchive> &archiveOut,
     CMyComPtr<IInStream> &streamOut,
-    std::string &formatNameOut
+    std::string &formatNameOut,
+    bool &passwordRequiredOut
 ) {
+    passwordRequiredOut = false;
     auto *fileStreamSpec = new CPosixFileInStream();
     CMyComPtr<IInStream> fileStream(fileStreamSpec);
     if (!fileStreamSpec->Open(archivePath)) {
@@ -963,8 +1070,6 @@ bool OpenArchiveWith7z(
     appendTier(tier5, 1ULL << 18);
     appendTier(tier6, 1ULL << 16);
 
-    CMyComPtr<IArchiveOpenCallback> openCb(new CArchiveOpenCallbackStub());
-
     for (const auto &cand : candidates) {
         const FormatInfo &fmt = formats[cand.first];
         UInt64 newPos = 0;
@@ -978,15 +1083,44 @@ bool OpenArchiveWith7z(
             continue;
         }
 
+        if (codepage > 0) {
+            CMyComPtr<ISetProperties> setProps;
+            if (archive->QueryInterface(IID_ISetProperties,
+                                        reinterpret_cast<void **>(&setProps)) == S_OK && setProps) {
+                UString cpName = Utf8ToUString("cp");
+                const wchar_t *propNames[1] = { cpName.Ptr() };
+                NWindows::NCOM::CPropVariant propVal(static_cast<UInt32>(codepage));
+                (void)setProps->SetProperties(propNames, &propVal, 1);
+            }
+        }
+
+        auto *openCbSpec = new CArchiveOpenCallback(password);
+        CMyComPtr<IArchiveOpenCallback> openCb(openCbSpec);
+
         UInt64 maxCheck = cand.second;
         HRESULT hr = archive->Open(fileStream, &maxCheck, openCb);
-        if (hr == S_OK) {
+
+        UInt32 errFlags = 0;
+        {
+            NWindows::NCOM::CPropVariant errProp;
+            if (archive->GetArchiveProperty(kpidErrorFlags, &errProp) == S_OK) {
+                errFlags = static_cast<UInt32>(PropToUInt64(errProp));
+            }
+        }
+        bool encryptedHeadersError = (errFlags & kpv_ErrorFlags_EncryptedHeadersError) != 0;
+
+        if (hr == S_OK && !encryptedHeadersError) {
             archiveOut = archive;
             streamOut = fileStream;
             formatNameOut = fmt.name;
             return true;
         }
+
         archive->Close();
+        if (openCbSpec->PasswordRequested() || encryptedHeadersError) {
+            passwordRequiredOut = true;
+            return false;
+        }
     }
 
     return false;
@@ -1031,6 +1165,17 @@ bool ShouldSkipArchiveItem(IInArchive *archive, UInt32 index) {
     return false;
 }
 
+bool GetSymlinkTarget(IInArchive *archive, UInt32 index, std::string &targetOut) {
+    targetOut.clear();
+    NWindows::NCOM::CPropVariant prop;
+    if (archive->GetProperty(index, kpidSymLink, &prop) == S_OK &&
+        prop.vt == VT_BSTR && prop.bstrVal && prop.bstrVal[0] != 0) {
+        targetOut = WideToUtf8(prop.bstrVal);
+        return !targetOut.empty();
+    }
+    return false;
+}
+
 bool IsSymlinkItem(IInArchive *archive, UInt32 index) {
     {
         NWindows::NCOM::CPropVariant prop;
@@ -1051,17 +1196,21 @@ bool IsSymlinkItem(IInArchive *archive, UInt32 index) {
 }
 
 // =============================================================================
-// Extract Callback with Zip-Slip Protection
+// Extract Callback with Zip-Slip Protection & Password Support
 // =============================================================================
 
-class CArchiveExtractCallbackImpl final : public IArchiveExtractCallback, public CMyUnknownImp {
+class CArchiveExtractCallbackImpl final
+    : public IArchiveExtractCallback,
+      public ICryptoGetTextPassword,
+      public CMyUnknownImp {
 public:
-    Z7_COM_UNKNOWN_IMP_1(IArchiveExtractCallback)
+    Z7_COM_UNKNOWN_IMP_3(IArchiveExtractCallback, IProgress, ICryptoGetTextPassword)
 public:
     CArchiveExtractCallbackImpl(
         IInArchive *archive,
         std::string canonDestDir,
         std::string fallbackSingleName,
+        std::string password,
         const JniProgressBridge *progress,
         int totalCount,
         UInt64 initialTotalBytes
@@ -1069,9 +1218,25 @@ public:
         : archive_(archive),
           canonDestDir_(std::move(canonDestDir)),
           fallbackSingleName_(std::move(fallbackSingleName)),
+          password_(std::move(password)),
           progress_(progress),
           totalBytes_(initialTotalBytes),
           totalCount_(totalCount) {}
+
+    Z7_COM7F_IMF(CryptoGetTextPassword(BSTR *password)) override {
+        passwordRequested_.store(true, std::memory_order_release);
+        if (password_.empty()) {
+            passwordError_.store(true, std::memory_order_release);
+            if (password) *password = nullptr;
+            return E_ABORT;
+        }
+        if (password) {
+            UString u = Utf8ToUString(password_);
+            *password = ::SysAllocString(u.Ptr());
+            if (!*password) return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
 
     Z7_COM7F_IMF(SetTotal(UInt64 size)) override {
         std::lock_guard<std::mutex> lk(progressMu_);
@@ -1125,6 +1290,7 @@ public:
         currentOutStream_.Release();
         currentOutPath_.clear();
         currentIsFile_ = false;
+        currentIsEncrypted_ = false;
         currentMTimeMs_ = 0;
 
         if (IsCancelled()) {
@@ -1135,8 +1301,21 @@ public:
             return S_OK;
         }
 
-        if (ShouldSkipArchiveItem(archive_, index) || IsSymlinkItem(archive_, index)) {
+        if (ShouldSkipArchiveItem(archive_, index)) {
             return S_OK;
+        }
+
+        std::string symTarget;
+        bool hasSymLinkProp = GetSymlinkTarget(archive_, index, symTarget);
+        if (!hasSymLinkProp && IsSymlinkItem(archive_, index)) {
+            return S_OK;
+        }
+
+        {
+            NWindows::NCOM::CPropVariant encProp;
+            if (archive_->GetProperty(index, kpidEncrypted, &encProp) == S_OK) {
+                currentIsEncrypted_ = PropToBool(encProp);
+            }
         }
 
         std::string rawPath;
@@ -1189,6 +1368,30 @@ public:
                     return E_ABORT;
                 }
             }
+        }
+
+        if (hasSymLinkProp) {
+            if (!IsSafeSymlinkTarget(canonDestDir_, normPath, symTarget)) {
+                LOGW("Skipping unsafe symlink entry: %s -> %s\n",
+                     normPath.c_str(), symTarget.c_str());
+                return S_OK;
+            }
+            std::string fullPath;
+            if (!ResolveSafeOutputFile(canonDestDir_, normPath, fullPath)) {
+                LOGW("Skipping unsafe symlink output path: %s\n", normPath.c_str());
+                return S_OK;
+            }
+            struct stat lst {};
+            if (lstat(fullPath.c_str(), &lst) == 0 && S_ISREG(lst.st_mode)) {
+                ::unlink(fullPath.c_str());
+            }
+            if (::symlink(symTarget.c_str(), fullPath.c_str()) == 0) {
+                extractedCount_++;
+            } else {
+                LOGW("Skipped symlink creation %s -> %s (errno=%d)\n",
+                     fullPath.c_str(), symTarget.c_str(), errno);
+            }
+            return S_OK;
         }
 
         bool isDir = false;
@@ -1253,6 +1456,15 @@ public:
             currentOutStream_.Release();
         }
         bool wasCancelled = IsCancelled();
+        bool isPasswordFailure =
+            (opRes == NArchive::NExtract::NOperationResult::kWrongPassword) ||
+            ((currentIsEncrypted_ || passwordRequested_.load(std::memory_order_acquire)) &&
+             (opRes == NArchive::NExtract::NOperationResult::kDataError ||
+              opRes == NArchive::NExtract::NOperationResult::kCRCError));
+        if (!wasCancelled && isPasswordFailure) {
+            passwordError_.store(true, std::memory_order_release);
+        }
+
         if (currentIsFile_) {
             if (!wasCancelled && opRes == NArchive::NExtract::NOperationResult::kOK) {
                 if (currentMTimeMs_ > 0 && !currentOutPath_.empty()) {
@@ -1276,8 +1488,12 @@ public:
         }
         currentOutPath_.clear();
         currentIsFile_ = false;
+        currentIsEncrypted_ = false;
         currentMTimeMs_ = 0;
-        return wasCancelled ? E_ABORT : S_OK;
+        if (wasCancelled || isPasswordFailure) {
+            return E_ABORT;
+        }
+        return S_OK;
     }
 
     void EmitFinalProgress() {
@@ -1298,6 +1514,7 @@ public:
     int ExtractedCount() const { return extractedCount_; }
     int ErrorCount() const { return errorCount_; }
     bool HadSecurityViolation() const { return hadSecurityViolation_; }
+    bool HasPasswordError() const { return passwordError_.load(std::memory_order_acquire); }
     bool IsCancelled() const {
         std::lock_guard<std::mutex> lk(progressMu_);
         return cancelled_;
@@ -1307,6 +1524,7 @@ private:
     IInArchive *archive_;
     std::string canonDestDir_;
     std::string fallbackSingleName_;
+    std::string password_;
     const JniProgressBridge *progress_ = nullptr;
     mutable std::mutex progressMu_;
     UInt64 totalBytes_ = 0;
@@ -1316,11 +1534,14 @@ private:
     std::string currentName_;
     int64_t lastEmitMs_ = 0;
     bool cancelled_ = false;
+    std::atomic<bool> passwordRequested_{false};
+    std::atomic<bool> passwordError_{false};
 
     CPosixFileOutStream *currentOutStreamSpec_ = nullptr;
     CMyComPtr<ISequentialOutStream> currentOutStream_;
     std::string currentOutPath_;
     bool currentIsFile_ = false;
+    bool currentIsEncrypted_ = false;
     int64_t currentMTimeMs_ = 0;
     int extractedCount_ = 0;
     int errorCount_ = 0;
@@ -1758,12 +1979,19 @@ int BrotliCompressFileCore(
     return 0;
 }
 
-bool Inspect7zCore(const std::string &archivePath, std::vector<std::string> &linesOut) {
+bool Inspect7zCore(
+    const std::string &archivePath,
+    const std::string &password,
+    int codepage,
+    std::vector<std::string> &linesOut,
+    bool &passwordRequiredOut
+) {
     linesOut.clear();
+    passwordRequiredOut = false;
     CMyComPtr<IInArchive> archive;
     CMyComPtr<IInStream> stream;
     std::string formatName;
-    if (!OpenArchiveWith7z(archivePath, archive, stream, formatName)) {
+    if (!OpenArchiveWith7z(archivePath, password, codepage, archive, stream, formatName, passwordRequiredOut)) {
         return false;
     }
 
@@ -1774,7 +2002,7 @@ bool Inspect7zCore(const std::string &archivePath, std::vector<std::string> &lin
     }
 
     const std::string fallbackName = SynthesizeSingleEntryName(archivePath);
-    linesOut.reserve(std::min<UInt32>(numItems, kMaxInspectEntries) + 1);
+    linesOut.reserve(std::min<UInt32>(numItems, kMaxInspectEntries) + 2);
     linesOut.push_back("FORMAT:" + SanitizeTabField(formatName));
 
     UInt32 emitted = 0;
@@ -1829,6 +2057,10 @@ bool Inspect7zCore(const std::string &archivePath, std::vector<std::string> &lin
         emitted++;
     }
 
+    if (numItems > kMaxInspectEntries) {
+        linesOut.push_back("__AVIUM_TRUNCATED__|" + std::to_string(numItems));
+    }
+
     archive->Close();
     return true;
 }
@@ -1837,6 +2069,8 @@ int Extract7zCore(
     const std::string &archivePath,
     const std::string &destDir,
     const std::vector<std::string> &entryNames,
+    const std::string &password,
+    int codepage,
     const JniProgressBridge *progress
 ) {
     if (archivePath.empty() || destDir.empty()) return -1;
@@ -1855,8 +2089,9 @@ int Extract7zCore(
     CMyComPtr<IInArchive> archive;
     CMyComPtr<IInStream> stream;
     std::string formatName;
-    if (!OpenArchiveWith7z(archivePath, archive, stream, formatName)) {
-        return -2;
+    bool passwordRequired = false;
+    if (!OpenArchiveWith7z(archivePath, password, codepage, archive, stream, formatName, passwordRequired)) {
+        return passwordRequired ? -10 : -2;
     }
 
     UInt32 numItems = 0;
@@ -1932,6 +2167,7 @@ int Extract7zCore(
         archive,
         canonDestDir,
         fallbackName,
+        password,
         progress,
         totalCount,
         estimatedTotalBytes
@@ -1952,6 +2188,9 @@ int Extract7zCore(
     }
     if (cbSpec->IsCancelled()) {
         return -5;
+    }
+    if (cbSpec->HasPasswordError()) {
+        return -10;
     }
     if (hr != S_OK || (cbSpec->ErrorCount() > 0 && cbSpec->ExtractedCount() == 0)) {
         return -3;
@@ -2512,6 +2751,51 @@ Java_org_avium_files_data_NativeArchiveBridge_nativeZstdDecompressFileWithProgre
 }
 
 JNIEXPORT jobjectArray JNICALL
+Java_org_avium_files_data_NativeArchiveBridge_native7zInspectEx(
+    JNIEnv *env,
+    jclass,
+    jstring archivePath,
+    jstring jPassword,
+    jint codepage
+) {
+    std::string path = JStringToUtf8(env, archivePath);
+    if (path.empty()) return nullptr;
+    std::string password = JStringToUtf8(env, jPassword);
+
+    std::vector<std::string> lines;
+    bool passwordRequired = false;
+    bool ok = false;
+    try {
+        ok = Inspect7zCore(path, password, static_cast<int>(codepage), lines, passwordRequired);
+    } catch (...) {
+        ok = false;
+    }
+    if (passwordRequired) {
+        lines.clear();
+        lines.push_back("__AVIUM_PASSWORD_REQUIRED__");
+        ok = true;
+    }
+    if (!ok) return nullptr;
+
+    jclass strClass = env->FindClass("java/lang/String");
+    if (!strClass) return nullptr;
+
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(lines.size()), strClass, nullptr);
+    if (!arr) return nullptr;
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        jstring js = env->NewStringUTF(lines[i].c_str());
+        if (!js) {
+            env->ExceptionClear();
+            return nullptr;
+        }
+        env->SetObjectArrayElement(arr, static_cast<jsize>(i), js);
+        env->DeleteLocalRef(js);
+    }
+    return arr;
+}
+
+JNIEXPORT jobjectArray JNICALL
 Java_org_avium_files_data_NativeArchiveBridge_native7zInspect(
     JNIEnv *env,
     jclass,
@@ -2521,9 +2805,10 @@ Java_org_avium_files_data_NativeArchiveBridge_native7zInspect(
     if (path.empty()) return nullptr;
 
     std::vector<std::string> lines;
+    bool passwordRequired = false;
     bool ok = false;
     try {
-        ok = Inspect7zCore(path, lines);
+        ok = Inspect7zCore(path, "", 0, lines, passwordRequired);
     } catch (...) {
         ok = false;
     }
@@ -2565,7 +2850,7 @@ Java_org_avium_files_data_NativeArchiveBridge_native7zExtract(
 
     int res = -1;
     try {
-        res = Extract7zCore(path, dest, entries, nullptr);
+        res = Extract7zCore(path, dest, entries, "", 0, nullptr);
     } catch (...) {
         res = -3;
     }
@@ -2592,7 +2877,7 @@ Java_org_avium_files_data_NativeArchiveBridge_native7zExtractWithProgress(
     JniProgressBridge progress(env, callback);
     int res = -1;
     try {
-        res = Extract7zCore(path, dest, entries, progress.IsValid() ? &progress : nullptr);
+        res = Extract7zCore(path, dest, entries, "", 0, progress.IsValid() ? &progress : nullptr);
     } catch (...) {
         res = -3;
     }
@@ -2628,7 +2913,53 @@ Java_org_avium_files_data_NativeArchiveBridge_native7zExtractEntriesWithProgress
     JniProgressBridge progress(env, callback);
     int res = -1;
     try {
-        res = Extract7zCore(path, dest, entries, progress.IsValid() ? &progress : nullptr);
+        res = Extract7zCore(path, dest, entries, "", 0, progress.IsValid() ? &progress : nullptr);
+    } catch (...) {
+        res = -3;
+    }
+    return static_cast<jint>(res);
+}
+
+JNIEXPORT jint JNICALL
+Java_org_avium_files_data_NativeArchiveBridge_native7zExtractEntriesEx(
+    JNIEnv *env,
+    jclass,
+    jstring archivePath,
+    jstring destDir,
+    jobjectArray entryNames,
+    jstring jPassword,
+    jint codepage,
+    jobject callback
+) {
+    std::string path = JStringToUtf8(env, archivePath);
+    std::string dest = JStringToUtf8(env, destDir);
+    std::string password = JStringToUtf8(env, jPassword);
+    std::vector<std::string> entries;
+    if (entryNames) {
+        jsize len = env->GetArrayLength(entryNames);
+        entries.reserve(static_cast<size_t>(len > 0 ? len : 0));
+        for (jsize i = 0; i < len; ++i) {
+            jobject elem = env->GetObjectArrayElement(entryNames, i);
+            if (!elem) continue;
+            std::string s = JStringToUtf8(env, static_cast<jstring>(elem));
+            env->DeleteLocalRef(elem);
+            if (!s.empty()) {
+                entries.push_back(std::move(s));
+            }
+        }
+    }
+
+    JniProgressBridge progress(env, callback);
+    int res = -1;
+    try {
+        res = Extract7zCore(
+            path,
+            dest,
+            entries,
+            password,
+            static_cast<int>(codepage),
+            progress.IsValid() ? &progress : nullptr
+        );
     } catch (...) {
         res = -3;
     }

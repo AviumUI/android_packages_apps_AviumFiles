@@ -8,9 +8,11 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.os.Environment
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -30,12 +32,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import kotlin.coroutines.coroutineContext
 
 enum class ApkInstallRelation { NOT_INSTALLED, UPGRADE, SAME_VERSION, DOWNGRADE }
@@ -57,6 +64,8 @@ data class ApkMetadata(
     val signatureSha256: String,
     val splitEntries: List<String>,
     val icon: ImageBitmap?,
+    val nativeAbis: List<String> = emptyList(),
+    val signatureMismatch: Boolean = false,
 )
 
 sealed class ApkInstallOutcome {
@@ -246,10 +255,21 @@ object ApkInspector {
         var session: PackageInstaller.Session? = null
         return try {
             ZipFile(bundleFile).use { zip ->
-                val apkEntries = collectApkZipEntries(zip)
-                if (apkEntries.isEmpty()) {
+                val allApkEntries = collectApkZipEntries(zip)
+                if (allApkEntries.isEmpty()) {
                     return ApkInstallOutcome.Failed("No .apk entries found inside ${bundleFile.name}")
                 }
+                val xapkManifest = readJsonEntry(zip, "manifest.json")
+                val apkEntries = filterCompatibleSplitEntries(allApkEntries, xapkManifest)
+                if (apkEntries.isEmpty()) {
+                    return ApkInstallOutcome.Failed(
+                        "No compatible ABI splits found for ${Build.SUPPORTED_ABIS.joinToString()}",
+                    )
+                }
+
+                // Best-effort copy of .xapk Android/obb/<pkg>/*.obb assets when writable
+                runCatching { copyXapkObbEntriesIfWritable(zip) }
+
                 val params = PackageInstaller.SessionParams(
                     PackageInstaller.SessionParams.MODE_FULL_INSTALL,
                 )
@@ -364,9 +384,14 @@ object ApkInspector {
             ?.sorted()
             ?: emptyList()
         val signatureSha256 = extractSignatureSha256(pkgInfo)
+        val nativeAbis = scanApkNativeAbis(apkFile)
 
-        val (installedVerName, installedVerCode, relation) =
-            resolveInstallRelation(pm, packageName, versionCode)
+        val (installedVerName, installedVerCode, relation, installedSigs) =
+            resolveInstallRelationWithSignatures(pm, packageName, versionCode)
+        val signatureMismatch = relation != ApkInstallRelation.NOT_INSTALLED &&
+            signatureSha256.isNotEmpty() &&
+            installedSigs.isNotEmpty() &&
+            signatureSha256 !in installedSigs
 
         return ApkMetadata(
             filePath = displayPath,
@@ -385,6 +410,8 @@ object ApkInspector {
             signatureSha256 = signatureSha256,
             splitEntries = splitEntries,
             icon = icon,
+            nativeAbis = nativeAbis,
+            signatureMismatch = signatureMismatch,
         )
     }
 
@@ -417,9 +444,12 @@ object ApkInspector {
                     }.getOrNull()
                     if (parsed != null) {
                         val fallbackLabel = xapkManifest?.optString("name")?.trim().orEmpty()
+                        val splitAbis = splitNames.mapNotNull { detectAbiFromSplitName(it) }
+                        val mergedAbis = (parsed.nativeAbis + splitAbis).distinct().sorted()
                         return parsed.copy(
                             appLabel = parsed.appLabel.ifBlank { fallbackLabel.ifBlank { bundleFile.nameWithoutExtension } },
                             icon = parsed.icon ?: xapkIcon,
+                            nativeAbis = mergedAbis,
                         )
                     }
                 } finally {
@@ -501,6 +531,8 @@ object ApkInspector {
             signatureSha256 = "",
             splitEntries = resolvedSplits,
             icon = icon,
+            nativeAbis = resolvedSplits.mapNotNull { detectAbiFromSplitName(it) }.distinct().sorted(),
+            signatureMismatch = false,
         )
     }
 
@@ -584,19 +616,31 @@ object ApkInspector {
         }
     }
 
-    private fun getInstalledPackageInfoCompat(pm: PackageManager, packageName: String): PackageInfo? {
+    private data class InstalledRelationInfo(
+        val versionName: String?,
+        val versionCode: Long?,
+        val relation: ApkInstallRelation,
+        val signatureSha256Set: Set<String>,
+    )
+
+    private fun getInstalledPackageInfoCompat(
+        pm: PackageManager,
+        packageName: String,
+        includeSigning: Boolean = false,
+    ): PackageInfo? {
         if (packageName.isBlank()) return null
+        val flags = if (includeSigning) PackageManager.GET_SIGNING_CERTIFICATES else 0
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0L))
+                pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
             } else {
                 @Suppress("DEPRECATION")
-                pm.getPackageInfo(packageName, 0)
+                pm.getPackageInfo(packageName, flags)
             }
         } catch (_: PackageManager.NameNotFoundException) {
             null
         } catch (_: Throwable) {
-            null
+            if (includeSigning) getInstalledPackageInfoCompat(pm, packageName, includeSigning = false) else null
         }
     }
 
@@ -605,15 +649,404 @@ object ApkInspector {
         packageName: String,
         targetVersionCode: Long,
     ): Triple<String?, Long?, ApkInstallRelation> {
-        val installed = getInstalledPackageInfoCompat(pm, packageName)
-            ?: return Triple(null, null, ApkInstallRelation.NOT_INSTALLED)
+        val info = resolveInstallRelationWithSignatures(pm, packageName, targetVersionCode)
+        return Triple(info.versionName, info.versionCode, info.relation)
+    }
+
+    private fun resolveInstallRelationWithSignatures(
+        pm: PackageManager,
+        packageName: String,
+        targetVersionCode: Long,
+    ): InstalledRelationInfo {
+        val installed = getInstalledPackageInfoCompat(pm, packageName, includeSigning = true)
+            ?: return InstalledRelationInfo(null, null, ApkInstallRelation.NOT_INSTALLED, emptySet())
         val installedCode = installed.longVersionCode
         val relation = when {
             targetVersionCode > installedCode -> ApkInstallRelation.UPGRADE
             targetVersionCode == installedCode -> ApkInstallRelation.SAME_VERSION
             else -> ApkInstallRelation.DOWNGRADE
         }
-        return Triple(installed.versionName, installedCode, relation)
+        val sigs = extractAllSignatureSha256(installed)
+        return InstalledRelationInfo(installed.versionName, installedCode, relation, sigs)
+    }
+
+    private fun extractAllSignatureSha256(pkgInfo: PackageInfo): Set<String> {
+        val result = LinkedHashSet<String>()
+        val signingInfo = pkgInfo.signingInfo
+        val allSigners = buildList {
+            signingInfo?.apkContentsSigners?.forEach { add(it) }
+            signingInfo?.signingCertificateHistory?.forEach { add(it) }
+            if (isEmpty()) {
+                @Suppress("DEPRECATION")
+                pkgInfo.signatures?.forEach { add(it) }
+            }
+        }
+        for (sig in allSigners) {
+            val bytes = sig.toByteArray()
+            if (bytes.isNotEmpty()) {
+                runCatching {
+                    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+                    result.add(formatColonHex(digest))
+                }
+            }
+        }
+        return result
+    }
+
+    private fun scanApkNativeAbis(apkFile: File): List<String> {
+        return runCatching {
+            val abis = LinkedHashSet<String>()
+            ZipFile(apkFile).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val name = entries.nextElement().name
+                    if (name.startsWith("lib/") && name.endsWith(".so")) {
+                        val rest = name.removePrefix("lib/")
+                        val slash = rest.indexOf('/')
+                        if (slash > 0) {
+                            val abi = rest.substring(0, slash).trim()
+                            if (abi.isNotEmpty()) abis.add(abi)
+                        }
+                    }
+                }
+            }
+            abis.sorted()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun detectAbiFromSplitName(entryName: String): String? {
+        val lower = entryName.substringAfterLast('/').lowercase(Locale.ROOT)
+        if (!lower.endsWith(".apk")) return null
+        val stem = lower.removeSuffix(".apk")
+        return when {
+            stem.contains("arm64_v8a") || stem.contains("arm64-v8a") -> "arm64-v8a"
+            stem.contains("armeabi_v7a") || stem.contains("armeabi-v7a") -> "armeabi-v7a"
+            Regex("(^|[._-])armeabi([._-]|$)").containsMatchIn(stem) -> "armeabi"
+            stem.contains("x86_64") || stem.contains("x86-64") -> "x86_64"
+            Regex("(^|[._-])x86([._-]|$)").containsMatchIn(stem) -> "x86"
+            stem.contains("riscv64") -> "riscv64"
+            else -> null
+        }
+    }
+
+    private fun filterCompatibleSplitEntries(
+        entries: List<ZipEntry>,
+        xapkManifest: JSONObject?,
+    ): List<ZipEntry> {
+        val baseEntry = selectBaseApkEntry(entries, xapkManifest)
+        val nonAbiEntries = ArrayList<ZipEntry>()
+        val abiGroups = LinkedHashMap<String, MutableList<ZipEntry>>()
+
+        for (entry in entries) {
+            if (entry === baseEntry || isLikelyBaseApkName(entry.name)) {
+                nonAbiEntries.add(entry)
+                continue
+            }
+            val abi = detectAbiFromSplitName(entry.name)
+            if (abi != null) {
+                abiGroups.getOrPut(abi) { ArrayList() }.add(entry)
+            } else {
+                nonAbiEntries.add(entry)
+            }
+        }
+
+        if (abiGroups.isEmpty()) {
+            return entries
+        }
+
+        val supportedAbis = Build.SUPPORTED_ABIS?.toList().orEmpty()
+        val chosenAbi = supportedAbis.firstOrNull { abi -> abiGroups.containsKey(abi) }
+        val result = ArrayList<ZipEntry>(nonAbiEntries.size + 4)
+        result.addAll(nonAbiEntries)
+        if (chosenAbi != null) {
+            result.addAll(abiGroups[chosenAbi].orEmpty())
+        }
+        return result.sortedWith(
+            compareByDescending<ZipEntry> { it === baseEntry || isLikelyBaseApkName(it.name) }
+                .thenBy { it.name.lowercase(Locale.ROOT) },
+        )
+    }
+
+    private suspend fun copyXapkObbEntriesIfWritable(zip: ZipFile) {
+        val extRoot = runCatching {
+            @Suppress("DEPRECATION")
+            Environment.getExternalStorageDirectory()
+        }.getOrNull() ?: return
+        val obbRootCanonical = File(extRoot, "Android/obb").canonicalPath
+        val entries = zip.entries()
+        val buffer = ByteArray(64 * 1024)
+        while (entries.hasMoreElements()) {
+            coroutineContext.ensureActive()
+            val entry = entries.nextElement()
+            if (entry.isDirectory) continue
+            val norm = entry.name.replace('\\', '/').trimStart('/')
+            if (!norm.startsWith("Android/obb/", ignoreCase = true) || !norm.lowercase(Locale.ROOT).endsWith(".obb")) {
+                continue
+            }
+            val rel = norm.substring("Android/obb/".length)
+            val destFile = File(File(extRoot, "Android/obb"), rel)
+            val destCanonical = runCatching { destFile.canonicalPath }.getOrNull() ?: continue
+            if (!destCanonical.startsWith("$obbRootCanonical/")) continue
+            val parent = destFile.parentFile ?: continue
+            if (!parent.exists()) parent.mkdirs()
+            if (!parent.canWrite()) continue
+            runCatching {
+                val temp = File(parent, "${destFile.name}.aviumtmp")
+                try {
+                    zip.getInputStream(entry).use { input ->
+                        BufferedOutputStream(FileOutputStream(temp)).use { output ->
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val n = input.read(buffer)
+                                if (n <= 0) break
+                                output.write(buffer, 0, n)
+                            }
+                            output.flush()
+                        }
+                    }
+                    if (destFile.exists()) destFile.delete()
+                    temp.renameTo(destFile)
+                } finally {
+                    if (temp.exists()) runCatching { temp.delete() }
+                }
+            }
+        }
+    }
+
+    suspend fun listInstalledApps(
+        context: Context,
+        includeSystem: Boolean = false,
+    ): List<InstalledAppItem> = withContext(Dispatchers.IO) {
+        val pm = context.packageManager
+        val packages: List<PackageInfo> = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getInstalledPackages(0)
+            }
+        }.getOrDefault(emptyList())
+
+        val result = ArrayList<InstalledAppItem>(packages.size)
+        for (pkgInfo in packages) {
+            coroutineContext.ensureActive()
+            val appInfo = pkgInfo.applicationInfo ?: continue
+            val pkgName = pkgInfo.packageName ?: continue
+            val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+            if (!includeSystem && isSystem) continue
+
+            val sourceDir = appInfo.publicSourceDir?.takeIf { it.isNotBlank() }
+                ?: appInfo.sourceDir?.takeIf { it.isNotBlank() }
+                ?: continue
+            val splits = (appInfo.splitPublicSourceDirs ?: appInfo.splitSourceDirs)
+                ?.filterNotNull()
+                ?.filter { it.isNotBlank() }
+                ?: emptyList()
+
+            val baseLen = runCatching { File(sourceDir).length().coerceAtLeast(0L) }.getOrDefault(0L)
+            val splitsLen = splits.sumOf { s -> runCatching { File(s).length().coerceAtLeast(0L) }.getOrDefault(0L) }
+            val appName = runCatching { pm.getApplicationLabel(appInfo).toString().trim() }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: pkgName
+
+            result.add(
+                InstalledAppItem(
+                    packageName = pkgName,
+                    appName = appName,
+                    versionName = pkgInfo.versionName?.trim().orEmpty(),
+                    versionCode = pkgInfo.longVersionCode,
+                    isSystemApp = isSystem,
+                    sourceDir = sourceDir,
+                    splitSourceDirs = splits,
+                    totalSizeBytes = baseLen + splitsLen,
+                ),
+            )
+        }
+
+        result.sortedWith(
+            compareBy<InstalledAppItem>(
+                { it.isSystemApp },
+                { it.appName.lowercase(Locale.getDefault()) },
+                { it.packageName.lowercase(Locale.ROOT) },
+            ),
+        )
+    }
+
+    suspend fun backupInstalledApp(
+        context: Context,
+        app: InstalledAppItem,
+        destDir: File,
+        onProgress: (OperationProgress) -> Unit = {},
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val baseFile = File(app.sourceDir)
+            if (!baseFile.exists() || !baseFile.isFile) {
+                throw IllegalArgumentException("Base APK not readable: ${app.sourceDir}")
+            }
+            if (!destDir.exists() && !destDir.mkdirs()) {
+                throw IllegalStateException("Cannot create backup directory: ${destDir.absolutePath}")
+            }
+
+            val safeName = app.appName
+                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                .trim()
+                .ifBlank { app.packageName }
+            val safeVer = app.versionName
+                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                .trim()
+                .ifBlank { app.versionCode.toString() }
+
+            val splitFiles = app.splitSourceDirs.map { File(it) }.filter { it.exists() && it.isFile }
+            val isSplit = splitFiles.isNotEmpty()
+            val desiredFile = File(destDir, if (isSplit) "${safeName}_${safeVer}.apks" else "${safeName}_${safeVer}.apk")
+            val tempFile = makeTempBackupFile(desiredFile)
+            val totalBytes = (baseFile.length().coerceAtLeast(0L) +
+                splitFiles.sumOf { it.length().coerceAtLeast(0L) }).coerceAtLeast(1L)
+            val totalFiles = 1 + splitFiles.size
+            val buffer = ByteArray(64 * 1024)
+            var bytesDone = 0L
+
+            try {
+                onProgress(
+                    OperationProgress(
+                        label = "backup_apk",
+                        current = 0,
+                        total = totalFiles,
+                        currentFileName = desiredFile.name,
+                        bytesProcessed = 0L,
+                        totalBytes = totalBytes,
+                        cancellable = true,
+                    ),
+                )
+
+                if (!isSplit) {
+                    BufferedInputStream(FileInputStream(baseFile)).use { input ->
+                        BufferedOutputStream(FileOutputStream(tempFile)).use { output ->
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val n = input.read(buffer)
+                                if (n <= 0) break
+                                output.write(buffer, 0, n)
+                                bytesDone += n
+                                onProgress(
+                                    OperationProgress(
+                                        label = "backup_apk",
+                                        current = 0,
+                                        total = 1,
+                                        currentFileName = desiredFile.name,
+                                        bytesProcessed = bytesDone,
+                                        totalBytes = totalBytes,
+                                        cancellable = true,
+                                    ),
+                                )
+                            }
+                            output.flush()
+                        }
+                    }
+                } else {
+                    val allEntries = ArrayList<Pair<File, String>>(totalFiles)
+                    allEntries.add(baseFile to "base.apk")
+                    val usedNames = HashSet<String>().apply { add("base.apk") }
+                    for ((idx, split) in splitFiles.withIndex()) {
+                        var entryName = split.name.ifBlank { "split_$idx.apk" }
+                        if (!entryName.lowercase(Locale.ROOT).endsWith(".apk")) {
+                            entryName = "$entryName.apk"
+                        }
+                        if (!usedNames.add(entryName)) {
+                            entryName = "split_${idx}_$entryName"
+                            usedNames.add(entryName)
+                        }
+                        allEntries.add(split to entryName)
+                    }
+
+                    ZipOutputStream(BufferedOutputStream(FileOutputStream(tempFile))).use { zos ->
+                        zos.setLevel(Deflater.NO_COMPRESSION)
+                        for ((idx, pair) in allEntries.withIndex()) {
+                            coroutineContext.ensureActive()
+                            val (srcApk, entryName) = pair
+                            zos.putNextEntry(ZipEntry(entryName).apply { time = srcApk.lastModified() })
+                            BufferedInputStream(FileInputStream(srcApk)).use { input ->
+                                while (true) {
+                                    coroutineContext.ensureActive()
+                                    val n = input.read(buffer)
+                                    if (n <= 0) break
+                                    zos.write(buffer, 0, n)
+                                    bytesDone += n
+                                    onProgress(
+                                        OperationProgress(
+                                            label = "backup_apk",
+                                            current = idx,
+                                            total = totalFiles,
+                                            currentFileName = entryName,
+                                            bytesProcessed = bytesDone,
+                                            totalBytes = totalBytes,
+                                            cancellable = true,
+                                        ),
+                                    )
+                                }
+                            }
+                            zos.closeEntry()
+                        }
+                    }
+                }
+
+                val committed = commitBackupTempFile(tempFile, desiredFile)
+                onProgress(
+                    OperationProgress(
+                        label = "backup_apk",
+                        current = totalFiles,
+                        total = totalFiles,
+                        currentFileName = committed.name,
+                        bytesProcessed = totalBytes,
+                        totalBytes = totalBytes,
+                        etaSeconds = 0L,
+                        cancellable = true,
+                    ),
+                )
+                committed
+            } catch (t: Throwable) {
+                runCatching { tempFile.delete() }
+                throw t
+            }
+        }
+    }
+
+    private fun makeTempBackupFile(destFile: File): File {
+        val parent = destFile.parentFile ?: File(".")
+        var candidate = File(parent, "${destFile.name}.aviumtmp")
+        var idx = 1
+        while (candidate.exists()) {
+            candidate = File(parent, "${destFile.name}.aviumtmp.$idx")
+            idx++
+        }
+        return candidate
+    }
+
+    private fun commitBackupTempFile(tempFile: File, desiredDest: File): File {
+        var finalDest = desiredDest
+        if (finalDest.exists()) {
+            val parent = desiredDest.parentFile ?: File(".")
+            val name = desiredDest.name
+            val dot = name.lastIndexOf('.')
+            val stem = if (dot > 0) name.substring(0, dot) else name
+            val ext = if (dot > 0) name.substring(dot) else ""
+            var counter = 1
+            while (finalDest.exists()) {
+                finalDest = File(parent, "$stem ($counter)$ext")
+                counter++
+            }
+        }
+        if (tempFile.renameTo(finalDest)) return finalDest
+        FileInputStream(tempFile).use { input ->
+            FileOutputStream(finalDest).use { output ->
+                input.copyTo(output, 64 * 1024)
+                output.flush()
+            }
+        }
+        runCatching { tempFile.delete() }
+        return finalDest
     }
 
     private fun extractSignatureSha256(pkgInfo: PackageInfo): String {
@@ -692,17 +1125,35 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
                 }
             }
             PackageInstaller.STATUS_SUCCESS -> {
-                Log.i("ApkInstallReceiver", "Split APK install succeeded")
+                val pkg = intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME)
+                Log.i("ApkInstallReceiver", "Split APK install succeeded: $pkg")
+                val msg = if (!pkg.isNullOrBlank()) {
+                    "Installed $pkg"
+                } else {
+                    "Installation succeeded"
+                }
+                runCatching {
+                    Toast.makeText(context.applicationContext, msg, Toast.LENGTH_SHORT).show()
+                }
             }
             PackageInstaller.STATUS_FAILURE_ABORTED -> {
                 Log.i("ApkInstallReceiver", "Split APK install cancelled by user")
+                runCatching {
+                    Toast.makeText(context.applicationContext, "Installation cancelled", Toast.LENGTH_SHORT).show()
+                }
             }
             else -> {
                 Log.w("ApkInstallReceiver", "Split APK install failed ($status): $statusMessage")
-                if (!statusMessage.isNullOrBlank()) {
-                    runCatching {
-                        Toast.makeText(context.applicationContext, statusMessage, Toast.LENGTH_LONG).show()
-                    }
+                val reason = statusMessage?.takeIf { it.isNotBlank() } ?: when (status) {
+                    PackageInstaller.STATUS_FAILURE_BLOCKED -> "Installation blocked"
+                    PackageInstaller.STATUS_FAILURE_CONFLICT -> "Package conflict or signature mismatch"
+                    PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> "Incompatible package or ABI"
+                    PackageInstaller.STATUS_FAILURE_INVALID -> "Invalid APK package"
+                    PackageInstaller.STATUS_FAILURE_STORAGE -> "Insufficient storage space"
+                    else -> "Installation failed (code $status)"
+                }
+                runCatching {
+                    Toast.makeText(context.applicationContext, reason, Toast.LENGTH_LONG).show()
                 }
             }
         }

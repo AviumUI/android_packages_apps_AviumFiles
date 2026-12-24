@@ -13,8 +13,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.Closeable
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -95,6 +97,8 @@ data class SuperImageInfo(
     val blockDevices: List<LpBlockDeviceInfo>,
     val partitions: List<LpPartitionInfo>,
     val activeSlotIndex: Int = -1,
+    val fallbackFromSlot: Int = -1,
+    val hasActiveSnapshot: Boolean = false,
 )
 
 interface RandomAccessImageSource : Closeable {
@@ -139,11 +143,85 @@ class RawImageSource(private val raf: RandomAccessFile) : RandomAccessImageSourc
 }
 
 /**
+ * Random-access reader backed by `aviumfiles_rootd` (`OP_READ_FILE`) with a 256 KiB
+ * read-ahead buffer so Root-only RAW or SPARSE `super.img` files can be inspected
+ * and extracted without copying gigabytes to app cache.
+ */
+private class RootDaemonImageSource(
+    private val client: RootDaemonClient,
+    private val path: String,
+    override val logicalSize: Long,
+) : RandomAccessImageSource {
+    private var cacheStart: Long = -1L
+    private var cacheBytes: ByteArray = ByteArray(0)
+
+    override fun readAt(logicalOffset: Long, dst: ByteArray, dstOff: Int, len: Int): Int {
+        if (len <= 0 || logicalOffset < 0L || logicalOffset >= logicalSize) return 0
+        val maxRead = minOf(len.toLong(), logicalSize - logicalOffset).toInt()
+        var total = 0
+        var curOff = logicalOffset
+        var curDst = dstOff
+
+        while (total < maxRead) {
+            val remaining = maxRead - total
+            // Serve from read-ahead cache when covered
+            if (cacheStart >= 0L && curOff >= cacheStart && curOff < cacheStart + cacheBytes.size) {
+                val cOff = (curOff - cacheStart).toInt()
+                val avail = minOf(remaining, cacheBytes.size - cOff)
+                System.arraycopy(cacheBytes, cOff, dst, curDst, avail)
+                total += avail
+                curOff += avail
+                curDst += avail
+                continue
+            }
+
+            // For small metadata/header reads, prefetch 256 KiB into cache to minimize IPC round-trips
+            val fetchSize = if (remaining < CACHE_WINDOW_BYTES) {
+                minOf(CACHE_WINDOW_BYTES.toLong(), logicalSize - curOff).toInt()
+            } else {
+                minOf(remaining, MAX_RPC_CHUNK_BYTES)
+            }
+            val chunk = runBlocking {
+                client.readFile(path = path, offset = curOff, maxBytes = fetchSize)
+            }.getOrThrow().data
+            if (chunk.isEmpty()) break
+
+            if (remaining < CACHE_WINDOW_BYTES) {
+                cacheStart = curOff
+                cacheBytes = chunk
+                val copyLen = minOf(remaining, chunk.size)
+                System.arraycopy(chunk, 0, dst, curDst, copyLen)
+                total += copyLen
+                curOff += copyLen
+                curDst += copyLen
+            } else {
+                val copyLen = minOf(remaining, chunk.size)
+                System.arraycopy(chunk, 0, dst, curDst, copyLen)
+                total += copyLen
+                curOff += copyLen
+                curDst += copyLen
+            }
+        }
+        return total
+    }
+
+    override fun close() {
+        cacheStart = -1L
+        cacheBytes = ByteArray(0)
+    }
+
+    companion object {
+        private const val CACHE_WINDOW_BYTES = 256 * 1024
+        private const val MAX_RPC_CHUNK_BYTES = 4 * 1024 * 1024
+    }
+}
+
+/**
  * Random-access reader for Android Sparse images (system/core/libsparse/sparse_format.h)
  * without unsparsing gigabytes to disk.
  */
 class SparseImageReader private constructor(
-    private val raf: RandomAccessFile,
+    private val backing: RandomAccessImageSource,
     val blockSize: Long,
     override val logicalSize: Long,
     private val chunks: List<SparseChunk>,
@@ -179,15 +257,9 @@ class SparseImageReader private constructor(
 
             when (chunk.type) {
                 CHUNK_TYPE_RAW -> {
-                    raf.seek(chunk.fileDataOffset + offsetInChunk)
-                    var readSoFar = 0
-                    while (readSoFar < avail) {
-                        val r = raf.read(dst, curDst + readSoFar, avail - readSoFar)
-                        if (r < 0) {
-                            dst.fill(0, curDst + readSoFar, curDst + avail)
-                            break
-                        }
-                        readSoFar += r
+                    val got = backing.readAt(chunk.fileDataOffset + offsetInChunk, dst, curDst, avail)
+                    if (got < avail) {
+                        dst.fill(0, curDst + got.coerceAtLeast(0), curDst + avail)
                     }
                 }
                 CHUNK_TYPE_FILL -> {
@@ -227,7 +299,7 @@ class SparseImageReader private constructor(
     }
 
     override fun close() {
-        raf.close()
+        backing.close()
     }
 
     companion object {
@@ -236,6 +308,15 @@ class SparseImageReader private constructor(
         const val CHUNK_TYPE_FILL = 0xCAC2
         const val CHUNK_TYPE_DONT_CARE = 0xCAC3
         const val CHUNK_TYPE_CRC32 = 0xCAC4
+
+        private fun readFullyFrom(source: RandomAccessImageSource, offset: Long, dst: ByteArray, len: Int) {
+            var pos = 0
+            while (pos < len) {
+                val r = source.readAt(offset + pos, dst, pos, len - pos)
+                if (r <= 0) throw EOFException("Unexpected EOF reading sparse image at offset ${offset + pos}")
+                pos += r
+            }
+        }
 
         fun isSparse(raf: RandomAccessFile): Boolean {
             if (raf.length() < 28L) return false
@@ -246,10 +327,19 @@ class SparseImageReader private constructor(
             return magic == SPARSE_HEADER_MAGIC
         }
 
-        fun open(raf: RandomAccessFile): SparseImageReader {
-            raf.seek(0L)
+        fun isSparse(source: RandomAccessImageSource): Boolean {
+            if (source.logicalSize < 28L) return false
+            val hdr = ByteArray(4)
+            if (source.readAt(0L, hdr, 0, 4) != 4) return false
+            val magic = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN).int
+            return magic == SPARSE_HEADER_MAGIC
+        }
+
+        fun open(raf: RandomAccessFile): SparseImageReader = open(RawImageSource(raf))
+
+        fun open(source: RandomAccessImageSource): SparseImageReader {
             val hdrBytes = ByteArray(28)
-            raf.readFully(hdrBytes)
+            readFullyFrom(source, 0L, hdrBytes, 28)
             val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
             val magic = bb.int
             require(magic == SPARSE_HEADER_MAGIC) { "Not an Android sparse image" }
@@ -270,12 +360,11 @@ class SparseImageReader private constructor(
             val chunkList = ArrayList<SparseChunk>(totalChunks.coerceAtMost(1_000_000L).toInt())
             val chBytes = ByteArray(12)
             val fillBuf = ByteArray(4)
-            val fileLen = raf.length()
+            val fileLen = source.logicalSize
 
             var i = 0L
             while (i < totalChunks && filePos + 12L <= fileLen) {
-                raf.seek(filePos)
-                raf.readFully(chBytes)
+                readFullyFrom(source, filePos, chBytes, 12)
                 val cb = ByteBuffer.wrap(chBytes).order(ByteOrder.LITTLE_ENDIAN)
                 val chunkType = cb.short.toInt() and 0xFFFF
                 cb.short // reserved1
@@ -292,8 +381,7 @@ class SparseImageReader private constructor(
                         }
                     }
                     CHUNK_TYPE_FILL -> {
-                        raf.seek(dataOffset)
-                        raf.readFully(fillBuf)
+                        readFullyFrom(source, dataOffset, fillBuf, 4)
                         if (outLen > 0L) {
                             chunkList.add(
                                 SparseChunk(outPos, outLen, CHUNK_TYPE_FILL, dataOffset, fillBuf.copyOf()),
@@ -323,7 +411,7 @@ class SparseImageReader private constructor(
             }
 
             val totalSize = maxOf(totalBlks * blkSz, outPos)
-            return SparseImageReader(raf, blkSz, totalSize, chunkList)
+            return SparseImageReader(source, blkSz, totalSize, chunkList)
         }
 
         private val EMPTY_FILL = ByteArray(4)
@@ -352,7 +440,7 @@ object SuperImageEngine {
     const val LIVE_SUPER_BLOCK_DEV = "/dev/block/by-name/super"
 
     private const val TAG = "SuperImageEngine"
-    private const val LIVE_SUPER_HEADER_READ_BYTES = 4L * 1024L * 1024L
+    private const val LIVE_SUPER_HEADER_READ_BYTES = 8L * 1024L * 1024L
 
     private val LIVE_SUPER_CANDIDATES = listOf(
         LIVE_SUPER_BLOCK_DEV,
@@ -416,27 +504,65 @@ object SuperImageEngine {
         }.getOrDefault(false)
     }
 
-    suspend fun inspectSuperImage(path: String, slotIndex: Int = 0): Result<SuperImageInfo> =
+    suspend fun inspectSuperImage(
+        path: String,
+        slotIndex: Int = 0,
+        backend: PrivilegedBackend? = null,
+    ): Result<SuperImageInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val file = File(path)
-                require(file.exists() && file.isFile) { "File not found: $path" }
-                RandomAccessFile(file, "r").use { raf ->
-                    val isSparse = SparseImageReader.isSparse(raf)
-                    val source: RandomAccessImageSource = if (isSparse) {
-                        SparseImageReader.open(raf)
-                    } else {
-                        RawImageSource(raf)
+                val directlyReadable = file.exists() && file.isFile && file.canRead()
+                if (directlyReadable) {
+                    RandomAccessFile(file, "r").use { raf ->
+                        val isSparse = SparseImageReader.isSparse(raf)
+                        val source: RandomAccessImageSource = if (isSparse) {
+                            SparseImageReader.open(raf)
+                        } else {
+                            RawImageSource(raf)
+                        }
+                        parseLpMetadata(
+                            source = source,
+                            sourcePath = path,
+                            displayName = file.name,
+                            format = if (isSparse) SuperImageFormat.SPARSE else SuperImageFormat.RAW,
+                            fileSizeBytes = file.length(),
+                            requestedSlot = slotIndex,
+                            probeFsFromSource = true,
+                        )
                     }
-                    parseLpMetadata(
-                        source = source,
-                        sourcePath = path,
-                        displayName = file.name,
-                        format = if (isSparse) SuperImageFormat.SPARSE else SuperImageFormat.RAW,
-                        fileSizeBytes = file.length(),
-                        requestedSlot = slotIndex,
-                        probeFsFromSource = true,
+                } else if (backend?.capabilities?.value?.hasRoot == true) {
+                    val useDaemon = backend.ensureRootDaemon()
+                    if (!useDaemon) {
+                        throw SecurityException("Root daemon is required to inspect Root-only super image: $path")
+                    }
+                    val st = backend.rootDaemonClient.stat(path).getOrThrow()
+                    require(st.exists && !st.isDir) { "File not found: $path" }
+                    val rawSource = RootDaemonImageSource(
+                        client = backend.rootDaemonClient,
+                        path = path,
+                        logicalSize = st.size,
                     )
+                    val isSparse = SparseImageReader.isSparse(rawSource)
+                    val source: RandomAccessImageSource = if (isSparse) {
+                        SparseImageReader.open(rawSource)
+                    } else {
+                        rawSource
+                    }
+                    source.use { src ->
+                        parseLpMetadata(
+                            source = src,
+                            sourcePath = path,
+                            displayName = file.name,
+                            format = if (isSparse) SuperImageFormat.SPARSE else SuperImageFormat.RAW,
+                            fileSizeBytes = st.size,
+                            requestedSlot = slotIndex,
+                            probeFsFromSource = true,
+                        )
+                    }
+                } else {
+                    require(file.exists() && file.isFile) { "File not found: $path" }
+                    throw SecurityException("Cannot read super image (Root required): $path")
                 }
             }
         }
@@ -538,10 +664,16 @@ object SuperImageEngine {
                             part.copy(detectedFs = detected, currentMountPoint = mountPoint)
                         }
                     }
+                    val activeSnapshot = detectActiveSnapshot(
+                        backend = backend,
+                        useDaemon = true,
+                        mapperNames = probe.mappers.map { it.name },
+                    )
                     return@runCatching parsed.copy(
                         totalSizeBytes = if (superSize > 0L) superSize else parsed.totalSizeBytes,
                         partitions = probedPartitions,
                         activeSlotIndex = detectedActiveSlot,
+                        hasActiveSnapshot = activeSnapshot,
                     )
                 }
                 val err = probeRes.exceptionOrNull()
@@ -556,7 +688,7 @@ object SuperImageEngine {
             val qSuper = PrivilegedBackend.shellQuote(liveSuperDev)
             val metaScript = """
                 if [ ! -e $qSuper ]; then echo 'NO_SUPER'; exit 2; fi
-                dd if=$qSuper of=$qTmp bs=4096 count=1024 status=none && chmod 644 $qTmp || exit 3
+                dd if=$qSuper of=$qTmp bs=4096 count=2048 status=none && chmod 644 $qTmp || exit 3
                 real=$(readlink -f $qSuper 2>/dev/null || echo $qSuper)
                 base="${'$'}{real##*/}"
                 if [ -r "/sys/class/block/${'$'}base/size" ] && read sec < "/sys/class/block/${'$'}base/size" 2>/dev/null; then
@@ -630,15 +762,58 @@ object SuperImageEngine {
                         part.copy(detectedFs = fs, currentMountPoint = mountPoint)
                     }
                 }
+                val activeSnapshot = detectActiveSnapshot(
+                    backend = backend,
+                    useDaemon = useDaemon,
+                    mapperNames = shellProbe.mapperRealPaths.keys,
+                )
                 parsed.copy(
                     totalSizeBytes = if (superSize > 0L) superSize else parsed.totalSizeBytes,
                     partitions = probedPartitions,
                     activeSlotIndex = detectedActiveSlot,
+                    hasActiveSnapshot = activeSnapshot,
                 )
             } finally {
                 runCatching { tmpFile.delete() }
             }
         }
+    }
+
+    private suspend fun detectActiveSnapshot(
+        backend: PrivilegedBackend,
+        useDaemon: Boolean,
+        mapperNames: Collection<String>,
+    ): Boolean {
+        if (mapperNames.any { n ->
+                val lower = n.lowercase(Locale.ROOT)
+                lower.endsWith("-cow") || lower.endsWith("-cow-img") || lower.contains("-snapshot")
+            }
+        ) {
+            return true
+        }
+        val stateText = if (useDaemon) {
+            backend.rootDaemonClient.readFile("/metadata/ota/snapshot_state", 0L, 4096)
+                .getOrNull()?.data?.toString(Charsets.UTF_8).orEmpty()
+        } else {
+            backend.runRoot("cat /metadata/ota/snapshot_state 2>/dev/null || true", timeoutSec = 5L).stdout
+        }
+        if (stateText.isNotBlank()) {
+            val lower = stateText.lowercase(Locale.ROOT)
+            if (lower.contains("initiated") || lower.contains("unverified") || lower.contains("merging") ||
+                lower.contains("merge_needs_reboot") || lower.contains("cow")
+            ) {
+                if (!lower.contains("merge_completed") && !lower.contains("none")) {
+                    return true
+                }
+            }
+        }
+        val hasSnapshotFiles = if (useDaemon) {
+            backend.rootDaemonClient.listDir("/metadata/ota/snapshots", includeHidden = false)
+                .getOrNull()?.any { it.name != "." && it.name != ".." } == true
+        } else {
+            backend.runRoot("ls -A /metadata/ota/snapshots 2>/dev/null || true", timeoutSec = 5L).stdout.isNotBlank()
+        }
+        return hasSnapshotFiles
     }
 
     private suspend fun resolveLiveSuperBlockDev(
@@ -1018,9 +1193,11 @@ object SuperImageEngine {
             return null
         }
 
+        var fallbackFromSlot = -1
         var tables = tryLoadSlot(slot)
         if (tables == null && slot != 0) {
             Log.w(TAG, "LpMetadataHeader magic not found or truncated in slot $slot ($sourcePath); falling back to slot 0")
+            fallbackFromSlot = slot
             slot = 0
             tables = tryLoadSlot(0)
         }
@@ -1164,6 +1341,7 @@ object SuperImageEngine {
             groups = groups,
             blockDevices = blockDevices,
             partitions = partitions,
+            fallbackFromSlot = fallbackFromSlot,
         )
     }
 
@@ -1199,12 +1377,38 @@ object SuperImageEngine {
             }
 
             val total = partition.sizeBytes
-            RandomAccessFile(File(superInfo.sourcePath), "r").use { raf ->
-                val source: RandomAccessImageSource = if (superInfo.format == SuperImageFormat.SPARSE) {
-                    SparseImageReader.open(raf)
-                } else {
-                    RawImageSource(raf)
+            val srcFile = File(superInfo.sourcePath)
+            val directlyReadable = srcFile.exists() && srcFile.isFile && srcFile.canRead()
+            val openedSource: RandomAccessImageSource = if (directlyReadable) {
+                val raf = RandomAccessFile(srcFile, "r")
+                try {
+                    if (superInfo.format == SuperImageFormat.SPARSE) {
+                        SparseImageReader.open(raf)
+                    } else {
+                        RawImageSource(raf)
+                    }
+                } catch (t: Throwable) {
+                    runCatching { raf.close() }
+                    throw t
                 }
+            } else if (backend?.capabilities?.value?.hasRoot == true && backend.ensureRootDaemon()) {
+                val st = backend.rootDaemonClient.stat(superInfo.sourcePath).getOrThrow()
+                require(st.exists && !st.isDir) { "File not found: ${superInfo.sourcePath}" }
+                val rawSource = RootDaemonImageSource(
+                    client = backend.rootDaemonClient,
+                    path = superInfo.sourcePath,
+                    logicalSize = st.size,
+                )
+                if (superInfo.format == SuperImageFormat.SPARSE) {
+                    SparseImageReader.open(rawSource)
+                } else {
+                    rawSource
+                }
+            } else {
+                throw SecurityException("Cannot read super image: ${superInfo.sourcePath}")
+            }
+
+            openedSource.use { source ->
                 val buf = ByteArray(1024 * 1024)
                 val zeroBuf = ByteArray(1024 * 1024)
                 var written = 0L
@@ -1318,6 +1522,64 @@ object SuperImageEngine {
                 runCatching { destFile.delete() }
                 if (err is CancellationException) throw err
                 if (err is RootDaemonException) throw err
+            } else {
+                // Multi-extent or zero-extent unmapped partition: stream each extent in 4 MiB chunks via rootd
+                val chunkBytes = 4 * 1024 * 1024
+                val zeroBuf = ByteArray(1024 * 1024)
+                var written = 0L
+                try {
+                    FileOutputStream(destFile).use { out ->
+                        for (ext in partition.extents) {
+                            coroutineContext.ensureActive()
+                            var rem = ext.sizeBytes
+                            if (ext.isZero) {
+                                while (rem > 0L) {
+                                    coroutineContext.ensureActive()
+                                    val n = minOf(rem, zeroBuf.size.toLong()).toInt()
+                                    out.write(zeroBuf, 0, n)
+                                    written += n
+                                    rem -= n
+                                    emitThrottled(written, total)
+                                }
+                            } else {
+                                var srcOff = ext.targetData * LP_SECTOR_SIZE
+                                while (rem > 0L) {
+                                    coroutineContext.ensureActive()
+                                    val want = minOf(rem, chunkBytes.toLong()).toInt()
+                                    val readRes = backend.rootDaemonClient.readFile(
+                                        path = superDevPath,
+                                        offset = srcOff,
+                                        maxBytes = want,
+                                    ).getOrThrow()
+                                    val data = readRes.data
+                                    if (data.isNotEmpty()) {
+                                        out.write(data)
+                                    }
+                                    if (data.size < want) {
+                                        var pad = want - data.size
+                                        while (pad > 0) {
+                                            val z = minOf(pad, zeroBuf.size)
+                                            out.write(zeroBuf, 0, z)
+                                            pad -= z
+                                        }
+                                    }
+                                    srcOff += want
+                                    written += want
+                                    rem -= want
+                                    emitThrottled(written, total)
+                                }
+                            }
+                        }
+                        out.flush()
+                    }
+                    emitThrottled(total, total, force = true)
+                    return@coroutineScope destFile
+                } catch (t: Throwable) {
+                    runCatching { destFile.delete() }
+                    if (t is CancellationException) throw t
+                    if (t is RootDaemonException) throw t
+                    Log.w(TAG, "Multi-extent rootd stream failed for ${partition.name}: ${t.message}; falling back to shell dd")
+                }
             }
         }
 
@@ -1348,10 +1610,18 @@ object SuperImageEngine {
                     append("rm -f $qDst && ")
                     var outSector = 0L
                     for (ext in partition.extents) {
+                        val alignedSectors = longArrayOf(8192L, 2048L, 128L, 8L, 1L).first { step ->
+                            (outSector % step == 0L) && (ext.numSectors % step == 0L) &&
+                                (ext.isZero || ext.targetData % step == 0L)
+                        }
+                        val bs = alignedSectors * LP_SECTOR_SIZE
+                        val seekBlocks = outSector / alignedSectors
+                        val countBlocks = ext.numSectors / alignedSectors
                         if (ext.isZero) {
-                            append("dd if=/dev/zero of=$qDst bs=512 seek=$outSector count=${ext.numSectors} conv=notrunc status=none && ")
+                            append("dd if=/dev/zero of=$qDst bs=$bs seek=$seekBlocks count=$countBlocks conv=notrunc status=none && ")
                         } else {
-                            append("dd if=$qSuper of=$qDst bs=512 skip=${ext.targetData} seek=$outSector count=${ext.numSectors} conv=notrunc status=none && ")
+                            val skipBlocks = ext.targetData / alignedSectors
+                            append("dd if=$qSuper of=$qDst bs=$bs skip=$skipBlocks seek=$seekBlocks count=$countBlocks conv=notrunc status=none && ")
                         }
                         outSector += ext.numSectors
                     }
@@ -1490,13 +1760,17 @@ object SuperImageEngine {
                     }
                     if (caps.hasRoot) {
                         val dmTable = buildDmTable(partition)
-                        return@runCatching backend.mountRawMultiExtentViaDm(
+                        val dmRes = backend.mountRawMultiExtentViaDm(
                             backingPath = superInfo.sourcePath,
                             displayName = partition.name,
                             dmTableLines = dmTable,
                             fsTypeHint = fsHint,
                             backingIsBlockDevice = false,
-                        ).getOrThrow()
+                        )
+                        dmRes.getOrNull()?.let { return@runCatching it }
+                        val dmErr = dmRes.exceptionOrNull()
+                        if (dmErr is CancellationException) throw dmErr
+                        Log.w(TAG, "mountRawMultiExtentViaDm failed for raw super ${partition.name}: ${dmErr?.message}; falling back to cache extract")
                     }
                 }
             }

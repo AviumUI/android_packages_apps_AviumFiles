@@ -45,6 +45,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #if defined(__ANDROID__) && !defined(AVIUM_ROOTD_STATIC)
@@ -171,6 +172,22 @@ bool write_exact(int fd, const uint8_t* buf, size_t len) {
     return true;
 }
 
+int write_exact_errno(int fd, const uint8_t* buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = ::write(fd, buf + off, len - off);
+        if (w > 0) {
+            off += static_cast<size_t>(w);
+        } else if (w < 0) {
+            if (errno == EINTR) continue;
+            return errno;
+        } else {
+            return EIO;
+        }
+    }
+    return 0;
+}
+
 std::string trim_trailing(std::string s) {
     while (!s.empty()) {
         char c = s.back();
@@ -226,6 +243,113 @@ std::string path_basename(const std::string& path) {
 bool starts_with(const std::string& s, const char* prefix) {
     size_t n = std::strlen(prefix);
     return s.size() >= n && std::memcmp(s.data(), prefix, n) == 0;
+}
+
+bool is_all_digits(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+std::string resolve_lower_fs_path(const std::string& path) {
+    if (path.empty()) return path;
+
+    auto exists_candidate = [](const std::string& cand) -> bool {
+        struct stat st{};
+        return ::lstat(cand.c_str(), &st) == 0;
+    };
+
+    // 1. /sdcard or /sdcard/... -> /data/media/0[/...]
+    if (path == "/sdcard") {
+        std::string cand = "/data/media/0";
+        if (exists_candidate(cand)) return cand;
+    } else if (path.compare(0, 8, "/sdcard/") == 0) {
+        std::string cand = "/data/media/0" + path.substr(7);
+        if (exists_candidate(cand)) return cand;
+    }
+
+    // 2. /storage/self/primary or /storage/self/primary/... -> /data/media/0[/...]
+    constexpr const char* kSelfPrimary = "/storage/self/primary";
+    constexpr size_t kSelfPrimaryLen = 21;
+    if (path == kSelfPrimary) {
+        std::string cand = "/data/media/0";
+        if (exists_candidate(cand)) return cand;
+    } else if (path.size() > kSelfPrimaryLen &&
+               path.compare(0, kSelfPrimaryLen, kSelfPrimary) == 0 &&
+               path[kSelfPrimaryLen] == '/') {
+        std::string cand = "/data/media/0" + path.substr(kSelfPrimaryLen);
+        if (exists_candidate(cand)) return cand;
+    }
+
+    // 3. /storage/emulated/<digits>[/...] -> /data/media/<digits>[/...]
+    constexpr const char* kEmulatedPrefix = "/storage/emulated/";
+    constexpr size_t kEmulatedPrefixLen = 18;
+    if (path.size() > kEmulatedPrefixLen &&
+        path.compare(0, kEmulatedPrefixLen, kEmulatedPrefix) == 0) {
+        size_t slash = path.find('/', kEmulatedPrefixLen);
+        std::string user_id = (slash == std::string::npos)
+            ? path.substr(kEmulatedPrefixLen)
+            : path.substr(kEmulatedPrefixLen, slash - kEmulatedPrefixLen);
+        if (is_all_digits(user_id)) {
+            std::string tail = (slash == std::string::npos) ? std::string() : path.substr(slash);
+            std::string cand = "/data/media/" + user_id + tail;
+            if (exists_candidate(cand)) return cand;
+        }
+    }
+
+    // 4. /storage/<uuid>[/...] (uuid != "emulated" && uuid != "self")
+    //    -> /mnt/media_rw/<uuid>[/...] (fallback: /mnt/pass_through/0/<uuid>[/...])
+    constexpr const char* kStoragePrefix = "/storage/";
+    constexpr size_t kStoragePrefixLen = 9;
+    if (path.size() > kStoragePrefixLen &&
+        path.compare(0, kStoragePrefixLen, kStoragePrefix) == 0) {
+        size_t slash = path.find('/', kStoragePrefixLen);
+        std::string vol = (slash == std::string::npos)
+            ? path.substr(kStoragePrefixLen)
+            : path.substr(kStoragePrefixLen, slash - kStoragePrefixLen);
+        if (!vol.empty() && vol != "emulated" && vol != "self") {
+            std::string tail = (slash == std::string::npos) ? std::string() : path.substr(slash);
+            std::string cand1 = "/mnt/media_rw/" + vol + tail;
+            if (exists_candidate(cand1)) return cand1;
+            std::string cand2 = "/mnt/pass_through/0/" + vol + tail;
+            if (exists_candidate(cand2)) return cand2;
+        }
+    }
+
+    return path;
+}
+
+std::string resolve_lower_fs_path_for_create(const std::string& path) {
+    if (path.empty()) return path;
+    std::string direct = resolve_lower_fs_path(path);
+    if (direct != path) return direct;
+
+    std::string trimmed = path;
+    while (trimmed.size() > 1 && trimmed.back() == '/') {
+        trimmed.pop_back();
+    }
+
+    std::string cur = trimmed;
+    std::string suffix;
+    while (true) {
+        auto slash = cur.find_last_of('/');
+        if (slash == std::string::npos || slash == 0) break;
+        std::string base = cur.substr(slash + 1);
+        std::string parent = cur.substr(0, slash);
+        suffix = "/" + base + suffix;
+
+        std::string lower_parent = resolve_lower_fs_path(parent);
+        if (lower_parent != parent) {
+            struct stat st{};
+            if (::stat(lower_parent.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                return lower_parent + suffix;
+            }
+        }
+        cur = parent;
+    }
+    return path;
 }
 
 // ============================================================================
@@ -474,7 +598,13 @@ struct ClientConn {
     bool send_frame(uint32_t req_id, uint16_t opcode, uint16_t flags,
                     const uint8_t* payload, size_t len) {
         if (closed.load(std::memory_order_acquire)) return false;
-        if (len > ROOTD_MAX_PAYLOAD) return false;
+        if (len > ROOTD_MAX_PAYLOAD) {
+            if ((flags & FLAG_ERROR) == 0) {
+                return send_error(req_id, opcode, EMSGSIZE,
+                                  "Response exceeds 16 MiB frame limit");
+            }
+            return false;
+        }
         FrameHeader hdr;
         hdr.magic = ROOTD_MAGIC;
         hdr.req_id = req_id;
@@ -533,7 +663,11 @@ void handle_list_dir(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
         return;
     }
 
-    int dirfd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    std::string target_path = resolve_lower_fs_path(path);
+    int dirfd = ::open(target_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0 && target_path != path) {
+        dirfd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
     if (dirfd < 0) {
         int e = errno;
         conn->send_error(req_id, OP_LIST_DIR, e, std::strerror(e));
@@ -631,29 +765,34 @@ void handle_stat(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
         return;
     }
 
+    std::string target_path = resolve_lower_fs_path(path);
     struct stat st{};
-    if (::lstat(path.c_str(), &st) != 0) {
-        int e = errno;
-        if (e == ENOENT || e == ENOTDIR) {
-            BinWriter w(64);
-            w.write_u8(0);  // exists
-            w.write_u8(0);  // isDir
-            w.write_u8(0);  // isSymlink
-            w.write_u8(0);  // isBlockDev
-            w.write_i64(0);
-            w.write_i64(0);
-            w.write_u32(0);
-            w.write_u32(0);
-            w.write_u32(0);
-            w.write_str("");
-            conn->send_frame(req_id, OP_STAT, FLAG_FINAL, w.bytes());
+    if (::lstat(target_path.c_str(), &st) != 0) {
+        if (target_path != path && ::lstat(path.c_str(), &st) == 0) {
+            target_path = path;
+        } else {
+            int e = errno;
+            if (e == ENOENT || e == ENOTDIR) {
+                BinWriter w(64);
+                w.write_u8(0);  // exists
+                w.write_u8(0);  // isDir
+                w.write_u8(0);  // isSymlink
+                w.write_u8(0);  // isBlockDev
+                w.write_i64(0);
+                w.write_i64(0);
+                w.write_u32(0);
+                w.write_u32(0);
+                w.write_u32(0);
+                w.write_str("");
+                conn->send_frame(req_id, OP_STAT, FLAG_FINAL, w.bytes());
+                return;
+            }
+            conn->send_error(req_id, OP_STAT, e, std::strerror(e));
             return;
         }
-        conn->send_error(req_id, OP_STAT, e, std::strerror(e));
-        return;
     }
 
-    std::string real_path = resolve_realpath(path);
+    std::string real_path = resolve_realpath(target_path);
     uint8_t is_dir = S_ISDIR(st.st_mode) ? 1u : 0u;
     uint8_t is_symlink = S_ISLNK(st.st_mode) ? 1u : 0u;
     uint8_t is_block_dev = S_ISBLK(st.st_mode) ? 1u : 0u;
@@ -663,7 +802,7 @@ void handle_stat(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
         size = get_block_dev_size(real_path);
     } else if (is_symlink) {
         struct stat tst{};
-        if (::stat(path.c_str(), &tst) == 0) {
+        if (::stat(target_path.c_str(), &tst) == 0) {
             if (S_ISDIR(tst.st_mode)) {
                 is_dir = 1u;
             } else if (S_ISBLK(tst.st_mode)) {
@@ -701,7 +840,12 @@ void handle_read_file(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
     }
 
     uint32_t limit = std::min(max_bytes, kMaxReadFileBytes);
-    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    std::string target_path = resolve_lower_fs_path(path);
+    int fd = ::open(target_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0 && target_path != path) {
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) target_path = path;
+    }
     if (fd < 0) {
         int e = errno;
         conn->send_error(req_id, OP_READ_FILE, e, std::strerror(e));
@@ -717,7 +861,7 @@ void handle_read_file(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
     }
 
     int64_t total_size = S_ISBLK(st.st_mode)
-                             ? get_block_dev_size_fd(fd, resolve_realpath(path))
+                             ? get_block_dev_size_fd(fd, resolve_realpath(target_path))
                              : static_cast<int64_t>(st.st_size);
 
     std::vector<uint8_t> data;
@@ -809,7 +953,14 @@ void handle_copy_file(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
         return;
     }
 
-    int sfd = ::open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
+    std::string resolved_src = resolve_lower_fs_path(src_path);
+    std::string resolved_dst = resolve_lower_fs_path_for_create(dst_path);
+
+    int sfd = ::open(resolved_src.c_str(), O_RDONLY | O_CLOEXEC);
+    if (sfd < 0 && resolved_src != src_path) {
+        sfd = ::open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (sfd >= 0) resolved_src = src_path;
+    }
     if (sfd < 0) {
         int e = errno;
         conn->send_error(req_id, OP_COPY_FILE, e, std::strerror(e));
@@ -826,7 +977,7 @@ void handle_copy_file(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
 
     // Refuse copying a regular file onto itself before O_TRUNC destroys it.
     struct stat dst_pre{};
-    if (::stat(dst_path.c_str(), &dst_pre) == 0 &&
+    if (::stat(resolved_dst.c_str(), &dst_pre) == 0 &&
         S_ISREG(sst.st_mode) && S_ISREG(dst_pre.st_mode) &&
         sst.st_dev == dst_pre.st_dev && sst.st_ino == dst_pre.st_ino) {
         ::close(sfd);
@@ -835,7 +986,7 @@ void handle_copy_file(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
     }
 
     int64_t src_total = S_ISBLK(sst.st_mode)
-                            ? get_block_dev_size_fd(sfd, resolve_realpath(src_path))
+                            ? get_block_dev_size_fd(sfd, resolve_realpath(resolved_src))
                             : static_cast<int64_t>(sst.st_size);
 
     int64_t bytes_to_copy = -1;
@@ -853,7 +1004,11 @@ void handle_copy_file(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
         }
     }
 
-    int dfd = ::open(dst_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int dfd = ::open(resolved_dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (dfd < 0 && resolved_dst != dst_path) {
+        dfd = ::open(dst_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (dfd >= 0) resolved_dst = dst_path;
+    }
     if (dfd < 0) {
         int e = errno;
         ::close(sfd);
@@ -943,7 +1098,7 @@ void handle_copy_file(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
     }
     if (chown_uid >= 0 && chown_gid >= 0) {
         if (::fchown(dfd, static_cast<uid_t>(chown_uid), static_cast<gid_t>(chown_gid)) != 0) {
-            log_msg(LogLevel::Warn, "fchown failed on %s: %s", dst_path.c_str(), std::strerror(errno));
+            log_msg(LogLevel::Warn, "fchown failed on %s: %s", resolved_dst.c_str(), std::strerror(errno));
         }
     }
     ::fsync(dfd);
@@ -1064,6 +1219,125 @@ int delete_recursive_path(const std::string& raw_path) {
     return (::rmdir(path.c_str()) == 0) ? 0 : errno;
 }
 
+int chmod_recursive_dirfd(int dirfd, mode_t mode, int depth) {
+    if (depth > 128) return ELOOP;
+    int dupfd = ::fcntl(dirfd, F_DUPFD_CLOEXEC, 0);
+    if (dupfd < 0) return errno;
+    DIR* dir = ::fdopendir(dupfd);
+    if (!dir) {
+        int e = errno;
+        ::close(dupfd);
+        return e;
+    }
+
+    int err = 0;
+    struct dirent* de = nullptr;
+    while ((de = ::readdir(dir)) != nullptr) {
+        const char* name = de->d_name;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+            continue;
+        }
+        struct stat st{};
+        if (::fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
+            err = errno;
+            break;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            continue;  // Never follow symlinks
+        }
+        if (S_ISDIR(st.st_mode)) {
+            int child_fd = ::openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (child_fd < 0) {
+                err = errno;
+                break;
+            }
+            err = chmod_recursive_dirfd(child_fd, mode, depth + 1);
+            if (err == 0 && ::fchmod(child_fd, mode) != 0) {
+                err = errno;
+            }
+            ::close(child_fd);
+            if (err != 0) break;
+        } else {
+            if (::fchmodat(dirfd, name, mode, 0) != 0) {
+                err = errno;
+                break;
+            }
+        }
+    }
+    ::closedir(dir);
+    return err;
+}
+
+int chmod_recursive_path(const std::string& path, mode_t mode) {
+    if (path.empty()) return EINVAL;
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0) {
+        return errno;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        return 0;  // Never follow symlinks
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return (::chmod(path.c_str(), mode) == 0) ? 0 : errno;
+    }
+    int dirfd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirfd < 0) return errno;
+    int err = chmod_recursive_dirfd(dirfd, mode, 0);
+    if (err == 0 && ::fchmod(dirfd, mode) != 0) {
+        err = errno;
+    }
+    ::close(dirfd);
+    return err;
+}
+
+int chown_recursive_dirfd(int dirfd, uid_t uid, gid_t gid, int depth) {
+    if (depth > 128) return ELOOP;
+    int dupfd = ::fcntl(dirfd, F_DUPFD_CLOEXEC, 0);
+    if (dupfd < 0) return errno;
+    DIR* dir = ::fdopendir(dupfd);
+    if (!dir) {
+        int e = errno;
+        ::close(dupfd);
+        return e;
+    }
+
+    int err = 0;
+    struct dirent* de = nullptr;
+    while ((de = ::readdir(dir)) != nullptr) {
+        const char* name = de->d_name;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+            continue;
+        }
+        struct stat st{};
+        if (::fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
+            err = errno;
+            break;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            int child_fd = ::openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (child_fd < 0) {
+                err = errno;
+                break;
+            }
+            err = chown_recursive_dirfd(child_fd, uid, gid, depth + 1);
+            if (err == 0 && ::fchown(child_fd, uid, gid) != 0) {
+                err = errno;
+            }
+            ::close(child_fd);
+            if (err != 0) break;
+        } else {
+            if (::fchownat(dirfd, name, uid, gid, AT_SYMLINK_NOFOLLOW) != 0) {
+                err = errno;
+                break;
+            }
+        }
+    }
+    ::closedir(dir);
+    return err;
+}
+
 void handle_file_op(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
                     const std::vector<uint8_t>& payload) {
     BinReader r(payload);
@@ -1079,27 +1353,57 @@ void handle_file_op(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
     int err = 0;
     switch (sub_op) {
         case FILE_OP_MKDIR_P: {
+            std::string target1 = resolve_lower_fs_path_for_create(path1);
             mode_t m = mode != 0 ? static_cast<mode_t>(mode) : static_cast<mode_t>(0755);
-            err = mkdir_p_impl(path1, m);
+            err = mkdir_p_impl(target1, m);
             break;
         }
         case FILE_OP_DELETE_RECURSIVE: {
-            err = delete_recursive_path(path1);
+            std::string target1 = resolve_lower_fs_path(path1);
+            err = delete_recursive_path(target1);
             break;
         }
         case FILE_OP_RENAME: {
             if (path1.empty() || path2.empty()) {
                 err = EINVAL;
-            } else if (::rename(path1.c_str(), path2.c_str()) != 0) {
-                err = errno;
+            } else {
+                std::string target1 = resolve_lower_fs_path(path1);
+                std::string target2 = resolve_lower_fs_path_for_create(path2);
+                if (::rename(target1.c_str(), target2.c_str()) != 0) {
+                    err = errno;
+                }
             }
             break;
         }
         case FILE_OP_CHMOD: {
             if (path1.empty()) {
                 err = EINVAL;
-            } else if (::chmod(path1.c_str(), static_cast<mode_t>(mode)) != 0) {
-                err = errno;
+            } else {
+                std::string target1 = resolve_lower_fs_path(path1);
+                if (::chmod(target1.c_str(), static_cast<mode_t>(mode)) != 0) {
+                    err = errno;
+                }
+            }
+            break;
+        }
+        case FILE_OP_CHMOD_RECURSIVE: {
+            if (path1.empty()) {
+                err = EINVAL;
+            } else {
+                std::string target1 = resolve_lower_fs_path(path1);
+                err = chmod_recursive_path(target1, static_cast<mode_t>(mode));
+            }
+            break;
+        }
+        case FILE_OP_SET_SELINUX: {
+            if (path1.empty() || path2.empty()) {
+                err = EINVAL;
+            } else {
+                std::string target1 = resolve_lower_fs_path(path1);
+                if (::lsetxattr(target1.c_str(), "security.selinux",
+                                path2.c_str(), path2.size() + 1, 0) != 0) {
+                    err = errno;
+                }
             }
             break;
         }
@@ -1113,6 +1417,210 @@ void handle_file_op(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
         return;
     }
     conn->send_frame(req_id, OP_FILE_OP, FLAG_FINAL, nullptr, 0);
+}
+
+void handle_write_file(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
+                       const std::vector<uint8_t>& payload) {
+    BinReader r(payload);
+    std::string path;
+    std::vector<uint8_t> data;
+    uint32_t chmod_mode = 0;
+    int32_t chown_uid = -1;
+    int32_t chown_gid = -1;
+    if (!r.read_str(path) || !r.read_bytes(data) ||
+        !r.read_u32(chmod_mode) || !r.read_i32(chown_uid) || !r.read_i32(chown_gid) ||
+        path.empty()) {
+        conn->send_error(req_id, OP_WRITE_FILE, EINVAL, "Malformed OP_WRITE_FILE request");
+        return;
+    }
+
+    std::string target_path = resolve_lower_fs_path_for_create(path);
+
+    struct stat existing_st{};
+    bool existed = (::stat(target_path.c_str(), &existing_st) == 0);
+
+    mode_t final_mode = (chmod_mode != 0)
+                            ? static_cast<mode_t>(chmod_mode)
+                            : (existed ? (existing_st.st_mode & 07777) : static_cast<mode_t>(0644));
+    bool want_chown = (chown_uid >= 0 || chown_gid >= 0 || existed);
+    uid_t final_uid = (chown_uid >= 0)
+                          ? static_cast<uid_t>(chown_uid)
+                          : (existed ? existing_st.st_uid : static_cast<uid_t>(-1));
+    gid_t final_gid = (chown_gid >= 0)
+                          ? static_cast<gid_t>(chown_gid)
+                          : (existed ? existing_st.st_gid : static_cast<gid_t>(-1));
+
+    // Preserve existing SELinux context across atomic rename if present.
+    std::string existing_selinux;
+    if (existed) {
+        char ctx_buf[512];
+        ssize_t ctx_len = ::lgetxattr(target_path.c_str(), "security.selinux", ctx_buf, sizeof(ctx_buf));
+        if (ctx_len > 0) {
+            existing_selinux.assign(ctx_buf, static_cast<size_t>(ctx_len));
+        }
+    }
+
+    bool is_special = starts_with(target_path, "/proc/") ||
+                      starts_with(target_path, "/sys/") ||
+                      starts_with(target_path, "/dev/") ||
+                      (existed && !S_ISREG(existing_st.st_mode));
+
+    bool atomic_done = false;
+    if (!is_special) {
+        auto slash = target_path.find_last_of('/');
+        std::string parent_dir = (slash == std::string::npos)
+                                     ? "."
+                                     : (slash == 0 ? "/" : target_path.substr(0, slash));
+        std::string tmp_path = parent_dir + "/.avium_write_" +
+                               std::to_string(::getpid()) + "_" +
+                               std::to_string(req_id) + "_" +
+                               std::to_string(now_mono_ms()) + ".tmp";
+        int tfd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, final_mode);
+        if (tfd >= 0) {
+            int werr = data.empty() ? 0 : write_exact_errno(tfd, data.data(), data.size());
+            if (werr != 0) {
+                ::close(tfd);
+                ::unlink(tmp_path.c_str());
+                conn->send_error(req_id, OP_WRITE_FILE, werr, std::strerror(werr));
+                return;
+            }
+            ::fchmod(tfd, final_mode);
+            if (want_chown) {
+                if (::fchown(tfd, final_uid, final_gid) != 0) {
+                    log_msg(LogLevel::Warn, "fchown failed on %s: %s",
+                            tmp_path.c_str(), std::strerror(errno));
+                }
+            }
+            if (!existing_selinux.empty()) {
+                ::fsetxattr(tfd, "security.selinux",
+                            existing_selinux.data(), existing_selinux.size(), 0);
+            }
+            ::fsync(tfd);
+            ::close(tfd);
+            if (::rename(tmp_path.c_str(), target_path.c_str()) == 0) {
+                atomic_done = true;
+            } else {
+                int rerr = errno;
+                ::unlink(tmp_path.c_str());
+                if (rerr != EROFS && rerr != EACCES && rerr != EPERM && rerr != EXDEV && rerr != EBUSY) {
+                    conn->send_error(req_id, OP_WRITE_FILE, rerr, std::strerror(rerr));
+                    return;
+                }
+            }
+        }
+    }
+
+    if (!atomic_done) {
+        int fd = ::open(target_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, final_mode);
+        if (fd < 0 && (is_special || existed)) {
+            fd = ::open(target_path.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+        }
+        if (fd < 0 && (is_special || existed)) {
+            fd = ::open(target_path.c_str(), O_WRONLY | O_CLOEXEC);
+        }
+        if (fd < 0 && target_path != path) {
+            fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, final_mode);
+        }
+        if (fd < 0) {
+            int e = errno;
+            conn->send_error(req_id, OP_WRITE_FILE, e, std::strerror(e));
+            return;
+        }
+        int werr = data.empty() ? 0 : write_exact_errno(fd, data.data(), data.size());
+        if (werr != 0) {
+            ::close(fd);
+            conn->send_error(req_id, OP_WRITE_FILE, werr, std::strerror(werr));
+            return;
+        }
+        if (!is_special) {
+            if (chmod_mode != 0 || !existed) {
+                ::fchmod(fd, final_mode);
+            }
+            if (chown_uid >= 0 || chown_gid >= 0) {
+                if (::fchown(fd, final_uid, final_gid) != 0) {
+                    log_msg(LogLevel::Warn, "fchown failed on %s: %s",
+                            target_path.c_str(), std::strerror(errno));
+                }
+            }
+            ::fsync(fd);
+        }
+        ::close(fd);
+    }
+
+    BinWriter w(8);
+    w.write_i64(static_cast<int64_t>(data.size()));
+    conn->send_frame(req_id, OP_WRITE_FILE, FLAG_FINAL, w.bytes());
+}
+
+void handle_chown(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
+                  const std::vector<uint8_t>& payload) {
+    BinReader r(payload);
+    std::string path;
+    int32_t uid = -1;
+    int32_t gid = -1;
+    uint8_t recursive = 0;
+    if (!r.read_str(path) || !r.read_i32(uid) || !r.read_i32(gid) || !r.read_u8(recursive) ||
+        path.empty()) {
+        conn->send_error(req_id, OP_CHOWN, EINVAL, "Malformed OP_CHOWN request");
+        return;
+    }
+
+    std::string target = resolve_lower_fs_path(path);
+    uid_t u = (uid < 0) ? static_cast<uid_t>(-1) : static_cast<uid_t>(uid);
+    gid_t g = (gid < 0) ? static_cast<gid_t>(-1) : static_cast<gid_t>(gid);
+
+    int err = 0;
+    if (!recursive) {
+        if (::lchown(target.c_str(), u, g) != 0) {
+            err = errno;
+        }
+    } else {
+        struct stat st{};
+        if (::lstat(target.c_str(), &st) != 0) {
+            err = errno;
+        } else if (!S_ISDIR(st.st_mode)) {
+            if (::lchown(target.c_str(), u, g) != 0) {
+                err = errno;
+            }
+        } else {
+            int dirfd = ::open(target.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (dirfd < 0) {
+                err = errno;
+            } else {
+                err = chown_recursive_dirfd(dirfd, u, g, 0);
+                if (err == 0 && ::fchown(dirfd, u, g) != 0) {
+                    err = errno;
+                }
+                ::close(dirfd);
+            }
+        }
+    }
+
+    if (err != 0) {
+        conn->send_error(req_id, OP_CHOWN, err, std::strerror(err));
+        return;
+    }
+    conn->send_frame(req_id, OP_CHOWN, FLAG_FINAL, nullptr, 0);
+}
+
+void handle_symlink(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
+                    const std::vector<uint8_t>& payload) {
+    BinReader r(payload);
+    std::string target;
+    std::string link_path;
+    if (!r.read_str(target) || !r.read_str(link_path) ||
+        target.empty() || link_path.empty()) {
+        conn->send_error(req_id, OP_SYMLINK, EINVAL, "Malformed OP_SYMLINK request");
+        return;
+    }
+
+    std::string resolved_link = resolve_lower_fs_path_for_create(link_path);
+    if (::symlink(target.c_str(), resolved_link.c_str()) != 0) {
+        int e = errno;
+        conn->send_error(req_id, OP_SYMLINK, e, std::strerror(e));
+        return;
+    }
+    conn->send_frame(req_id, OP_SYMLINK, FLAG_FINAL, nullptr, 0);
 }
 
 bool is_ignored_block_name(const std::string& base) {
@@ -1261,7 +1769,6 @@ void handle_list_dsu(const std::shared_ptr<ClientConn>& conn, uint32_t req_id) {
     };
 
     std::vector<DsuEntry> entries;
-    std::unordered_set<std::string> mapped_names;
     std::unordered_set<std::string> seen_real_paths;
 
     // 1. Live mapped DSU devices under /dev/block/mapper/*_gsi*
@@ -1296,7 +1803,6 @@ void handle_list_dsu(const std::shared_ptr<ClientConn>& conn, uint32_t req_id) {
             if (entry.fs_type.empty()) {
                 entry.fs_type = detect_fs_type(real_path);
             }
-            mapped_names.insert(name);
             seen_real_paths.insert(real_path);
             entries.push_back(std::move(entry));
         }
@@ -1364,9 +1870,6 @@ void handle_list_dsu(const std::shared_ptr<ClientConn>& conn, uint32_t req_id) {
             std::string part_name = fname;
             if (ends_with(part_name, ".img") && part_name.size() > 4) {
                 part_name.resize(part_name.size() - 4);
-            }
-            if (mapped_names.find(part_name) != mapped_names.end()) {
-                continue;
             }
 
             std::string real_path = resolve_realpath(backing_path);
@@ -1574,22 +2077,6 @@ int read_exact_errno(int fd, uint8_t* buf, size_t len, bool& eof_hit) {
     return 0;
 }
 
-int write_exact_errno(int fd, const uint8_t* buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = ::write(fd, buf + off, len - off);
-        if (w > 0) {
-            off += static_cast<size_t>(w);
-        } else if (w < 0) {
-            if (errno == EINTR) continue;
-            return errno;
-        } else {
-            return EIO;
-        }
-    }
-    return 0;
-}
-
 int skip_fd_bytes(int fd, uint64_t count, std::vector<uint8_t>& scratch) {
     if (count == 0) return 0;
     if (count <= static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
@@ -1611,82 +2098,6 @@ int skip_fd_bytes(int fd, uint64_t count, std::vector<uint8_t>& scratch) {
     return 0;
 }
 
-bool is_all_digits(const std::string& s) {
-    if (s.empty()) return false;
-    for (char c : s) {
-        if (c < '0' || c > '9') return false;
-    }
-    return true;
-}
-
-std::string resolve_lower_fs_path(const std::string& path) {
-    if (path.empty()) return path;
-
-    auto exists_candidate = [](const std::string& cand) -> bool {
-        struct stat st{};
-        return ::stat(cand.c_str(), &st) == 0;
-    };
-
-    // 1. /sdcard or /sdcard/... -> /data/media/0[/...]
-    if (path == "/sdcard") {
-        std::string cand = "/data/media/0";
-        if (exists_candidate(cand)) return cand;
-    } else if (path.compare(0, 8, "/sdcard/") == 0) {
-        std::string cand = "/data/media/0" + path.substr(7);
-        if (exists_candidate(cand)) return cand;
-    }
-
-    // 2. /storage/self/primary or /storage/self/primary/... -> /data/media/0[/...]
-    constexpr const char* kSelfPrimary = "/storage/self/primary";
-    constexpr size_t kSelfPrimaryLen = 21;
-    if (path == kSelfPrimary) {
-        std::string cand = "/data/media/0";
-        if (exists_candidate(cand)) return cand;
-    } else if (path.size() > kSelfPrimaryLen &&
-               path.compare(0, kSelfPrimaryLen, kSelfPrimary) == 0 &&
-               path[kSelfPrimaryLen] == '/') {
-        std::string cand = "/data/media/0" + path.substr(kSelfPrimaryLen);
-        if (exists_candidate(cand)) return cand;
-    }
-
-    // 3. /storage/emulated/<digits>[/...] -> /data/media/<digits>[/...]
-    constexpr const char* kEmulatedPrefix = "/storage/emulated/";
-    constexpr size_t kEmulatedPrefixLen = 18;
-    if (path.size() > kEmulatedPrefixLen &&
-        path.compare(0, kEmulatedPrefixLen, kEmulatedPrefix) == 0) {
-        size_t slash = path.find('/', kEmulatedPrefixLen);
-        std::string user_id = (slash == std::string::npos)
-            ? path.substr(kEmulatedPrefixLen)
-            : path.substr(kEmulatedPrefixLen, slash - kEmulatedPrefixLen);
-        if (is_all_digits(user_id)) {
-            std::string tail = (slash == std::string::npos) ? std::string() : path.substr(slash);
-            std::string cand = "/data/media/" + user_id + tail;
-            if (exists_candidate(cand)) return cand;
-        }
-    }
-
-    // 4. /storage/<uuid>[/...] (uuid != "emulated" && uuid != "self")
-    //    -> /mnt/media_rw/<uuid>[/...] (fallback: /mnt/pass_through/0/<uuid>[/...])
-    constexpr const char* kStoragePrefix = "/storage/";
-    constexpr size_t kStoragePrefixLen = 9;
-    if (path.size() > kStoragePrefixLen &&
-        path.compare(0, kStoragePrefixLen, kStoragePrefix) == 0) {
-        size_t slash = path.find('/', kStoragePrefixLen);
-        std::string vol = (slash == std::string::npos)
-            ? path.substr(kStoragePrefixLen)
-            : path.substr(kStoragePrefixLen, slash - kStoragePrefixLen);
-        if (!vol.empty() && vol != "emulated" && vol != "self") {
-            std::string tail = (slash == std::string::npos) ? std::string() : path.substr(slash);
-            std::string cand1 = "/mnt/media_rw/" + vol + tail;
-            if (exists_candidate(cand1)) return cand1;
-            std::string cand2 = "/mnt/pass_through/0/" + vol + tail;
-            if (exists_candidate(cand2)) return cand2;
-        }
-    }
-
-    return path;
-}
-
 void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
                            const std::vector<uint8_t>& payload,
                            const std::shared_ptr<JobCancelState>& cancel) {
@@ -1704,6 +2115,8 @@ void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req
     }
 
     std::string resolved_src = resolve_lower_fs_path(src_path);
+    std::string resolved_dst = resolve_lower_fs_path_for_create(dst_path);
+
     int sfd = ::open(resolved_src.c_str(), O_RDONLY | O_CLOEXEC);
     if (sfd < 0 && resolved_src != src_path) {
         sfd = ::open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -1723,7 +2136,7 @@ void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req
     }
 
     struct stat dst_pre{};
-    if (::stat(dst_path.c_str(), &dst_pre) == 0 &&
+    if (::stat(resolved_dst.c_str(), &dst_pre) == 0 &&
         S_ISREG(sst.st_mode) && S_ISREG(dst_pre.st_mode) &&
         sst.st_dev == dst_pre.st_dev && sst.st_ino == dst_pre.st_ino) {
         ::close(sfd);
@@ -1785,7 +2198,11 @@ void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req
         }
     }
 
-    int dfd = ::open(dst_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int dfd = ::open(resolved_dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (dfd < 0 && resolved_dst != dst_path) {
+        dfd = ::open(dst_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (dfd >= 0) resolved_dst = dst_path;
+    }
     if (dfd < 0) {
         int e = errno;
         ::close(sfd);
@@ -1796,7 +2213,7 @@ void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req
     auto fail_cleanup = [&](int err, const char* msg) {
         ::close(dfd);
         ::close(sfd);
-        ::unlink(dst_path.c_str());
+        ::unlink(resolved_dst.c_str());
         conn->send_error(req_id, OP_UNSPARSE_IMAGE, err, msg);
     };
 
@@ -1885,7 +2302,7 @@ void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req
                     if (!emit_progress_if_due(written_bytes)) {
                         ::close(dfd);
                         ::close(sfd);
-                        ::unlink(dst_path.c_str());
+                        ::unlink(resolved_dst.c_str());
                         return;
                     }
                 }
@@ -1915,7 +2332,7 @@ void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req
                     if (!emit_progress_if_due(written_bytes)) {
                         ::close(dfd);
                         ::close(sfd);
-                        ::unlink(dst_path.c_str());
+                        ::unlink(resolved_dst.c_str());
                         return;
                     }
                 } else {
@@ -1940,7 +2357,7 @@ void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req
                         if (!emit_progress_if_due(written_bytes)) {
                             ::close(dfd);
                             ::close(sfd);
-                            ::unlink(dst_path.c_str());
+                            ::unlink(resolved_dst.c_str());
                             return;
                         }
                     }
@@ -1965,7 +2382,7 @@ void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req
                 if (!emit_progress_if_due(written_bytes)) {
                     ::close(dfd);
                     ::close(sfd);
-                    ::unlink(dst_path.c_str());
+                    ::unlink(resolved_dst.c_str());
                     return;
                 }
                 break;
@@ -1995,14 +2412,14 @@ void handle_unsparse_image(const std::shared_ptr<ClientConn>& conn, uint32_t req
     }
     if (chown_uid >= 0 && chown_gid >= 0) {
         if (::fchown(dfd, static_cast<uid_t>(chown_uid), static_cast<gid_t>(chown_gid)) != 0) {
-            log_msg(LogLevel::Warn, "fchown failed on %s: %s", dst_path.c_str(), std::strerror(errno));
+            log_msg(LogLevel::Warn, "fchown failed on %s: %s", resolved_dst.c_str(), std::strerror(errno));
         }
     }
     ::fsync(dfd);
     ::close(dfd);
     ::close(sfd);
 
-    std::string detected_fs_type = detect_fs_type(dst_path);
+    std::string detected_fs_type = detect_fs_type(resolved_dst);
     uint8_t is_lp_super = (detected_fs_type == "lp_super") ? 1u : 0u;
 
     BinWriter fw(16 + detected_fs_type.size());
@@ -2016,6 +2433,17 @@ bool make_cloexec_pipe(int fds[2]) {
     if (::pipe2(fds, O_CLOEXEC) == 0) return true;
     return false;
 }
+
+#ifndef LOOP_CONFIGURE
+#define LOOP_CONFIGURE 0x4C0A
+#endif
+
+struct avium_loop_config {
+    uint32_t fd;
+    uint32_t block_size;
+    struct loop_info64 info;
+    uint64_t init_flags[8];
+};
 
 void handle_attach_loop(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
                         const std::vector<uint8_t>& payload) {
@@ -2034,11 +2462,7 @@ void handle_attach_loop(const std::shared_ptr<ClientConn>& conn, uint32_t req_id
     std::string lower = resolve_lower_fs_path(file_path);
 
     auto open_backing = [&](const std::string& p) -> int {
-        int fd = ::open(p.c_str(), (read_only != 0 ? O_RDONLY : O_RDWR) | O_CLOEXEC);
-        if (fd < 0 && read_only != 0 && (errno == EROFS || errno == EACCES)) {
-            fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
-        }
-        return fd;
+        return ::open(p.c_str(), (read_only != 0 ? O_RDONLY : O_RDWR) | O_CLOEXEC);
     };
 
     int backing_fd = open_backing(lower);
@@ -2064,6 +2488,16 @@ void handle_attach_loop(const std::shared_ptr<ClientConn>& conn, uint32_t req_id
                          std::string("Failed to open /dev/loop-control: ") + std::strerror(e));
         return;
     }
+
+    struct loop_info64 info{};
+    info.lo_offset = offset_bytes;
+    info.lo_sizelimit = size_limit_bytes;
+    // Do NOT set LO_FLAGS_AUTOCLEAR because rootd closes loop_fd on return;
+    // AUTOCLEAR would immediately detach the loop device upon close().
+    info.lo_flags = (read_only != 0) ? LO_FLAGS_READ_ONLY : 0u;
+    size_t copy_len = std::min(lower.size(), static_cast<size_t>(LO_NAME_SIZE - 1));
+    std::memcpy(info.lo_file_name, lower.data(), copy_len);
+    info.lo_file_name[copy_len] = '\0';
 
     int last_err = EBUSY;
     std::string attached_dev;
@@ -2105,6 +2539,29 @@ void handle_attach_loop(const std::shared_ptr<ClientConn>& conn, uint32_t req_id
             break;
         }
 
+        // 1. Prefer atomic LOOP_CONFIGURE (Linux 5.8+) to avoid SET_FD/SET_STATUS64 races.
+        avium_loop_config cfg{};
+        cfg.fd = static_cast<uint32_t>(backing_fd);
+        cfg.block_size = 0;
+        cfg.info = info;
+        if (::ioctl(loop_fd, LOOP_CONFIGURE, &cfg) == 0) {
+            ::close(loop_fd);
+            attached_dev = std::move(loop_dev);
+            break;
+        }
+        int cfg_err = errno;
+        if (cfg_err == EBUSY) {
+            last_err = cfg_err;
+            ::close(loop_fd);
+            continue;
+        }
+        if (cfg_err != EINVAL && cfg_err != ENOTTY && cfg_err != ENOSYS) {
+            last_err = cfg_err;
+            ::close(loop_fd);
+            break;
+        }
+
+        // 2. Fallback to LOOP_SET_FD + LOOP_SET_STATUS64 with EAGAIN/EBUSY retries.
         if (::ioctl(loop_fd, LOOP_SET_FD, backing_fd) < 0) {
             last_err = errno;
             ::close(loop_fd);
@@ -2112,24 +2569,27 @@ void handle_attach_loop(const std::shared_ptr<ClientConn>& conn, uint32_t req_id
             break;
         }
 
-        struct loop_info64 info{};
-        info.lo_offset = offset_bytes;
-        info.lo_sizelimit = size_limit_bytes;
-        // Do NOT set LO_FLAGS_AUTOCLEAR because rootd closes loop_fd on return;
-        // AUTOCLEAR would immediately detach the loop device upon close().
-        info.lo_flags = (read_only != 0) ? LO_FLAGS_READ_ONLY : 0u;
-        size_t copy_len = std::min(lower.size(), static_cast<size_t>(LO_NAME_SIZE - 1));
-        std::memcpy(info.lo_file_name, lower.data(), copy_len);
-        info.lo_file_name[copy_len] = '\0';
-
-        if (::ioctl(loop_fd, LOOP_SET_STATUS64, &info) < 0) {
-            int e = errno;
+        int status_err = 0;
+        bool status_ok = false;
+        for (int retry = 0; retry < 6; ++retry) {
+            if (::ioctl(loop_fd, LOOP_SET_STATUS64, &info) == 0) {
+                status_ok = true;
+                break;
+            }
+            status_err = errno;
+            if (status_err == EAGAIN || status_err == EBUSY) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                continue;
+            }
+            break;
+        }
+        if (!status_ok) {
             ::ioctl(loop_fd, LOOP_CLR_FD, 0);
             ::close(loop_fd);
             ::close(ctl_fd);
             ::close(backing_fd);
-            conn->send_error(req_id, OP_ATTACH_LOOP, e,
-                             std::string("LOOP_SET_STATUS64 failed on ") + loop_dev + ": " + std::strerror(e));
+            conn->send_error(req_id, OP_ATTACH_LOOP, status_err,
+                             std::string("LOOP_SET_STATUS64 failed on ") + loop_dev + ": " + std::strerror(status_err));
             return;
         }
 
@@ -2184,6 +2644,70 @@ void handle_detach_loop(const std::shared_ptr<ClientConn>& conn, uint32_t req_id
     }
 
     conn->send_frame(req_id, OP_DETACH_LOOP, FLAG_FINAL, nullptr, 0);
+}
+
+void handle_list_mounts(const std::shared_ptr<ClientConn>& conn, uint32_t req_id) {
+    struct MountRow {
+        std::string source;
+        std::string mount_point;
+        std::string fs_type;
+        std::string options;
+        uint8_t read_only = 0;
+        std::string loop_backing_file;
+    };
+
+    std::vector<MountRow> rows;
+    std::string content = read_small_text_file("/proc/mounts", 512 * 1024);
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t nl = content.find('\n', pos);
+        std::string line = (nl == std::string::npos)
+                               ? content.substr(pos)
+                               : content.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? content.size() : nl + 1;
+        if (line.empty()) continue;
+
+        size_t s1 = line.find(' ');
+        if (s1 == std::string::npos) continue;
+        size_t s2 = line.find(' ', s1 + 1);
+        if (s2 == std::string::npos) continue;
+        size_t s3 = line.find(' ', s2 + 1);
+        if (s3 == std::string::npos) continue;
+        size_t s4 = line.find(' ', s3 + 1);
+
+        MountRow row;
+        row.source = unescape_mount_field(line.substr(0, s1));
+        row.mount_point = unescape_mount_field(line.substr(s1 + 1, s2 - s1 - 1));
+        row.fs_type = unescape_mount_field(line.substr(s2 + 1, s3 - s2 - 1));
+        row.options = unescape_mount_field(
+            (s4 == std::string::npos) ? line.substr(s3 + 1) : line.substr(s3 + 1, s4 - s3 - 1));
+        row.read_only = parse_mount_ro(row.options) ? 1u : 0u;
+
+        std::string loop_name;
+        if (starts_with(row.source, "/dev/block/loop")) {
+            loop_name = row.source.substr(11);  // "loopN"
+        } else if (starts_with(row.source, "/dev/loop")) {
+            loop_name = row.source.substr(5);  // "loopN"
+        }
+        if (loop_name.size() > 4 && is_all_digits(loop_name.substr(4))) {
+            std::string bf_path = "/sys/block/" + loop_name + "/loop/backing_file";
+            row.loop_backing_file = trim_trailing(read_small_text_file(bf_path.c_str(), PATH_MAX));
+        }
+
+        rows.push_back(std::move(row));
+    }
+
+    BinWriter w(4 + rows.size() * 128);
+    w.write_u32(static_cast<uint32_t>(rows.size()));
+    for (const auto& row : rows) {
+        w.write_str(row.source);
+        w.write_str(row.mount_point);
+        w.write_str(row.fs_type);
+        w.write_str(row.options);
+        w.write_u8(row.read_only);
+        w.write_str(row.loop_backing_file);
+    }
+    conn->send_frame(req_id, OP_LIST_MOUNTS, FLAG_FINAL, w.bytes());
 }
 
 void handle_exec(const std::shared_ptr<ClientConn>& conn, uint32_t req_id,
@@ -2395,6 +2919,15 @@ void dispatch_worker_request(const std::shared_ptr<ClientConn>& conn,
         case OP_FILE_OP:
             handle_file_op(conn, req_id, payload);
             break;
+        case OP_WRITE_FILE:
+            handle_write_file(conn, req_id, payload);
+            break;
+        case OP_CHOWN:
+            handle_chown(conn, req_id, payload);
+            break;
+        case OP_SYMLINK:
+            handle_symlink(conn, req_id, payload);
+            break;
         case OP_LIST_PARTITIONS:
             handle_list_partitions(conn, req_id);
             break;
@@ -2412,6 +2945,9 @@ void dispatch_worker_request(const std::shared_ptr<ClientConn>& conn,
             break;
         case OP_DETACH_LOOP:
             handle_detach_loop(conn, req_id, payload);
+            break;
+        case OP_LIST_MOUNTS:
+            handle_list_mounts(conn, req_id);
             break;
         case OP_EXEC:
             handle_exec(conn, req_id, payload, cancel);
@@ -2936,6 +3472,10 @@ int main(int argc, char** argv) {
         ::close(efd);
         return 1;
     }
+
+    // Restore standard umask after lockfile/pidfile creation so created files,
+    // directories (FILE_OP_MKDIR_P), and OP_EXEC child processes get 0755/0644.
+    ::umask(0022);
 
     int ifd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (ifd < 0) {

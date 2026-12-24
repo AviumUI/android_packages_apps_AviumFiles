@@ -145,85 +145,90 @@ object OtaBlockImageEngine {
                 )
             }
             destFile.parentFile?.mkdirs()
+            val tempFile = makeTempFile(destFile)
+            try {
+                val srcTotal = srcFile.length().coerceAtLeast(0L)
+                val tracker = ByteSpeedTracker()
 
-            val srcTotal = srcFile.length().coerceAtLeast(0L)
-            val tracker = ByteSpeedTracker()
-
-            onProgress(
-                OperationProgress(
-                    label = "decompress",
-                    current = 0,
-                    total = 1,
-                    currentFileName = destFile.name,
-                    bytesProcessed = 0L,
-                    totalBytes = srcTotal,
-                    cancellable = true,
-                ),
-            )
-
-            val callback = object : NativeProgressCallback {
-                override fun onProgress(
-                    bytesDone: Long,
-                    totalBytes: Long,
-                    currentIndex: Int,
-                    totalCount: Int,
-                    currentName: String,
-                ): Boolean {
-                    if (isCancelled()) return false
-                    val effectiveTotal = if (totalBytes > 0L) totalBytes else srcTotal
-                    val done = bytesDone.coerceAtLeast(0L)
-                    val (speed, eta) = tracker.record(done, effectiveTotal)
-                    onProgress(
-                        OperationProgress(
-                            label = "decompress",
-                            current = currentIndex.coerceIn(0, totalCount.coerceAtLeast(1)),
-                            total = totalCount.coerceAtLeast(1),
-                            currentFileName = currentName.ifEmpty { destFile.name },
-                            bytesProcessed = done,
-                            totalBytes = effectiveTotal,
-                            speedBytesPerSec = speed,
-                            etaSeconds = eta,
-                            cancellable = true,
-                        ),
-                    )
-                    return !isCancelled()
-                }
-            }
-
-            val rc = NativeArchiveBridge.nativeBrotliDecompressFile(
-                srcPath = srcFile.absolutePath,
-                dstPath = destFile.absolutePath,
-                callback = callback,
-            )
-
-            if (rc == -5 || isCancelled()) {
-                runCatching { destFile.delete() }
-                throw CancellationException("Brotli decompression cancelled")
-            }
-            if (rc != 0) {
-                runCatching { destFile.delete() }
-                return@withContext Result.failure(
-                    IllegalStateException("Brotli decompression failed (code=$rc) for ${srcFile.name}"),
+                onProgress(
+                    OperationProgress(
+                        label = "decompress",
+                        current = 0,
+                        total = 1,
+                        currentFileName = destFile.name,
+                        bytesProcessed = 0L,
+                        totalBytes = srcTotal,
+                        cancellable = true,
+                    ),
                 )
-            }
 
-            val (finalSpeed, _) = tracker.record(srcTotal, srcTotal)
-            onProgress(
-                OperationProgress(
-                    label = "decompress",
-                    current = 1,
-                    total = 1,
-                    currentFileName = destFile.name,
-                    bytesProcessed = srcTotal,
-                    totalBytes = srcTotal,
-                    speedBytesPerSec = finalSpeed,
-                    etaSeconds = 0L,
-                    cancellable = true,
-                ),
-            )
-            Result.success(destFile)
+                val callback = object : NativeProgressCallback {
+                    override fun onProgress(
+                        bytesDone: Long,
+                        totalBytes: Long,
+                        currentIndex: Int,
+                        totalCount: Int,
+                        currentName: String,
+                    ): Boolean {
+                        if (isCancelled()) return false
+                        val effectiveTotal = if (totalBytes > 0L) totalBytes else srcTotal
+                        val done = bytesDone.coerceAtLeast(0L)
+                        val (speed, eta) = tracker.record(done, effectiveTotal)
+                        onProgress(
+                            OperationProgress(
+                                label = "decompress",
+                                current = currentIndex.coerceIn(0, totalCount.coerceAtLeast(1)),
+                                total = totalCount.coerceAtLeast(1),
+                                currentFileName = currentName.ifEmpty { destFile.name },
+                                bytesProcessed = done,
+                                totalBytes = effectiveTotal,
+                                speedBytesPerSec = speed,
+                                etaSeconds = eta,
+                                cancellable = true,
+                            ),
+                        )
+                        return !isCancelled()
+                    }
+                }
+
+                val rc = NativeArchiveBridge.nativeBrotliDecompressFile(
+                    srcPath = srcFile.absolutePath,
+                    dstPath = tempFile.absolutePath,
+                    callback = callback,
+                )
+
+                if (rc == -5 || isCancelled()) {
+                    runCatching { tempFile.delete() }
+                    throw CancellationException("Brotli decompression cancelled")
+                }
+                if (rc != 0) {
+                    runCatching { tempFile.delete() }
+                    return@withContext Result.failure(
+                        IllegalStateException("Brotli decompression failed (code=$rc) for ${srcFile.name}"),
+                    )
+                }
+
+                val committed = commitTempFile(tempFile, destFile)
+                val (finalSpeed, _) = tracker.record(srcTotal, srcTotal)
+                onProgress(
+                    OperationProgress(
+                        label = "decompress",
+                        current = 1,
+                        total = 1,
+                        currentFileName = committed.name,
+                        bytesProcessed = srcTotal,
+                        totalBytes = srcTotal,
+                        speedBytesPerSec = finalSpeed,
+                        etaSeconds = 0L,
+                        cancellable = true,
+                    ),
+                )
+                Result.success(committed)
+            } catch (t: Throwable) {
+                runCatching { tempFile.delete() }
+                throw t
+            }
         } catch (t: Throwable) {
-            runCatching { destFile.delete() }
             if (t is CancellationException) throw t
             Result.failure(t)
         }
@@ -248,88 +253,93 @@ object OtaBlockImageEngine {
                 )
             }
             destFile.parentFile?.mkdirs()
+            val tempFile = makeTempFile(destFile)
+            try {
+                val srcTotal = srcFile.length().coerceAtLeast(0L)
+                val clampedQuality = quality.coerceIn(0, 11)
+                val tracker = ByteSpeedTracker()
 
-            val srcTotal = srcFile.length().coerceAtLeast(0L)
-            val clampedQuality = quality.coerceIn(0, 11)
-            val tracker = ByteSpeedTracker()
-
-            onProgress(
-                OperationProgress(
-                    label = "compress",
-                    current = 0,
-                    total = 1,
-                    currentFileName = destFile.name,
-                    bytesProcessed = 0L,
-                    totalBytes = srcTotal,
-                    cancellable = true,
-                ),
-            )
-
-            val callback = object : NativeProgressCallback {
-                override fun onProgress(
-                    bytesDone: Long,
-                    totalBytes: Long,
-                    currentIndex: Int,
-                    totalCount: Int,
-                    currentName: String,
-                ): Boolean {
-                    if (isCancelled()) return false
-                    val effectiveTotal = if (totalBytes > 0L) totalBytes else srcTotal
-                    val done = bytesDone.coerceAtLeast(0L)
-                    val (speed, eta) = tracker.record(done, effectiveTotal)
-                    onProgress(
-                        OperationProgress(
-                            label = "compress",
-                            current = currentIndex.coerceIn(0, totalCount.coerceAtLeast(1)),
-                            total = totalCount.coerceAtLeast(1),
-                            currentFileName = currentName.ifEmpty { destFile.name },
-                            bytesProcessed = done,
-                            totalBytes = effectiveTotal,
-                            speedBytesPerSec = speed,
-                            etaSeconds = eta,
-                            cancellable = true,
-                        ),
-                    )
-                    return !isCancelled()
-                }
-            }
-
-            val rc = NativeArchiveBridge.nativeBrotliCompressFile(
-                srcPath = srcFile.absolutePath,
-                dstPath = destFile.absolutePath,
-                quality = clampedQuality,
-                lgwin = 22,
-                callback = callback,
-            )
-
-            if (rc == -5 || isCancelled()) {
-                runCatching { destFile.delete() }
-                throw CancellationException("Brotli compression cancelled")
-            }
-            if (rc != 0) {
-                runCatching { destFile.delete() }
-                return@withContext Result.failure(
-                    IllegalStateException("Brotli compression failed (code=$rc) for ${srcFile.name}"),
+                onProgress(
+                    OperationProgress(
+                        label = "compress",
+                        current = 0,
+                        total = 1,
+                        currentFileName = destFile.name,
+                        bytesProcessed = 0L,
+                        totalBytes = srcTotal,
+                        cancellable = true,
+                    ),
                 )
-            }
 
-            val (finalSpeed, _) = tracker.record(srcTotal, srcTotal)
-            onProgress(
-                OperationProgress(
-                    label = "compress",
-                    current = 1,
-                    total = 1,
-                    currentFileName = destFile.name,
-                    bytesProcessed = srcTotal,
-                    totalBytes = srcTotal,
-                    speedBytesPerSec = finalSpeed,
-                    etaSeconds = 0L,
-                    cancellable = true,
-                ),
-            )
-            Result.success(destFile)
+                val callback = object : NativeProgressCallback {
+                    override fun onProgress(
+                        bytesDone: Long,
+                        totalBytes: Long,
+                        currentIndex: Int,
+                        totalCount: Int,
+                        currentName: String,
+                    ): Boolean {
+                        if (isCancelled()) return false
+                        val effectiveTotal = if (totalBytes > 0L) totalBytes else srcTotal
+                        val done = bytesDone.coerceAtLeast(0L)
+                        val (speed, eta) = tracker.record(done, effectiveTotal)
+                        onProgress(
+                            OperationProgress(
+                                label = "compress",
+                                current = currentIndex.coerceIn(0, totalCount.coerceAtLeast(1)),
+                                total = totalCount.coerceAtLeast(1),
+                                currentFileName = currentName.ifEmpty { destFile.name },
+                                bytesProcessed = done,
+                                totalBytes = effectiveTotal,
+                                speedBytesPerSec = speed,
+                                etaSeconds = eta,
+                                cancellable = true,
+                            ),
+                        )
+                        return !isCancelled()
+                    }
+                }
+
+                val rc = NativeArchiveBridge.nativeBrotliCompressFile(
+                    srcPath = srcFile.absolutePath,
+                    dstPath = tempFile.absolutePath,
+                    quality = clampedQuality,
+                    lgwin = 22,
+                    callback = callback,
+                )
+
+                if (rc == -5 || isCancelled()) {
+                    runCatching { tempFile.delete() }
+                    throw CancellationException("Brotli compression cancelled")
+                }
+                if (rc != 0) {
+                    runCatching { tempFile.delete() }
+                    return@withContext Result.failure(
+                        IllegalStateException("Brotli compression failed (code=$rc) for ${srcFile.name}"),
+                    )
+                }
+
+                val committed = commitTempFile(tempFile, destFile)
+                val (finalSpeed, _) = tracker.record(srcTotal, srcTotal)
+                onProgress(
+                    OperationProgress(
+                        label = "compress",
+                        current = 1,
+                        total = 1,
+                        currentFileName = committed.name,
+                        bytesProcessed = srcTotal,
+                        totalBytes = srcTotal,
+                        speedBytesPerSec = finalSpeed,
+                        etaSeconds = 0L,
+                        cancellable = true,
+                    ),
+                )
+                Result.success(committed)
+            } catch (t: Throwable) {
+                runCatching { tempFile.delete() }
+                throw t
+            }
         } catch (t: Throwable) {
-            runCatching { destFile.delete() }
             if (t is CancellationException) throw t
             Result.failure(t)
         }
@@ -478,104 +488,110 @@ object OtaBlockImageEngine {
             val outputSizeBytes = maxOf(parsed.maxBlock, parsed.headerNewBlocks) * BLOCK_SIZE_LONG
 
             destImgFile.parentFile?.mkdirs()
+            val tempImg = makeTempFile(destImgFile)
 
-            val tracker = ByteSpeedTracker()
-            var lastEmitNs = System.nanoTime()
-            var bytesCopied = 0L
+            try {
+                val tracker = ByteSpeedTracker()
+                var lastEmitNs = System.nanoTime()
+                var bytesCopied = 0L
 
-            onProgress(
-                OperationProgress(
-                    label = "decompress",
-                    current = 0,
-                    total = parsed.newRanges.size.coerceAtLeast(1),
-                    currentFileName = destImgFile.name,
-                    bytesProcessed = 0L,
-                    totalBytes = totalCopyBytes.coerceAtLeast(outputSizeBytes),
-                    cancellable = true,
-                ),
-            )
+                onProgress(
+                    OperationProgress(
+                        label = "decompress",
+                        current = 0,
+                        total = parsed.newRanges.size.coerceAtLeast(1),
+                        currentFileName = destImgFile.name,
+                        bytesProcessed = 0L,
+                        totalBytes = totalCopyBytes.coerceAtLeast(outputSizeBytes),
+                        cancellable = true,
+                    ),
+                )
 
-            val buf = ByteArray(IO_BUFFER_SIZE)
-            BufferedInputStream(FileInputStream(datFile), IO_BUFFER_SIZE).use { input ->
-                RandomAccessFile(destImgFile, "rw").use { raf ->
-                    // Pre-set sparse length so zero/erase regions remain sparse zero holes.
-                    raf.setLength(0L)
-                    if (outputSizeBytes > 0L) {
-                        raf.setLength(outputSizeBytes)
-                    }
+                val buf = ByteArray(IO_BUFFER_SIZE)
+                BufferedInputStream(FileInputStream(datFile), IO_BUFFER_SIZE).use { input ->
+                    RandomAccessFile(tempImg, "rw").use { raf ->
+                        // Pre-set sparse length so zero/erase regions remain sparse zero holes.
+                        raf.setLength(0L)
+                        if (outputSizeBytes > 0L) {
+                            raf.setLength(outputSizeBytes)
+                        }
 
-                    val totalRanges = parsed.newRanges.size.coerceAtLeast(1)
-                    val progressTotal = if (totalCopyBytes > 0L) totalCopyBytes else outputSizeBytes
+                        val totalRanges = parsed.newRanges.size.coerceAtLeast(1)
+                        val progressTotal = if (totalCopyBytes > 0L) totalCopyBytes else outputSizeBytes
 
-                    for ((rangeIdx, range) in parsed.newRanges.withIndex()) {
-                        if (isCancelled()) throw CancellationException("sdat2img cancelled")
-                        coroutineContext.ensureActive()
-
-                        val byteOffset = range.begin * BLOCK_SIZE_LONG
-                        var remaining = range.count * BLOCK_SIZE_LONG
-                        if (remaining == 0L) continue
-
-                        raf.seek(byteOffset)
-                        while (remaining > 0L) {
+                        for ((rangeIdx, range) in parsed.newRanges.withIndex()) {
                             if (isCancelled()) throw CancellationException("sdat2img cancelled")
                             coroutineContext.ensureActive()
 
-                            val toRead = minOf(remaining, buf.size.toLong()).toInt()
-                            val n = readFullyOrEof(input, buf, 0, toRead)
-                            if (n < toRead) {
-                                throw EOFException(
-                                    "Unexpected EOF in ${datFile.name} while writing block range [${range.begin}, ${range.end})",
-                                )
-                            }
-                            raf.write(buf, 0, n)
-                            remaining -= n.toLong()
-                            bytesCopied += n.toLong()
+                            val byteOffset = range.begin * BLOCK_SIZE_LONG
+                            var remaining = range.count * BLOCK_SIZE_LONG
+                            if (remaining == 0L) continue
 
-                            val nowNs = System.nanoTime()
-                            if (nowNs - lastEmitNs >= PROGRESS_INTERVAL_NS) {
-                                lastEmitNs = nowNs
-                                val (speed, eta) = tracker.record(bytesCopied, progressTotal)
-                                onProgress(
-                                    OperationProgress(
-                                        label = "decompress",
-                                        current = rangeIdx + 1,
-                                        total = totalRanges,
-                                        currentFileName = destImgFile.name,
-                                        bytesProcessed = bytesCopied,
-                                        totalBytes = progressTotal,
-                                        speedBytesPerSec = speed,
-                                        etaSeconds = eta,
-                                        cancellable = true,
-                                    ),
-                                )
+                            raf.seek(byteOffset)
+                            while (remaining > 0L) {
+                                if (isCancelled()) throw CancellationException("sdat2img cancelled")
+                                coroutineContext.ensureActive()
+
+                                val toRead = minOf(remaining, buf.size.toLong()).toInt()
+                                val n = readFullyOrEof(input, buf, 0, toRead)
+                                if (n < toRead) {
+                                    throw EOFException(
+                                        "Unexpected EOF in ${datFile.name} while writing block range [${range.begin}, ${range.end})",
+                                    )
+                                }
+                                raf.write(buf, 0, n)
+                                remaining -= n.toLong()
+                                bytesCopied += n.toLong()
+
+                                val nowNs = System.nanoTime()
+                                if (nowNs - lastEmitNs >= PROGRESS_INTERVAL_NS) {
+                                    lastEmitNs = nowNs
+                                    val (speed, eta) = tracker.record(bytesCopied, progressTotal)
+                                    onProgress(
+                                        OperationProgress(
+                                            label = "decompress",
+                                            current = rangeIdx + 1,
+                                            total = totalRanges,
+                                            currentFileName = destImgFile.name,
+                                            bytesProcessed = bytesCopied,
+                                            totalBytes = progressTotal,
+                                            speedBytesPerSec = speed,
+                                            etaSeconds = eta,
+                                            cancellable = true,
+                                        ),
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    if (raf.length() < outputSizeBytes) {
-                        raf.setLength(outputSizeBytes)
+                        if (raf.length() < outputSizeBytes) {
+                            raf.setLength(outputSizeBytes)
+                        }
                     }
                 }
-            }
 
-            val finalBytes = if (totalCopyBytes > 0L) totalCopyBytes else outputSizeBytes
-            val (finalSpeed, _) = tracker.record(finalBytes, finalBytes)
-            onProgress(
-                OperationProgress(
-                    label = "decompress",
-                    current = parsed.newRanges.size.coerceAtLeast(1),
-                    total = parsed.newRanges.size.coerceAtLeast(1),
-                    currentFileName = destImgFile.name,
-                    bytesProcessed = finalBytes,
-                    totalBytes = finalBytes,
-                    speedBytesPerSec = finalSpeed,
-                    etaSeconds = 0L,
-                    cancellable = true,
-                ),
-            )
-            Result.success(destImgFile)
+                val committed = commitTempFile(tempImg, destImgFile)
+                val finalBytes = if (totalCopyBytes > 0L) totalCopyBytes else outputSizeBytes
+                val (finalSpeed, _) = tracker.record(finalBytes, finalBytes)
+                onProgress(
+                    OperationProgress(
+                        label = "decompress",
+                        current = parsed.newRanges.size.coerceAtLeast(1),
+                        total = parsed.newRanges.size.coerceAtLeast(1),
+                        currentFileName = committed.name,
+                        bytesProcessed = finalBytes,
+                        totalBytes = finalBytes,
+                        speedBytesPerSec = finalSpeed,
+                        etaSeconds = 0L,
+                        cancellable = true,
+                    ),
+                )
+                Result.success(committed)
+            } catch (t: Throwable) {
+                runCatching { tempImg.delete() }
+                throw t
+            }
         } catch (t: Throwable) {
-            runCatching { destImgFile.delete() }
             if (t is CancellationException) throw t
             Result.failure(t)
         }
@@ -615,13 +631,14 @@ object OtaBlockImageEngine {
             )
         }
 
-        val tempDat = File(destDir, "$prefix.new.dat.tmp")
+        var stage1File: File? = null
+        val tempDatTarget = makeTempFile(File(destDir, "$prefix.new.dat"))
         val destImg = File(destDir, "$prefix.img")
         try {
-            // Stage 1 (0%–55%): Brotli decompress -> <prefix>.new.dat.tmp
+            // Stage 1 (0%–55%): Brotli decompress -> <prefix>.new.dat.aviumtmp
             val stage1 = decompressBrotli(
                 srcFile = brFile,
-                destFile = tempDat,
+                destFile = tempDatTarget,
                 isCancelled = isCancelled,
                 onProgress = { p ->
                     val rawTotal = p.totalBytes.coerceAtLeast(1L)
@@ -642,13 +659,14 @@ object OtaBlockImageEngine {
                     stage1.exceptionOrNull() ?: IllegalStateException("Brotli decompression failed"),
                 )
             }
+            stage1File = stage1.getOrThrow()
 
             if (isCancelled()) throw CancellationException("Operation cancelled")
             coroutineContext.ensureActive()
 
-            // Stage 2 (55%–100%): sdat2img -> <prefix>.img
-            val stage2 = decompressNewDat(
-                datFile = tempDat,
+            // Stage 2 (55%–100%): sdat2img -> <prefix>.img (writes via .aviumtmp + unique commit)
+            decompressNewDat(
+                datFile = stage1File,
                 transferListFile = transferList,
                 destImgFile = destImg,
                 isCancelled = isCancelled,
@@ -668,16 +686,12 @@ object OtaBlockImageEngine {
                     )
                 },
             )
-            if (stage2.isFailure) {
-                runCatching { destImg.delete() }
-            }
-            stage2
         } catch (t: Throwable) {
-            runCatching { destImg.delete() }
             if (t is CancellationException) throw t
             Result.failure(t)
         } finally {
-            runCatching { tempDat.delete() }
+            runCatching { stage1File?.delete() }
+            runCatching { tempDatTarget.delete() }
         }
     }
 
@@ -701,28 +715,28 @@ object OtaBlockImageEngine {
         }
         destDir.mkdirs()
 
-        val baseName = if (outputBaseName.isNotBlank()) {
+        val rawBaseName = if (outputBaseName.isNotBlank()) {
             outputBaseName.trim()
         } else {
             deriveImageBaseName(srcImgFile.name)
         }
+        val baseName = uniqueOtaBaseName(destDir, rawBaseName, brotliCompress)
 
-        val transferListFile = File(destDir, "$baseName.transfer.list")
-        val patchDatFile = File(destDir, "$baseName.patch.dat")
-        val datFile = if (brotliCompress) {
-            File(destDir, "$baseName.new.dat.tmp")
-        } else {
-            File(destDir, "$baseName.new.dat")
-        }
-        val brFile = File(destDir, "$baseName.new.dat.br")
+        val transferListFinal = File(destDir, "$baseName.transfer.list")
+        val patchDatFinal = File(destDir, "$baseName.patch.dat")
+        val datFinal = File(destDir, "$baseName.new.dat")
+        val brFinal = File(destDir, "$baseName.new.dat.br")
+
+        val transferListFile = makeTempFile(transferListFinal)
+        val patchDatFile = makeTempFile(patchDatFinal)
+        val datFile = makeTempFile(datFinal)
+        var brTempCommitted: File? = null
 
         fun cleanupAll() {
             runCatching { datFile.delete() }
             runCatching { transferListFile.delete() }
             runCatching { patchDatFile.delete() }
-            if (brotliCompress) {
-                runCatching { brFile.delete() }
-            }
+            runCatching { brTempCommitted?.delete() }
         }
 
         try {
@@ -807,14 +821,18 @@ object OtaBlockImageEngine {
             FileOutputStream(patchDatFile).use { /* 0-byte empty patch file */ }
 
             if (!brotliCompress) {
-                return@withContext Result.success(listOf(datFile, transferListFile, patchDatFile))
+                val committedDat = commitTempFile(datFile, datFinal)
+                val committedTransfer = commitTempFile(transferListFile, transferListFinal)
+                val committedPatch = commitTempFile(patchDatFile, patchDatFinal)
+                return@withContext Result.success(listOf(committedDat, committedTransfer, committedPatch))
             }
 
-            // Stage 2 (55%–100%): Brotli compress <base>.new.dat.tmp -> <base>.new.dat.br
+            // Stage 2 (55%–100%): Brotli compress <base>.new.dat.aviumtmp -> <base>.new.dat.br
+            val brTempTarget = makeTempFile(brFinal)
             try {
                 val brResult = compressBrotli(
                     srcFile = datFile,
-                    destFile = brFile,
+                    destFile = brTempTarget,
                     quality = brotliQuality,
                     isCancelled = isCancelled,
                     onProgress = { p ->
@@ -826,7 +844,7 @@ object OtaBlockImageEngine {
                             p.copy(
                                 current = if (scaledDone >= scaledTotal) 2 else 1,
                                 total = 2,
-                                currentFileName = brFile.name,
+                                currentFileName = brFinal.name,
                                 bytesProcessed = scaledDone,
                                 totalBytes = scaledTotal,
                             ),
@@ -835,15 +853,21 @@ object OtaBlockImageEngine {
                 )
                 if (brResult.isFailure) {
                     cleanupAll()
+                    runCatching { brTempTarget.delete() }
                     return@withContext Result.failure(
                         brResult.exceptionOrNull() ?: IllegalStateException("Brotli compression failed"),
                     )
                 }
+                brTempCommitted = brResult.getOrThrow()
             } finally {
                 runCatching { datFile.delete() }
             }
 
-            Result.success(listOf(brFile, transferListFile, patchDatFile))
+            val committedBr = commitTempFile(brTempCommitted!!, brFinal)
+            brTempCommitted = null
+            val committedTransfer = commitTempFile(transferListFile, transferListFinal)
+            val committedPatch = commitTempFile(patchDatFile, patchDatFinal)
+            Result.success(listOf(committedBr, committedTransfer, committedPatch))
         } catch (t: Throwable) {
             cleanupAll()
             if (t is CancellationException) throw t
@@ -1367,6 +1391,72 @@ object OtaBlockImageEngine {
             total += n
         }
         return total
+    }
+
+    private fun makeTempFile(destFile: File): File {
+        val parent = destFile.parentFile ?: File(".")
+        var candidate = File(parent, "${destFile.name}.aviumtmp")
+        var idx = 1
+        while (candidate.exists()) {
+            candidate = File(parent, "${destFile.name}.aviumtmp.$idx")
+            idx++
+        }
+        return candidate
+    }
+
+    private fun uniqueFile(destFile: File): File {
+        if (!destFile.exists()) return destFile
+        val parent = destFile.parentFile ?: File(".")
+        val name = destFile.name
+        val lower = name.lowercase(Locale.ROOT)
+        val compoundSuffix = listOf(".new.dat.br", ".new.dat", ".transfer.list", ".patch.dat")
+            .firstOrNull { lower.endsWith(it) }
+        val (stem, ext) = if (compoundSuffix != null && name.length > compoundSuffix.length) {
+            name.dropLast(compoundSuffix.length) to name.takeLast(compoundSuffix.length)
+        } else {
+            val dot = name.lastIndexOf('.')
+            if (dot > 0) name.substring(0, dot) to name.substring(dot) else name to ""
+        }
+        var counter = 1
+        var candidate = File(parent, "$stem ($counter)$ext")
+        while (candidate.exists()) {
+            counter++
+            candidate = File(parent, "$stem ($counter)$ext")
+        }
+        return candidate
+    }
+
+    private fun uniqueOtaBaseName(destDir: File, rawBase: String, brotliCompress: Boolean): String {
+        fun collides(base: String): Boolean {
+            if (File(destDir, "$base.transfer.list").exists()) return true
+            if (File(destDir, "$base.patch.dat").exists()) return true
+            return if (brotliCompress) {
+                File(destDir, "$base.new.dat.br").exists()
+            } else {
+                File(destDir, "$base.new.dat").exists()
+            }
+        }
+        if (!collides(rawBase)) return rawBase
+        var counter = 1
+        while (collides("$rawBase ($counter)")) {
+            counter++
+        }
+        return "$rawBase ($counter)"
+    }
+
+    private fun commitTempFile(tempFile: File, desiredDest: File): File {
+        val finalDest = uniqueFile(desiredDest)
+        if (tempFile.renameTo(finalDest)) {
+            return finalDest
+        }
+        FileInputStream(tempFile).use { input ->
+            FileOutputStream(finalDest).use { output ->
+                input.copyTo(output, IO_BUFFER_SIZE)
+                output.flush()
+            }
+        }
+        runCatching { tempFile.delete() }
+        return finalDest
     }
 
     private fun skipExactly(input: InputStream, bytesToSkip: Long) {

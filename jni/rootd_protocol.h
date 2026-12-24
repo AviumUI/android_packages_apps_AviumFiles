@@ -33,6 +33,9 @@ constexpr uint16_t OP_STAT = 0x0011u;
 constexpr uint16_t OP_READ_FILE = 0x0012u;
 constexpr uint16_t OP_COPY_FILE = 0x0013u;
 constexpr uint16_t OP_FILE_OP = 0x0014u;
+constexpr uint16_t OP_WRITE_FILE = 0x0015u;
+constexpr uint16_t OP_CHOWN = 0x0016u;
+constexpr uint16_t OP_SYMLINK = 0x0017u;
 
 constexpr uint16_t OP_LIST_PARTITIONS = 0x0020u;
 constexpr uint16_t OP_LIST_DSU = 0x0021u;
@@ -40,6 +43,7 @@ constexpr uint16_t OP_PROBE_SUPER = 0x0022u;
 constexpr uint16_t OP_UNSPARSE_IMAGE = 0x0023u;
 constexpr uint16_t OP_ATTACH_LOOP = 0x0024u;
 constexpr uint16_t OP_DETACH_LOOP = 0x0025u;
+constexpr uint16_t OP_LIST_MOUNTS = 0x0026u;
 
 constexpr uint16_t OP_EXEC = 0x0030u;
 
@@ -48,6 +52,8 @@ constexpr uint8_t FILE_OP_MKDIR_P = 1u;
 constexpr uint8_t FILE_OP_DELETE_RECURSIVE = 2u;
 constexpr uint8_t FILE_OP_RENAME = 3u;
 constexpr uint8_t FILE_OP_CHMOD = 4u;
+constexpr uint8_t FILE_OP_CHMOD_RECURSIVE = 5u;
+constexpr uint8_t FILE_OP_SET_SELINUX = 6u;
 
 struct FrameHeader {
     uint32_t magic = ROOTD_MAGIC;

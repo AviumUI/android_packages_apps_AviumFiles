@@ -40,6 +40,13 @@ enum class ClipboardOp {
     MOVE,
 }
 
+enum class ConflictResolution {
+    RENAME,
+    REPLACE,
+    SKIP,
+    MERGE,
+}
+
 enum class VolumeKind {
     INTERNAL,
     SD_CARD,
@@ -114,6 +121,9 @@ data class FileItem(
     val permissions: String = "",
     val canRead: Boolean = true,
     val canWrite: Boolean = true,
+    val uid: Int = -1,
+    val gid: Int = -1,
+    val symlinkTarget: String = "",
 ) {
     val parentPath: String get() = java.io.File(path).parent ?: ""
 }
@@ -137,6 +147,27 @@ data class ClipboardState(
     val isEmpty: Boolean get() = paths.isEmpty()
     val count: Int get() = paths.size
 }
+
+@Immutable
+data class PasteConflictPrompt(
+    val sourcePath: String,
+    val destPath: String,
+    val itemName: String,
+    val isDirectory: Boolean,
+    val remainingCount: Int,
+)
+
+@Immutable
+data class InstalledAppItem(
+    val packageName: String,
+    val appName: String,
+    val versionName: String,
+    val versionCode: Long,
+    val isSystemApp: Boolean,
+    val sourceDir: String,
+    val splitSourceDirs: List<String>,
+    val totalSizeBytes: Long,
+)
 
 @Immutable
 data class OperationProgress(
@@ -173,6 +204,10 @@ data class ArchiveBrowseSession(
     val parentDirPath: String = "",
     val totalEntryCount: Int = 0,
     val totalUncompressedBytes: Long = 0L,
+    val truncated: Boolean = false,
+    val totalEntryCountUnclipped: Int = 0,
+    val password: String? = null,
+    val charsetName: String = "UTF-8",
 )
 
 @Immutable

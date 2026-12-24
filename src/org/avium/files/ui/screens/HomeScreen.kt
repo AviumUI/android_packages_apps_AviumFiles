@@ -39,22 +39,33 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.avium.files.R
@@ -98,8 +109,14 @@ fun HomeScreen(
     onOpenBookmark: (BookmarkItem) -> Unit,
     onOpenFile: (FileItem, List<FileItem>) -> Unit,
     onFileMoreClick: (FileItem) -> Unit,
+    onGlobalSearch: ((String) -> Unit)? = null,
+    onRemoveBookmark: ((String) -> Unit)? = null,
+    onOpenAppBackup: (() -> Unit)? = null,
+    onOpenKernelMounts: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    var globalSearchQuery by remember { mutableStateOf("") }
+
     PullToRefreshBox(
         isRefreshing = state.isLoading && state.volumes.isNotEmpty(),
         onRefresh = onRefresh,
@@ -110,6 +127,20 @@ fun HomeScreen(
             contentPadding = PaddingValues(top = 8.dp, bottom = 104.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
+            if (onGlobalSearch != null) {
+                item(key = "global_search", contentType = "global_search") {
+                    GlobalSearchBar(
+                        query = globalSearchQuery,
+                        onQueryChange = { globalSearchQuery = it },
+                        onSubmit = {
+                            val trimmed = globalSearchQuery.trim()
+                            onGlobalSearch(trimmed)
+                        },
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
+                }
+            }
+
             if (!state.hasAllFilesAccess) {
                 item(key = "permission_banner", contentType = "permission_banner") {
                     PermissionOnboardingCard(
@@ -135,6 +166,15 @@ fun HomeScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(180.dp),
+                        )
+                    }
+
+                    state.volumes.isEmpty() && !state.isLoading -> {
+                        EmptyVolumesCard(
+                            hasPermission = state.hasAllFilesAccess,
+                            onGrantClick = onRequestAllFilesAccess,
+                            onRefreshClick = onRefresh,
+                            modifier = Modifier.padding(horizontal = 16.dp),
                         )
                     }
 
@@ -206,6 +246,38 @@ fun HomeScreen(
                 }
             }
 
+            val showAppBackup = onOpenAppBackup != null
+            val showKernelMounts = state.capabilities.hasRoot && onOpenKernelMounts != null
+            if (showAppBackup || showKernelMounts) {
+                item(key = "quick_utilities", contentType = "quick_utilities") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (showAppBackup) {
+                            QuickUtilityCard(
+                                title = stringResource(R.string.apps_backup_title),
+                                subtitle = stringResource(R.string.apps_backup_subtitle),
+                                iconRes = R.drawable.ic_android_apk,
+                                onClick = { onOpenAppBackup?.invoke() },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (showKernelMounts) {
+                            QuickUtilityCard(
+                                title = stringResource(R.string.kernel_mounts_title),
+                                subtitle = "/proc/mounts",
+                                iconRes = R.drawable.ic_layers,
+                                onClick = { onOpenKernelMounts?.invoke() },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
             // Quick Categories 2-Column Expressive Grid
             item(key = "categories_header", contentType = "section_header") {
                 SectionHeader(
@@ -271,6 +343,9 @@ fun HomeScreen(
                             BookmarkPill(
                                 bookmark = bookmark,
                                 onClick = { onOpenBookmark(bookmark) },
+                                onRemove = onRemoveBookmark?.let { removeCb ->
+                                    { removeCb(bookmark.path) }
+                                },
                             )
                         }
                     }
@@ -496,6 +571,7 @@ private fun QuickCategoryTile(
 private fun BookmarkPill(
     bookmark: BookmarkItem,
     onClick: () -> Unit,
+    onRemove: (() -> Unit)? = null,
 ) {
     Surface(
         modifier = Modifier
@@ -506,7 +582,12 @@ private fun BookmarkPill(
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier.padding(
+                start = 14.dp,
+                end = if (onRemove != null) 6.dp else 14.dp,
+                top = 8.dp,
+                bottom = 8.dp,
+            ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -522,6 +603,219 @@ private fun BookmarkPill(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (onRemove != null) {
+                IconButton(
+                    onClick = onRemove,
+                    modifier = Modifier.size(24.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_close),
+                        contentDescription = stringResource(R.string.action_unbookmark),
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GlobalSearchBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onSubmit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    OutlinedTextField(
+        value = query,
+        onValueChange = onQueryChange,
+        placeholder = {
+            Text(
+                text = stringResource(R.string.search_global_hint),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+        singleLine = true,
+        shape = RoundedCornerShape(28.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            unfocusedBorderColor = Color.Transparent,
+            focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
+        ),
+        leadingIcon = {
+            Icon(
+                painter = painterResource(R.drawable.ic_search),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+        },
+        trailingIcon = {
+            if (query.isNotEmpty()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { onQueryChange("") }) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_close),
+                            contentDescription = stringResource(R.string.action_clear),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(onClick = onSubmit) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_chevron_right),
+                            contentDescription = stringResource(R.string.search_global_hint),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            } else {
+                IconButton(onClick = onSubmit) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_chevron_right),
+                        contentDescription = stringResource(R.string.search_global_hint),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
+        modifier = modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+private fun QuickUtilityCard(
+    title: String,
+    subtitle: String,
+    iconRes: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 1.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(40.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        painter = painterResource(iconRes),
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyVolumesCard(
+    hasPermission: Boolean,
+    onGrantClick: () -> Unit,
+    onRefreshClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = ExpressiveShapes.HeroCardShape,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.size(44.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_storage),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = stringResource(
+                        if (hasPermission) R.string.storage_volumes else R.string.grant_storage_title,
+                    ),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = stringResource(
+                        if (hasPermission) R.string.action_refresh else R.string.grant_storage_desc,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            OutlinedButton(
+                onClick = if (hasPermission) onRefreshClick else onGrantClick,
+                shape = CircleShape,
+            ) {
+                Text(
+                    text = stringResource(
+                        if (hasPermission) R.string.action_refresh else R.string.grant_storage_action,
+                    ),
+                )
+            }
         }
     }
 }

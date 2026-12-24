@@ -100,6 +100,7 @@ object FsImagePacker {
     private val MKE2FS_CONFIG_PATH = "/system/etc/mke2fs.conf"
 
     private val erofsWorkersSupportCache = ConcurrentHashMap<String, Boolean>()
+    private val erofsAlgorithmsSupportCache = ConcurrentHashMap<String, Set<ErofsCompression>>()
 
     private data class DirSizeEstimate(
         val totalBytes: Long,
@@ -204,6 +205,62 @@ object FsImagePacker {
         return supported
     }
 
+    suspend fun probeSupportedErofsAlgorithms(
+        backend: PrivilegedBackend? = null,
+    ): Set<ErofsCompression> {
+        val binaryPath = findMkfsErofsBinary(backend) ?: return setOf(ErofsCompression.NONE)
+        erofsAlgorithmsSupportCache[binaryPath]?.let { return it }
+
+        val helpText = withContext(Dispatchers.IO) {
+            val directOut = runCatching {
+                val proc = ProcessBuilder(binaryPath, "--help")
+                    .redirectErrorStream(true)
+                    .start()
+                val text = proc.inputStream.bufferedReader().use { it.readText() }
+                proc.waitFor()
+                text
+            }.getOrNull()
+
+            if (!directOut.isNullOrBlank()) {
+                directOut
+            } else if (backend != null && backend.capabilities.value.hasRoot) {
+                backend.runRoot("${shellQuote(binaryPath)} --help 2>&1", timeoutSec = 10L).combinedOutput
+            } else {
+                ""
+            }
+        }
+
+        val detected = LinkedHashSet<ErofsCompression>()
+        detected.add(ErofsCompression.NONE)
+        if (helpText.isNotBlank()) {
+            val hasLz4hc = Regex("""\blz4hc\b""", RegexOption.IGNORE_CASE).containsMatchIn(helpText)
+            val hasLz4 = hasLz4hc || Regex("""\blz4\b""", RegexOption.IGNORE_CASE).containsMatchIn(helpText)
+            val hasLzma = Regex("""\blzma\b""", RegexOption.IGNORE_CASE).containsMatchIn(helpText)
+            val hasDeflate = Regex("""\bdeflate\b""", RegexOption.IGNORE_CASE).containsMatchIn(helpText)
+            val hasZstd = Regex("""\bzstd\b""", RegexOption.IGNORE_CASE).containsMatchIn(helpText)
+            if (hasLz4) detected.add(ErofsCompression.LZ4)
+            if (hasLz4hc) detected.add(ErofsCompression.LZ4HC)
+            if (hasLzma) detected.add(ErofsCompression.LZMA)
+            if (hasDeflate) detected.add(ErofsCompression.DEFLATE)
+            if (hasZstd) detected.add(ErofsCompression.ZSTD)
+        }
+        // Fallback when mkfs.erofs --help omits compressor listing
+        if (detected.size == 1) {
+            detected.add(ErofsCompression.LZ4)
+            detected.add(ErofsCompression.LZ4HC)
+        }
+
+        erofsAlgorithmsSupportCache[binaryPath] = detected
+        return detected
+    }
+
+    suspend fun estimateDirectorySizeBytes(
+        dir: File,
+        backend: PrivilegedBackend? = null,
+    ): Long = withContext(Dispatchers.IO) {
+        estimateDirectorySize(dir, backend).totalBytes
+    }
+
     // =========================================================================
     // EROFS Image Packing (mkfs.erofs)
     // =========================================================================
@@ -244,151 +301,157 @@ object FsImagePacker {
                 )
             }
 
-            if (canRunDirect) {
-                parentDir?.mkdirs()
-                runCatching { if (destImg.exists()) destImg.delete() }
-            } else {
-                usedRoot = true
-                if (parentDir != null) {
-                    backend!!.runRoot("mkdir -p ${shellQuote(parentDir.absolutePath)}", timeoutSec = 15L)
-                }
-                backend!!.runRoot("rm -f ${shellQuote(destImg.absolutePath)}", timeoutSec = 15L)
-            }
-
-            val argv = buildList {
-                add(binaryPath)
-                val algo = options.compression.cliArg
-                if (algo != null) {
-                    if (options.compression.maxLevel > 0) {
-                        val level = options.compressionLevel.coerceIn(
-                            options.compression.minLevel,
-                            options.compression.maxLevel,
-                        )
-                        add("-z$algo,$level")
-                    } else {
-                        add("-z$algo")
-                    }
-                }
-                if (options.clusterSizeBytes > 4096) {
-                    add("-C${options.clusterSizeBytes}")
-                }
-                if (options.volumeLabel.isNotBlank()) {
-                    add("-L")
-                    add(options.volumeLabel.trim())
-                }
-                if (options.legacyCompress) {
-                    add("-E")
-                    add("legacy-compress")
-                }
-                if (options.forceRootUidGid) {
-                    add("--force-uid=0")
-                    add("--force-gid=0")
-                }
-                val threadCount = if (options.threads > 0) {
-                    options.threads
+            val tempImg = makeTempFile(destImg)
+            try {
+                if (canRunDirect) {
+                    parentDir?.mkdirs()
+                    runCatching { if (tempImg.exists()) tempImg.delete() }
                 } else {
-                    Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
+                    usedRoot = true
+                    if (parentDir != null) {
+                        backend!!.runRoot("mkdir -p ${shellQuote(parentDir.absolutePath)}", timeoutSec = 15L)
+                    }
+                    backend!!.runRoot("rm -f ${shellQuote(tempImg.absolutePath)}", timeoutSec = 15L)
                 }
-                if (threadCount > 1 && supportsMkfsErofsWorkers(binaryPath, backend)) {
-                    add("--workers=$threadCount")
+
+                val argv = buildList {
+                    add(binaryPath)
+                    val algo = options.compression.cliArg
+                    if (algo != null) {
+                        if (options.compression.maxLevel > 0) {
+                            val level = options.compressionLevel.coerceIn(
+                                options.compression.minLevel,
+                                options.compression.maxLevel,
+                            )
+                            add("-z$algo,$level")
+                        } else {
+                            add("-z$algo")
+                        }
+                    }
+                    if (options.clusterSizeBytes > 4096) {
+                        add("-C${options.clusterSizeBytes}")
+                    }
+                    if (options.volumeLabel.isNotBlank()) {
+                        add("-L")
+                        add(options.volumeLabel.trim())
+                    }
+                    if (options.legacyCompress) {
+                        add("-E")
+                        add("legacy-compress")
+                    }
+                    if (options.forceRootUidGid) {
+                        add("--force-uid=0")
+                        add("--force-gid=0")
+                    }
+                    val threadCount = if (options.threads > 0) {
+                        options.threads
+                    } else {
+                        Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
+                    }
+                    if (threadCount > 1 && supportsMkfsErofsWorkers(binaryPath, backend)) {
+                        add("--workers=$threadCount")
+                    }
+                    add(tempImg.absolutePath)
+                    add(sourceDir.absolutePath)
                 }
-                add(destImg.absolutePath)
-                add(sourceDir.absolutePath)
-            }
 
-            val tracker = SpeedTracker()
-            onProgress(
-                OperationProgress(
-                    label = "pack_erofs",
-                    current = 0,
-                    total = 1,
-                    currentFileName = destImg.name,
-                    bytesProcessed = 0L,
-                    totalBytes = estimatedTotalBytes,
-                    cancellable = true,
-                ),
-            )
-
-            var outcome: ExecOutcome = if (canRunDirect) {
-                runDirectWithMonitor(
-                    argv = argv,
-                    env = emptyMap(),
-                    monitoredFile = destImg,
-                    useAllocatedBlocks = false,
-                    estimatedTotalBytes = estimatedTotalBytes,
-                    label = "pack_erofs",
-                    displayName = destImg.name,
-                    tracker = tracker,
-                    isCancelled = isCancelled,
-                    onProgress = onProgress,
+                val tracker = SpeedTracker()
+                onProgress(
+                    OperationProgress(
+                        label = "pack_erofs",
+                        current = 0,
+                        total = 1,
+                        currentFileName = destImg.name,
+                        bytesProcessed = 0L,
+                        totalBytes = estimatedTotalBytes,
+                        cancellable = true,
+                    ),
                 )
-            } else {
-                usedRoot = true
-                runRootWithMonitor(
-                    backend = backend!!,
-                    argv = argv,
-                    env = emptyMap(),
-                    monitoredFile = destImg,
-                    useAllocatedBlocks = false,
-                    estimatedTotalBytes = estimatedTotalBytes,
-                    label = "pack_erofs",
-                    displayName = destImg.name,
-                    tracker = tracker,
-                    isCancelled = isCancelled,
-                    onProgress = onProgress,
-                )
-            }
 
-            // If direct execution hit EACCES / permission denied on a nested file and Root is available, retry via Root.
-            if (canRunDirect && outcome.exitCode != 0 && hasRoot && isPermissionError(outcome.output)) {
-                usedRoot = true
-                backend!!.runRoot("rm -f ${shellQuote(destImg.absolutePath)}", timeoutSec = 15L)
-                outcome = runRootWithMonitor(
-                    backend = backend,
-                    argv = argv,
-                    env = emptyMap(),
-                    monitoredFile = destImg,
-                    useAllocatedBlocks = false,
-                    estimatedTotalBytes = estimatedTotalBytes,
-                    label = "pack_erofs",
-                    displayName = destImg.name,
-                    tracker = tracker,
-                    isCancelled = isCancelled,
-                    onProgress = onProgress,
-                )
-            }
+                var outcome: ExecOutcome = if (canRunDirect) {
+                    runDirectWithMonitor(
+                        argv = argv,
+                        env = emptyMap(),
+                        monitoredFile = tempImg,
+                        useAllocatedBlocks = false,
+                        estimatedTotalBytes = estimatedTotalBytes,
+                        label = "pack_erofs",
+                        displayName = destImg.name,
+                        tracker = tracker,
+                        isCancelled = isCancelled,
+                        onProgress = onProgress,
+                    )
+                } else {
+                    usedRoot = true
+                    runRootWithMonitor(
+                        backend = backend!!,
+                        argv = argv,
+                        env = emptyMap(),
+                        monitoredFile = tempImg,
+                        useAllocatedBlocks = false,
+                        estimatedTotalBytes = estimatedTotalBytes,
+                        label = "pack_erofs",
+                        displayName = destImg.name,
+                        tracker = tracker,
+                        isCancelled = isCancelled,
+                        onProgress = onProgress,
+                    )
+                }
 
-            if (isCancelled()) {
-                deleteTargetFile(destImg, if (usedRoot) backend else null)
-                throw CancellationException("EROFS packing cancelled")
-            }
-            if (outcome.exitCode != 0) {
-                deleteTargetFile(destImg, if (usedRoot) backend else null)
-                val detail = outcome.output.trim().ifEmpty { "exitCode=${outcome.exitCode}" }
-                return@withContext Result.failure(
-                    IllegalStateException("mkfs.erofs failed: $detail"),
-                )
-            }
+                // If direct execution hit EACCES / permission denied on a nested file and Root is available, retry via Root.
+                if (canRunDirect && outcome.exitCode != 0 && hasRoot && isPermissionError(outcome.output)) {
+                    usedRoot = true
+                    backend!!.runRoot("rm -f ${shellQuote(tempImg.absolutePath)}", timeoutSec = 15L)
+                    outcome = runRootWithMonitor(
+                        backend = backend,
+                        argv = argv,
+                        env = emptyMap(),
+                        monitoredFile = tempImg,
+                        useAllocatedBlocks = false,
+                        estimatedTotalBytes = estimatedTotalBytes,
+                        label = "pack_erofs",
+                        displayName = destImg.name,
+                        tracker = tracker,
+                        isCancelled = isCancelled,
+                        onProgress = onProgress,
+                    )
+                }
 
-            val finalBytes = readFileSizeBestEffort(destImg, false, if (usedRoot) backend else null)
-                .coerceAtLeast(1L)
-            val (finalSpeed, _) = tracker.record(finalBytes, finalBytes)
-            onProgress(
-                OperationProgress(
-                    label = "pack_erofs",
-                    current = 1,
-                    total = 1,
-                    currentFileName = destImg.name,
-                    bytesProcessed = finalBytes,
-                    totalBytes = finalBytes,
-                    speedBytesPerSec = finalSpeed,
-                    etaSeconds = 0L,
-                    cancellable = true,
-                ),
-            )
-            Result.success(destImg)
+                if (isCancelled()) {
+                    deleteTargetFile(tempImg, if (usedRoot) backend else null)
+                    throw CancellationException("EROFS packing cancelled")
+                }
+                if (outcome.exitCode != 0) {
+                    deleteTargetFile(tempImg, if (usedRoot) backend else null)
+                    val detail = outcome.output.trim().ifEmpty { "exitCode=${outcome.exitCode}" }
+                    return@withContext Result.failure(
+                        IllegalStateException("mkfs.erofs failed: $detail"),
+                    )
+                }
+
+                val committed = commitTempTarget(tempImg, destImg, if (usedRoot) backend else null)
+                val finalBytes = readFileSizeBestEffort(committed, false, if (usedRoot) backend else null)
+                    .coerceAtLeast(1L)
+                val (finalSpeed, _) = tracker.record(finalBytes, finalBytes)
+                onProgress(
+                    OperationProgress(
+                        label = "pack_erofs",
+                        current = 1,
+                        total = 1,
+                        currentFileName = committed.name,
+                        bytesProcessed = finalBytes,
+                        totalBytes = finalBytes,
+                        speedBytesPerSec = finalSpeed,
+                        etaSeconds = 0L,
+                        cancellable = true,
+                    ),
+                )
+                Result.success(committed)
+            } catch (t: Throwable) {
+                deleteTargetFile(tempImg, if (usedRoot) backend else null)
+                throw t
+            }
         } catch (t: Throwable) {
-            deleteTargetFile(destImg, if (usedRoot) backend else null)
             if (t is CancellationException) throw t
             Result.failure(t)
         }
@@ -407,11 +470,15 @@ object FsImagePacker {
         onProgress: (OperationProgress) -> Unit = {},
     ): Result<File> = withContext(Dispatchers.IO) {
         var usedRoot = false
-        val rawTarget = if (options.convertToSparse) {
-            File(destImg.parentFile ?: File("."), "${destImg.name}.raw.tmp")
-        } else {
-            destImg
-        }
+        val rawTarget = makeTempFile(
+            if (options.convertToSparse) {
+                File(destImg.parentFile ?: File("."), "${destImg.name}.raw")
+            } else {
+                destImg
+            },
+        )
+        var stagedRawForSparse: File? = null
+        var stagedSimgTemp: File? = null
 
         try {
             if (isCancelled()) throw CancellationException("EXT4 packing cancelled")
@@ -588,7 +655,6 @@ object FsImagePacker {
 
             if (isCancelled()) {
                 deleteTargetFile(rawTarget, if (usedRoot) backend else null)
-                if (options.convertToSparse) deleteTargetFile(destImg, if (usedRoot) backend else null)
                 throw CancellationException("EXT4 packing cancelled")
             }
             if (outcome.exitCode != 0) {
@@ -600,7 +666,8 @@ object FsImagePacker {
             }
 
             if (!options.convertToSparse) {
-                val finalBytes = readFileSizeBestEffort(destImg, false, if (usedRoot) backend else null)
+                val committed = commitTempTarget(rawTarget, destImg, if (usedRoot) backend else null)
+                val finalBytes = readFileSizeBestEffort(committed, false, if (usedRoot) backend else null)
                     .coerceAtLeast(targetBytes)
                 val (finalSpeed, _) = tracker.record(finalBytes, finalBytes)
                 onProgress(
@@ -608,7 +675,7 @@ object FsImagePacker {
                         label = "pack_ext4",
                         current = 1,
                         total = 1,
-                        currentFileName = destImg.name,
+                        currentFileName = committed.name,
                         bytesProcessed = finalBytes,
                         totalBytes = finalBytes,
                         speedBytesPerSec = finalSpeed,
@@ -616,17 +683,42 @@ object FsImagePacker {
                         cancellable = true,
                     ),
                 )
-                return@withContext Result.success(destImg)
+                return@withContext Result.success(committed)
             }
 
             // Stage 2 (60%–100%): Convert packed raw EXT4 image -> Android sparse .simg
-            if (usedRoot && backend != null && !rawTarget.canRead()) {
-                backend.runRoot("chmod 0644 ${shellQuote(rawTarget.absolutePath)}", timeoutSec = 10L)
+            val appTempDir = resolveAppTempDir()
+            var sparseInput = rawTarget
+            if (usedRoot && backend != null) {
+                if (!rawTarget.canRead()) {
+                    backend.runRoot("chmod 0644 ${shellQuote(rawTarget.absolutePath)}", timeoutSec = 10L)
+                }
+                // If parent directory itself isn't app-readable/traversable, move raw image into app cacheDir first.
+                if (!rawTarget.canRead()) {
+                    val movedRaw = makeTempFile(File(appTempDir, "${destImg.name}.raw"))
+                    backend.copyOrMoveRootPath(
+                        srcPath = rawTarget.absolutePath,
+                        dstPath = movedRaw.absolutePath,
+                        isMove = true,
+                    ).getOrThrow()
+                    backend.runRoot("chmod 0644 ${shellQuote(movedRaw.absolutePath)}", timeoutSec = 10L)
+                    stagedRawForSparse = movedRaw
+                    sparseInput = movedRaw
+                }
             }
+
+            val destParentWritable = parentDir != null && (parentDir.exists() && parentDir.canWrite())
+            val needsRootMoveForSimg = usedRoot && backend != null && !destParentWritable
+            val sparseWriteTarget = if (needsRootMoveForSimg) {
+                makeTempFile(File(appTempDir, destImg.name)).also { stagedSimgTemp = it }
+            } else {
+                destImg
+            }
+
             try {
                 val sparseResult = convertRawToSparse(
-                    rawImg = rawTarget,
-                    destSimg = destImg,
+                    rawImg = sparseInput,
+                    destSimg = sparseWriteTarget,
                     isCancelled = isCancelled,
                     onProgress = { p ->
                         val rawTotal = p.totalBytes.coerceAtLeast(1L)
@@ -646,15 +738,31 @@ object FsImagePacker {
                     },
                 )
                 if (sparseResult.isFailure) {
-                    deleteTargetFile(destImg, if (usedRoot) backend else null)
+                    return@withContext sparseResult
                 }
-                sparseResult
+                val producedSimg = sparseResult.getOrThrow()
+                if (needsRootMoveForSimg) {
+                    stagedSimgTemp = producedSimg
+                    val finalDest = uniqueTargetFile(destImg, backend)
+                    backend!!.copyOrMoveRootPath(
+                        srcPath = producedSimg.absolutePath,
+                        dstPath = finalDest.absolutePath,
+                        isMove = true,
+                    ).getOrThrow()
+                    stagedSimgTemp = null
+                    Result.success(finalDest)
+                } else {
+                    Result.success(producedSimg)
+                }
             } finally {
                 deleteTargetFile(rawTarget, if (usedRoot) backend else null)
+                stagedRawForSparse?.let { deleteTargetFile(it, if (usedRoot) backend else null) }
+                stagedSimgTemp?.let { deleteTargetFile(it, if (usedRoot) backend else null) }
             }
         } catch (t: Throwable) {
             deleteTargetFile(rawTarget, if (usedRoot) backend else null)
-            if (options.convertToSparse) deleteTargetFile(destImg, if (usedRoot) backend else null)
+            stagedRawForSparse?.let { deleteTargetFile(it, if (usedRoot) backend else null) }
+            stagedSimgTemp?.let { deleteTargetFile(it, if (usedRoot) backend else null) }
             if (t is CancellationException) throw t
             Result.failure(t)
         }
@@ -688,31 +796,33 @@ object FsImagePacker {
             }
             val totalLogicalBytes = totalBlocks * BLOCK_SIZE_LONG
             destSimg.parentFile?.mkdirs()
+            val tempSimg = makeTempFile(destSimg)
 
-            val tracker = SpeedTracker()
-            var lastEmitNs = System.nanoTime()
+            try {
+                val tracker = SpeedTracker()
+                var lastEmitNs = System.nanoTime()
 
-            onProgress(
-                OperationProgress(
-                    label = "img2simg",
-                    current = 0,
-                    total = 1,
-                    currentFileName = destSimg.name,
-                    bytesProcessed = 0L,
-                    totalBytes = totalLogicalBytes,
-                    cancellable = true,
-                ),
-            )
+                onProgress(
+                    OperationProgress(
+                        label = "img2simg",
+                        current = 0,
+                        total = 1,
+                        currentFileName = destSimg.name,
+                        bytesProcessed = 0L,
+                        totalBytes = totalLogicalBytes,
+                        cancellable = true,
+                    ),
+                )
 
-            var totalChunks = 0L
-            val chunkHdrBuf = ByteArray(SPARSE_CHUNK_HEADER_SIZE)
-            val chunkHdrBb = ByteBuffer.wrap(chunkHdrBuf).order(ByteOrder.LITTLE_ENDIAN)
+                var totalChunks = 0L
+                val chunkHdrBuf = ByteArray(SPARSE_CHUNK_HEADER_SIZE)
+                val chunkHdrBb = ByteBuffer.wrap(chunkHdrBuf).order(ByteOrder.LITTLE_ENDIAN)
 
-            val rawAccum = ByteArray(RAW_CHUNK_MAX_BLOCKS * BLOCK_SIZE)
-            var rawAccumBlocks = 0
-            var dontCareBlocks = 0L
+                val rawAccum = ByteArray(RAW_CHUNK_MAX_BLOCKS * BLOCK_SIZE)
+                var rawAccumBlocks = 0
+                var dontCareBlocks = 0L
 
-            BufferedOutputStream(FileOutputStream(destSimg), IO_BUFFER_SIZE).use { out ->
+                BufferedOutputStream(FileOutputStream(tempSimg), IO_BUFFER_SIZE).use { out ->
                 // Write placeholder 28-byte sparse file header (patched at offset 0 once totalChunks is known).
                 out.write(ByteArray(SPARSE_HEADER_SIZE))
 
@@ -820,18 +930,19 @@ object FsImagePacker {
             fileHdr.putInt(totalChunks.toInt())
             fileHdr.putInt(0) // image_checksum
 
-            RandomAccessFile(destSimg, "rw").use { raf ->
+            RandomAccessFile(tempSimg, "rw").use { raf ->
                 raf.seek(0L)
                 raf.write(fileHdr.array())
             }
 
+            val committed = commitTempTarget(tempSimg, destSimg, null)
             val (finalSpeed, _) = tracker.record(totalLogicalBytes, totalLogicalBytes)
             onProgress(
                 OperationProgress(
                     label = "img2simg",
                     current = 1,
                     total = 1,
-                    currentFileName = destSimg.name,
+                    currentFileName = committed.name,
                     bytesProcessed = totalLogicalBytes,
                     totalBytes = totalLogicalBytes,
                     speedBytesPerSec = finalSpeed,
@@ -839,9 +950,12 @@ object FsImagePacker {
                     cancellable = true,
                 ),
             )
-            Result.success(destSimg)
+            Result.success(committed)
+            } catch (t: Throwable) {
+                runCatching { tempSimg.delete() }
+                throw t
+            }
         } catch (t: Throwable) {
-            runCatching { destSimg.delete() }
             if (t is CancellationException) throw t
             Result.failure(t)
         }
@@ -969,7 +1083,7 @@ object FsImagePacker {
                     execDeferred.cancel(CancellationException("Root pack command cancelled"))
                     break
                 }
-                val bytesDone = readFileSizeBestEffort(monitoredFile, useAllocatedBlocks, null)
+                val bytesDone = readFileSizeBestEffort(monitoredFile, useAllocatedBlocks, backend)
                 val effectiveTotal = maxOf(estimatedTotalBytes, bytesDone)
                 val (speed, eta) = tracker.record(bytesDone, effectiveTotal)
                 onProgress(
@@ -1081,17 +1195,107 @@ object FsImagePacker {
     ): Long {
         if (useAllocatedBlocks) {
             val alloc = runCatching { Os.stat(file.absolutePath).st_blocks * 512L }.getOrNull()
-            if (alloc != null && alloc >= 0L) return alloc
+            if (alloc != null && alloc > 0L) return alloc
         }
         val directLen = runCatching { if (file.exists()) file.length() else 0L }.getOrDefault(0L)
-        if (directLen > 0L || backend == null) return directLen
-        if (backend.capabilities.value.hasRoot) {
+        if (directLen > 0L && (!useAllocatedBlocks || backend == null)) return directLen
+        if (backend != null && backend.capabilities.value.hasRoot) {
+            if (useAllocatedBlocks) {
+                val blkRes = backend.runRoot(
+                    "stat -c '%b %B' ${shellQuote(file.absolutePath)} 2>/dev/null",
+                    timeoutSec = 5L,
+                )
+                if (blkRes.isSuccess) {
+                    val parts = blkRes.stdout.trim().split(' ', '\t').filter { it.isNotEmpty() }
+                    val blocks = parts.getOrNull(0)?.toLongOrNull()
+                    val unit = parts.getOrNull(1)?.toLongOrNull() ?: 512L
+                    if (blocks != null && blocks > 0L) {
+                        return blocks * unit
+                    }
+                }
+            }
+            val daemonStat = runCatching {
+                backend.rootDaemonClient.stat(file.absolutePath).getOrNull()
+            }.getOrNull()
+            if (daemonStat != null && daemonStat.exists && daemonStat.size > 0L) {
+                return daemonStat.size
+            }
             val res = backend.runRoot("stat -c %s ${shellQuote(file.absolutePath)} 2>/dev/null", timeoutSec = 5L)
             if (res.isSuccess) {
-                return res.stdout.trim().toLongOrNull() ?: 0L
+                return res.stdout.trim().toLongOrNull() ?: directLen
             }
         }
-        return 0L
+        return directLen
+    }
+
+    private fun resolveAppTempDir(): File {
+        val raw = System.getProperty("java.io.tmpdir")?.takeIf { it.isNotBlank() } ?: "/data/local/tmp"
+        return File(raw).apply { runCatching { mkdirs() } }
+    }
+
+    private fun makeTempFile(destFile: File): File {
+        val parent = destFile.parentFile ?: File(".")
+        var candidate = File(parent, "${destFile.name}.aviumtmp")
+        var idx = 1
+        while (candidate.exists()) {
+            candidate = File(parent, "${destFile.name}.aviumtmp.$idx")
+            idx++
+        }
+        return candidate
+    }
+
+    private suspend fun pathExistsBestEffort(file: File, backend: PrivilegedBackend?): Boolean {
+        if (runCatching { file.exists() }.getOrDefault(false)) return true
+        if (backend != null && backend.capabilities.value.hasRoot) {
+            val st = runCatching { backend.rootDaemonClient.stat(file.absolutePath).getOrNull() }.getOrNull()
+            if (st != null) return st.exists
+            val res = backend.runRoot("[ -e ${shellQuote(file.absolutePath)} ]", timeoutSec = 5L)
+            return res.isSuccess
+        }
+        return false
+    }
+
+    private suspend fun uniqueTargetFile(destFile: File, backend: PrivilegedBackend?): File {
+        if (!pathExistsBestEffort(destFile, backend)) return destFile
+        val parent = destFile.parentFile ?: File(".")
+        val name = destFile.name
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var counter = 1
+        var candidate = File(parent, "$stem ($counter)$ext")
+        while (pathExistsBestEffort(candidate, backend)) {
+            counter++
+            candidate = File(parent, "$stem ($counter)$ext")
+        }
+        return candidate
+    }
+
+    private suspend fun commitTempTarget(
+        tempFile: File,
+        desiredDest: File,
+        backend: PrivilegedBackend?,
+    ): File {
+        val finalDest = uniqueTargetFile(desiredDest, backend)
+        if (runCatching { tempFile.renameTo(finalDest) }.getOrDefault(false)) {
+            return finalDest
+        }
+        if (backend != null && backend.capabilities.value.hasRoot) {
+            backend.copyOrMoveRootPath(
+                srcPath = tempFile.absolutePath,
+                dstPath = finalDest.absolutePath,
+                isMove = true,
+            ).getOrThrow()
+            return finalDest
+        }
+        FileInputStream(tempFile).use { input ->
+            FileOutputStream(finalDest).use { output ->
+                input.copyTo(output, IO_BUFFER_SIZE)
+                output.flush()
+            }
+        }
+        runCatching { tempFile.delete() }
+        return finalDest
     }
 
     private suspend fun deleteTargetFile(file: File, backend: PrivilegedBackend?) {

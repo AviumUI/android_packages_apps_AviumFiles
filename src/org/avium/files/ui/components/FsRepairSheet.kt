@@ -102,7 +102,7 @@ enum class FsRepairVerdict {
 fun evaluateFsRepairVerdict(result: FsRepairResult): FsRepairVerdict = when {
     result.exitCode == 0 -> FsRepairVerdict.HEALTHY
     (result.exitCode == 1 || result.exitCode == 2) && result.mode != FsRepairMode.CHECK_ONLY -> FsRepairVerdict.REPAIRED
-    result.exitCode == 1 && result.mode == FsRepairMode.CHECK_ONLY -> FsRepairVerdict.ERRORS_FOUND
+    (result.exitCode == 1 || result.exitCode == 4) && result.mode == FsRepairMode.CHECK_ONLY -> FsRepairVerdict.ERRORS_FOUND
     result.exitCode == 127 -> FsRepairVerdict.TOOL_MISSING
     else -> FsRepairVerdict.FAILED
 }
@@ -291,6 +291,7 @@ fun FsRepairBottomSheet(
     onRun: (target: String, fsType: String, mode: FsRepairMode) -> Unit,
     onClearResult: () -> Unit,
     onConvertSimgToRaw: ((srcPath: String, onConverted: (String) -> Unit) -> Unit)? = null,
+    onUnmountTarget: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -301,6 +302,7 @@ fun FsRepairBottomSheet(
     var fsType by remember { mutableStateOf("auto") }
     var mode by remember { mutableStateOf(FsRepairMode.CHECK_ONLY) }
     var isResolvingPickedFile by remember { mutableStateOf(false) }
+    var pickedViaSafTempCopy by remember { mutableStateOf(false) }
     var isSparseTarget by remember { mutableStateOf(false) }
 
     LaunchedEffect(target) {
@@ -322,9 +324,10 @@ fun FsRepairBottomSheet(
                 resolvePickedImagePath(context, uri)
             }
             isResolvingPickedFile = false
-            if (!resolved.isNullOrBlank()) {
-                target = resolved
+            if (resolved != null && resolved.path.isNotBlank()) {
+                target = resolved.path
                 fsType = "auto"
+                pickedViaSafTempCopy = resolved.isSafTempCopy
             }
         }
     }
@@ -333,28 +336,37 @@ fun FsRepairBottomSheet(
         buildList {
             externalDisks.forEach { disk ->
                 val baseDev = disk.blockDevPath?.trim().orEmpty()
-                if (baseDev.isEmpty()) return@forEach
+                if (baseDev.isEmpty() && disk.volumes.none { it.blockDevPath.isNotBlank() }) return@forEach
                 val iconRes = if (disk.isUsb) R.drawable.ic_usb else R.drawable.ic_sd_storage
                 val diskSize = if (disk.sizeBytes > 0L) formatBytes(disk.sizeBytes) else ""
                 if (disk.volumes.isNotEmpty()) {
                     disk.volumes.forEachIndexed { idx, vol ->
-                        val partPath = externalDiskPartitionPath(baseDev, idx + 1)
+                        val partPath = vol.blockDevPath.trim().ifBlank {
+                            if (baseDev.isNotEmpty()) externalDiskPartitionPath(baseDev, idx + 1) else ""
+                        }
+                        if (partPath.isEmpty()) return@forEachIndexed
                         val label = vol.fsLabel.ifBlank { vol.label }
                             .ifBlank { disk.description }
                             .ifBlank { partPath.substringAfterLast('/') }
+                        val subtitle = if (vol.isMounted && vol.path.isNotBlank()) {
+                            context.getString(R.string.tools_fs_mounted_label, vol.path)
+                        } else {
+                            partPath
+                        }
                         add(
                             QuickTargetOption(
                                 key = "ext:${disk.id}:${vol.id}:$idx",
                                 path = partPath,
                                 title = label,
-                                subtitle = partPath,
+                                subtitle = subtitle,
                                 fsType = vol.fsType,
                                 sizeLabel = diskSize,
                                 iconRes = iconRes,
+                                isMounted = vol.isMounted,
                             ),
                         )
                     }
-                } else {
+                } else if (baseDev.isNotEmpty()) {
                     val partPath = externalDiskPartitionPath(baseDev, 1)
                     add(
                         QuickTargetOption(
@@ -365,6 +377,7 @@ fun FsRepairBottomSheet(
                             fsType = "",
                             sizeLabel = diskSize,
                             iconRes = iconRes,
+                            isMounted = false,
                         ),
                     )
                 }
@@ -449,6 +462,17 @@ fun FsRepairBottomSheet(
             .toList()
     }
 
+    val selectedOption = remember(target, externalTargets, mountTargets, partitionTargets) {
+        val clean = target.trim()
+        if (clean.isEmpty()) {
+            null
+        } else {
+            externalTargets.firstOrNull { it.path == clean }
+                ?: mountTargets.firstOrNull { it.path == clean }
+                ?: partitionTargets.firstOrNull { it.path == clean }
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -504,11 +528,14 @@ fun FsRepairBottomSheet(
                     }
                 }
 
-                // Target input + Pick Image File button
+                // Target input + Pick Image File / Unmount First buttons
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = target,
-                        onValueChange = { target = it },
+                        onValueChange = {
+                            target = it
+                            pickedViaSafTempCopy = false
+                        },
                         enabled = !isRunning,
                         label = { Text(stringResource(R.string.tools_fs_target_label)) },
                         placeholder = { Text("/dev/block/sda1 or /storage/.../disk.img") },
@@ -516,7 +543,12 @@ fun FsRepairBottomSheet(
                         shape = RoundedCornerShape(16.dp),
                         trailingIcon = {
                             if (target.isNotEmpty() && !isRunning) {
-                                IconButton(onClick = { target = "" }) {
+                                IconButton(
+                                    onClick = {
+                                        target = ""
+                                        pickedViaSafTempCopy = false
+                                    },
+                                ) {
                                     Icon(
                                         painter = painterResource(R.drawable.ic_close),
                                         contentDescription = stringResource(R.string.action_clear),
@@ -528,29 +560,81 @@ fun FsRepairBottomSheet(
                         modifier = Modifier.fillMaxWidth(),
                     )
 
-                    FilledTonalButton(
-                        onClick = { imagePickerLauncher.launch(arrayOf("*/*")) },
-                        enabled = !isRunning && !isResolvingPickedFile,
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (isResolvingPickedFile) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                            )
-                        } else {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_folder_open),
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
+                        FilledTonalButton(
+                            onClick = { imagePickerLauncher.launch(arrayOf("*/*")) },
+                            enabled = !isRunning && !isResolvingPickedFile,
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            if (isResolvingPickedFile) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_folder_open),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.tools_fs_pick_image),
+                                style = MaterialTheme.typography.labelLarge,
                             )
                         }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = stringResource(R.string.tools_fs_pick_image),
-                            style = MaterialTheme.typography.labelLarge,
-                        )
+
+                        if (selectedOption?.isMounted == true && onUnmountTarget != null) {
+                            OutlinedButton(
+                                onClick = { onUnmountTarget(selectedOption.path) },
+                                enabled = !isRunning,
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_eject),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.tools_fs_unmount_first),
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                            }
+                        }
+                    }
+
+                    if (pickedViaSafTempCopy) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_info),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = stringResource(R.string.tools_fs_saf_temp_warning),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
                     }
 
                     if (isSparseTarget && onConvertSimgToRaw != null) {
@@ -590,6 +674,7 @@ fun FsRepairBottomSheet(
                                         onConvertSimgToRaw(target.trim()) { newRawPath ->
                                             target = newRawPath
                                             fsType = "auto"
+                                            pickedViaSafTempCopy = false
                                         }
                                     },
                                     enabled = !isRunning,
@@ -627,6 +712,8 @@ fun FsRepairBottomSheet(
                         onSelect = { opt ->
                             target = opt.path
                             fsType = normalizeSupportedFsType(opt.fsType)
+                            pickedViaSafTempCopy = false
+                            if (opt.isMounted) mode = FsRepairMode.CHECK_ONLY
                         },
                     )
                 }
@@ -641,6 +728,7 @@ fun FsRepairBottomSheet(
                         onSelect = { opt ->
                             target = opt.path
                             fsType = normalizeSupportedFsType(opt.fsType)
+                            pickedViaSafTempCopy = false
                             if (opt.isMounted) mode = FsRepairMode.CHECK_ONLY
                         },
                     )
@@ -656,6 +744,7 @@ fun FsRepairBottomSheet(
                         onSelect = { opt ->
                             target = opt.path
                             fsType = normalizeSupportedFsType(opt.fsType)
+                            pickedViaSafTempCopy = false
                             if (opt.isMounted) mode = FsRepairMode.CHECK_ONLY
                         },
                     )
@@ -1211,9 +1300,15 @@ private fun FsRepairResultCard(
     }
 }
 
-private fun resolvePickedImagePath(context: Context, uri: Uri): String? {
+internal data class PickedImageResolution(
+    val path: String,
+    val isSafTempCopy: Boolean,
+)
+
+internal fun resolvePickedImagePath(context: Context, uri: Uri): PickedImageResolution? {
     if (uri.scheme.equals("file", ignoreCase = true)) {
-        return uri.path
+        val p = uri.path ?: return null
+        return PickedImageResolution(path = p, isSafTempCopy = false)
     }
 
     if (DocumentsContract.isDocumentUri(context, uri)) {
@@ -1224,17 +1319,18 @@ private fun resolvePickedImagePath(context: Context, uri: Uri): String? {
                 if (splitIdx > 0) {
                     val volumeType = docId.substring(0, splitIdx)
                     val relPath = docId.substring(splitIdx + 1).trimStart('/')
-                    return if (volumeType.equals("primary", ignoreCase = true)) {
+                    val resolved = if (volumeType.equals("primary", ignoreCase = true)) {
                         val root = Environment.getExternalStorageDirectory().absolutePath
                         if (relPath.isEmpty()) root else "$root/$relPath"
                     } else {
                         if (relPath.isEmpty()) "/storage/$volumeType" else "/storage/$volumeType/$relPath"
                     }
+                    return PickedImageResolution(path = resolved, isSafTempCopy = false)
                 }
             }
             "com.android.providers.downloads.documents" -> {
                 if (docId.startsWith("raw:")) {
-                    return docId.removePrefix("raw:")
+                    return PickedImageResolution(path = docId.removePrefix("raw:"), isSafTempCopy = false)
                 }
             }
         }
@@ -1254,7 +1350,7 @@ private fun resolvePickedImagePath(context: Context, uri: Uri): String? {
                 input.copyTo(output)
             }
         } ?: return null
-        destFile.absolutePath
+        PickedImageResolution(path = destFile.absolutePath, isSafTempCopy = true)
     }.getOrNull()
 }
 

@@ -48,6 +48,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,6 +56,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
@@ -73,6 +75,7 @@ import org.avium.files.data.ErofsCompression
 import org.avium.files.data.ErofsPackOptions
 import org.avium.files.data.Ext4PackOptions
 import org.avium.files.ui.theme.ExpressiveShapes
+import org.avium.files.ui.theme.formatBytes
 import java.util.Locale
 
 sealed class CompressRequest {
@@ -172,6 +175,8 @@ fun CompressArchiveBottomSheet(
     singleSourceIsImage: Boolean = false,
     singleSourceIsFile: Boolean = false,
     singleSourceFullName: String = "",
+    supportedErofsAlgorithms: Set<ErofsCompression>? = null,
+    sourceDirEstimateBytes: Long = -1L,
     onConfirm: (archiveName: String, options: CompressOptions) -> Unit = { _, _ -> },
     onConfirmRequest: ((CompressRequest) -> Unit)? = null,
     onDismiss: () -> Unit,
@@ -200,6 +205,7 @@ fun CompressArchiveBottomSheet(
     var selectedThreads by remember { mutableIntStateOf(0) }
     var solidArchive by remember { mutableStateOf(true) }
     var password by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var encryptHeaders by remember { mutableStateOf(false) }
 
@@ -214,6 +220,22 @@ fun CompressArchiveBottomSheet(
     var erofsVolumeLabel by remember { mutableStateOf("") }
     var erofsLegacyCompress by remember { mutableStateOf(false) }
     var erofsForceRootUidGid by remember { mutableStateOf(true) }
+
+    LaunchedEffect(supportedErofsAlgorithms) {
+        val allowed = supportedErofsAlgorithms ?: return@LaunchedEffect
+        if (erofsCompression != ErofsCompression.NONE && erofsCompression !in allowed) {
+            val fallback = listOf(
+                ErofsCompression.LZ4HC,
+                ErofsCompression.LZ4,
+                ErofsCompression.DEFLATE,
+                ErofsCompression.LZMA,
+                ErofsCompression.ZSTD,
+                ErofsCompression.NONE,
+            ).firstOrNull { it == ErofsCompression.NONE || it in allowed } ?: ErofsCompression.NONE
+            erofsCompression = fallback
+            erofsLevel = fallback.defaultLevel
+        }
+    }
 
     // EXT4 state
     var ext4SizeMbText by remember { mutableStateOf("") }
@@ -247,10 +269,17 @@ fun CompressArchiveBottomSheet(
     val ext4SizeValid = ext4SizeMbText.isBlank() ||
         ext4SizeMbText.trim().toLongOrNull()?.let { it >= 0L } == true
 
+    val activeArchiveSupportsPassword = (selectedMode as? CompressOutputMode.ArchiveFormat)
+        ?.format?.supportsPassword == true
+    val passwordMismatch = activeArchiveSupportsPassword &&
+        password.isNotBlank() &&
+        confirmPassword != password
+
     val isValid = cleanBase.isNotEmpty() &&
         !cleanBase.contains('/') &&
         cleanBase != "." &&
         cleanBase != ".." &&
+        !passwordMismatch &&
         (selectedMode != CompressOutputMode.Ext4Image || ext4SizeValid)
 
     fun switchMode(newMode: CompressOutputMode) {
@@ -601,7 +630,10 @@ fun CompressArchiveBottomSheet(
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 OutlinedTextField(
                                     value = password,
-                                    onValueChange = { password = it },
+                                    onValueChange = {
+                                        password = it
+                                        if (it.isBlank()) confirmPassword = ""
+                                    },
                                     label = { Text(stringResource(R.string.compress_password_label)) },
                                     singleLine = true,
                                     shape = RoundedCornerShape(16.dp),
@@ -612,7 +644,7 @@ fun CompressArchiveBottomSheet(
                                     },
                                     keyboardOptions = KeyboardOptions(
                                         keyboardType = KeyboardType.Password,
-                                        imeAction = ImeAction.Done,
+                                        imeAction = if (password.isNotBlank()) ImeAction.Next else ImeAction.Done,
                                     ),
                                     keyboardActions = KeyboardActions(onDone = { submit() }),
                                     trailingIcon = {
@@ -628,6 +660,33 @@ fun CompressArchiveBottomSheet(
                                     },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
+
+                                if (password.isNotBlank()) {
+                                    OutlinedTextField(
+                                        value = confirmPassword,
+                                        onValueChange = { confirmPassword = it },
+                                        label = { Text(stringResource(R.string.archive_password_confirm_hint)) },
+                                        singleLine = true,
+                                        isError = passwordMismatch,
+                                        supportingText = if (passwordMismatch) {
+                                            { Text(stringResource(R.string.archive_password_mismatch)) }
+                                        } else {
+                                            null
+                                        },
+                                        shape = RoundedCornerShape(16.dp),
+                                        visualTransformation = if (showPassword) {
+                                            VisualTransformation.None
+                                        } else {
+                                            PasswordVisualTransformation()
+                                        },
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Password,
+                                            imeAction = ImeAction.Done,
+                                        ),
+                                        keyboardActions = KeyboardActions(onDone = { submit() }),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
 
                                 if (selectedFormat == CompressFormat.SEVEN_Z && password.isNotBlank()) {
                                     ToggleOptionCard(
@@ -679,6 +738,9 @@ fun CompressArchiveBottomSheet(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 ErofsCompression.entries.forEach { comp ->
+                                    val isSupported = supportedErofsAlgorithms == null ||
+                                        comp == ErofsCompression.NONE ||
+                                        comp in supportedErofsAlgorithms
                                     val label = if (comp == ErofsCompression.NONE) {
                                         stringResource(R.string.compress_erofs_algo_none)
                                     } else {
@@ -687,6 +749,7 @@ fun CompressArchiveBottomSheet(
                                     ModeChoiceChip(
                                         label = label,
                                         selected = erofsCompression == comp,
+                                        enabled = isSupported,
                                         onClick = {
                                             erofsCompression = comp
                                             erofsLevel = comp.defaultLevel
@@ -784,6 +847,17 @@ fun CompressArchiveBottomSheet(
                             },
                             label = { Text(stringResource(R.string.compress_ext4_size_label)) },
                             placeholder = { Text(stringResource(R.string.compress_ext4_size_hint)) },
+                            supportingText = if (sourceDirEstimateBytes > 0L) {
+                                {
+                                    Text(
+                                        text = "~${formatBytes(sourceDirEstimateBytes)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
                             singleLine = true,
                             isError = !ext4SizeValid,
                             shape = RoundedCornerShape(16.dp),
@@ -867,11 +941,14 @@ fun CompressArchiveBottomSheet(
 private fun ModeChoiceChip(
     label: String,
     selected: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     FilterChip(
         selected = selected,
         onClick = onClick,
+        enabled = enabled,
+        modifier = if (enabled) Modifier else Modifier.alpha(0.45f),
         shape = ExpressiveShapes.PillShape,
         leadingIcon = if (selected) {
             {

@@ -244,10 +244,161 @@ private fun detectFsFromBuffer(head4096: ByteArray, isoProbe: ByteArray?): Pair<
     return null
 }
 
-private fun sniffDiskImageHeader(item: FileItem): DetectedDiskImageInfo {
+private fun readSparseLogicalRegionFromBytes(
+    buf: ByteArray,
+    logicalStart: Long,
+    length: Int,
+): ByteArray? {
+    if (buf.size < 28) return null
+    if (readLeInt(buf, 0) != SPARSE_MAGIC) return null
+    val fileHdrSz = readLeU16(buf, 8).toLong()
+    val chunkHdrSz = readLeU16(buf, 10).toLong()
+    val blkSz = readLeU32(buf, 12)
+    val totalChunks = readLeU32(buf, 20)
+    if (fileHdrSz < 28L || chunkHdrSz < 12L || blkSz == 0L) return null
+
+    val out = ByteArray(length)
+    val targetEnd = logicalStart + length
+    var fileOffset = fileHdrSz
+    var logicalPos = 0L
+    var anyHit = false
+
+    val maxChunks = totalChunks.coerceAtMost(2048L)
+    for (i in 0L until maxChunks) {
+        if (logicalPos >= targetEnd) break
+        if (fileOffset < 0L || fileOffset + 12L > buf.size.toLong()) break
+        val off = fileOffset.toInt()
+        val chunkType = readLeU16(buf, off)
+        val chunkBlocks = readLeU32(buf, off + 4)
+        val totalSz = readLeU32(buf, off + 8)
+        if (totalSz < chunkHdrSz) break
+        val payloadOffset = fileOffset + chunkHdrSz
+        val payloadBytes = totalSz - chunkHdrSz
+        val outBytes = chunkBlocks * blkSz
+        val chunkEnd = logicalPos + outBytes
+
+        if (chunkEnd > logicalStart && logicalPos < targetEnd) {
+            val overlapStart = maxOf(logicalPos, logicalStart)
+            val overlapEnd = minOf(chunkEnd, targetEnd)
+            val copyLen = (overlapEnd - overlapStart).toInt()
+            val dstOff = (overlapStart - logicalStart).toInt()
+            when (chunkType) {
+                CHUNK_TYPE_RAW -> {
+                    val srcOff = payloadOffset + (overlapStart - logicalPos)
+                    if (srcOff >= 0L && srcOff + copyLen <= buf.size.toLong()) {
+                        System.arraycopy(buf, srcOff.toInt(), out, dstOff, copyLen)
+                        anyHit = true
+                    }
+                }
+                CHUNK_TYPE_FILL -> {
+                    if (payloadBytes >= 4L && payloadOffset >= 0L && payloadOffset + 4L <= buf.size.toLong()) {
+                        val patOff = payloadOffset.toInt()
+                        for (k in 0 until copyLen) {
+                            out[dstOff + k] = buf[patOff + ((overlapStart - logicalPos + k) and 3L).toInt()]
+                        }
+                        anyHit = true
+                    }
+                }
+                CHUNK_TYPE_DONT_CARE, CHUNK_TYPE_CRC32 -> {
+                    anyHit = true
+                }
+            }
+        }
+
+        if (chunkType != CHUNK_TYPE_CRC32) {
+            logicalPos = chunkEnd
+        }
+        fileOffset += totalSz
+    }
+    return if (anyHit) out else null
+}
+
+private fun sniffDiskImageFromHeaderBytes(
+    buf: ByteArray,
+    ext: String,
+): DetectedDiskImageInfo {
+    val isSparse = (buf.size >= 4 && readLeInt(buf, 0) == SPARSE_MAGIC) || ext == "simg"
+    if (isSparse) {
+        val lp1 = readSparseLogicalRegionFromBytes(buf, 0x1000L, 4)
+        val lp2 = readSparseLogicalRegionFromBytes(buf, 0x2000L, 4)
+        val isSuper = (lp1 != null && readLeInt(lp1, 0) == LP_GEOMETRY_MAGIC) ||
+            (lp2 != null && readLeInt(lp2, 0) == LP_GEOMETRY_MAGIC)
+        if (isSuper) {
+            return DetectedDiskImageInfo(
+                formatLabel = "Android Super (SIMG)",
+                isSparse = true,
+                isSuper = true,
+                forceReadOnly = true,
+            )
+        }
+        val head = readSparseLogicalRegionFromBytes(buf, 0L, 4096)
+        val inner = if (head != null) detectFsFromBuffer(head, null) else null
+        if (inner != null) {
+            return DetectedDiskImageInfo(
+                formatLabel = "Android Sparse (${inner.first})",
+                detectedFsType = inner.second,
+                isSparse = true,
+                forceReadOnly = inner.second in READ_ONLY_FS_TYPES,
+            )
+        }
+        return DetectedDiskImageInfo(
+            formatLabel = "Android Sparse (SIMG)",
+            isSparse = true,
+        )
+    }
+
+    val hasLp1 = buf.size >= 0x1004 && readLeInt(buf, 0x1000) == LP_GEOMETRY_MAGIC
+    val hasLp2 = buf.size >= 0x2004 && readLeInt(buf, 0x2000) == LP_GEOMETRY_MAGIC
+    if (hasLp1 || hasLp2) {
+        return DetectedDiskImageInfo(
+            formatLabel = "Android Super (LP)",
+            isSuper = true,
+            forceReadOnly = true,
+        )
+    }
+
+    val headLen = minOf(buf.size, 4096)
+    val head = if (headLen > 0) buf.copyOfRange(0, headLen) else null
+    val isoProbe = when {
+        buf.size >= 0x8006 -> buf.copyOfRange(0x8001, 0x8006)
+        else -> null
+    }?.takeIf { String(it, Charsets.US_ASCII) == "CD001" }
+        ?: (if (buf.size >= 0x8806) buf.copyOfRange(0x8801, 0x8806) else null)
+            ?.takeIf { String(it, Charsets.US_ASCII) == "CD001" }
+        ?: (if (buf.size >= 0x9006) buf.copyOfRange(0x9001, 0x9006) else null)
+            ?.takeIf { String(it, Charsets.US_ASCII) == "CD001" }
+    val detected = if (head != null) detectFsFromBuffer(head, isoProbe) else null
+    if (detected != null) {
+        return DetectedDiskImageInfo(
+            formatLabel = detected.first,
+            detectedFsType = detected.second,
+            forceReadOnly = detected.second in READ_ONLY_FS_TYPES,
+        )
+    }
+
+    return when (ext) {
+        "iso" -> DetectedDiskImageInfo(
+            formatLabel = "ISO9660",
+            detectedFsType = "iso9660",
+            forceReadOnly = true,
+        )
+        else -> DetectedDiskImageInfo(formatLabel = "")
+    }
+}
+
+private suspend fun sniffDiskImageHeader(
+    item: FileItem,
+    readHeaderBytes: (suspend (String, Int) -> ByteArray?)? = null,
+): DetectedDiskImageInfo {
     val ext = item.extension.lowercase(Locale.ROOT)
     val file = File(item.path)
     if (!file.exists() || !file.isFile || !file.canRead()) {
+        if (readHeaderBytes != null) {
+            val headerBuf = runCatching { readHeaderBytes(item.path, 65536) }.getOrNull()
+            if (headerBuf != null && headerBuf.isNotEmpty()) {
+                return sniffDiskImageFromHeaderBytes(headerBuf, ext)
+            }
+        }
         return when (ext) {
             "simg" -> DetectedDiskImageInfo(formatLabel = "Android Sparse (SIMG)", isSparse = true)
             "iso" -> DetectedDiskImageInfo(formatLabel = "ISO9660", detectedFsType = "iso9660", forceReadOnly = true)
@@ -346,6 +497,7 @@ fun MountImageQuickBottomSheet(
     onCheckFs: () -> Unit,
     onConvertSimgToRaw: () -> Unit,
     onDismiss: () -> Unit,
+    readHeaderBytes: (suspend (String, Int) -> ByteArray?)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val extLower = remember(item.extension) { item.extension.lowercase(Locale.ROOT) }
@@ -355,9 +507,9 @@ fun MountImageQuickBottomSheet(
     var readOnly by remember(item.path) { mutableStateOf(true) }
     var selectedFs by remember(item.path) { mutableStateOf("auto") }
 
-    LaunchedEffect(item.path) {
+    LaunchedEffect(item.path, readHeaderBytes) {
         isDetecting = true
-        val info = withContext(Dispatchers.IO) { sniffDiskImageHeader(item) }
+        val info = withContext(Dispatchers.IO) { sniffDiskImageHeader(item, readHeaderBytes) }
         detected = info
         if (info.forceReadOnly) {
             readOnly = true

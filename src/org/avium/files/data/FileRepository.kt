@@ -20,15 +20,19 @@ import android.system.OsConstants
 import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.Locale
+import java.util.zip.CRC32
 import kotlin.coroutines.coroutineContext
 
 class FileRepository(private val context: Context) {
@@ -253,32 +257,57 @@ class FileRepository(private val context: Context) {
     suspend fun deleteAll(
         paths: List<String>,
         onProgress: (OperationProgress) -> Unit = {},
-    ): Result<Int> = withContext(Dispatchers.IO) {
+        isCancelled: () -> Boolean = { false },
+        label: String = "delete",
+    ): Result<Int> = deleteAllDetailed(
+        paths = paths,
+        onProgress = onProgress,
+        isCancelled = isCancelled,
+        label = label,
+    ).map { it.first }
+
+    suspend fun deleteAllDetailed(
+        paths: List<String>,
+        onProgress: (OperationProgress) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+        label: String = "delete",
+    ): Result<Pair<Int, Int>> = withContext(Dispatchers.IO) {
         runCatching {
             val total = paths.size
             var deleted = 0
+            var failed = 0
             val affected = ArrayList<String>()
             for ((index, path) in paths.withIndex()) {
-                coroutineContext.ensureActive()
+                checkNotCancelled(isCancelled)
                 val target = File(path)
                 onProgress(
                     OperationProgress(
-                        label = "delete",
+                        label = label,
                         current = index,
                         total = total,
                         currentFileName = target.name,
+                        cancellable = true,
                     ),
                 )
-                if (deleteRecursivelySafe(target)) {
+                if (deleteRecursivelySafe(target, isCancelled)) {
                     deleted++
                     affected.add(path)
+                } else {
+                    failed++
                 }
             }
-            onProgress(OperationProgress(label = "delete", current = total, total = total))
+            onProgress(
+                OperationProgress(
+                    label = label,
+                    current = total,
+                    total = total,
+                    cancellable = true,
+                ),
+            )
             if (affected.isNotEmpty()) {
                 scanMedia(affected)
             }
-            deleted
+            deleted to failed
         }
     }
 
@@ -287,8 +316,12 @@ class FileRepository(private val context: Context) {
         destDirPath: String,
         op: ClipboardOp,
         onProgress: (OperationProgress) -> Unit = {},
+        conflictResolution: ConflictResolution = ConflictResolution.RENAME,
+        isCancelled: () -> Boolean = { false },
+        label: String = if (op == ClipboardOp.COPY) "copy" else "move",
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
+            checkNotCancelled(isCancelled)
             val destDir = File(destDirPath)
             if (!destDir.exists() || !destDir.isDirectory) {
                 throw IllegalArgumentException("Destination folder does not exist")
@@ -298,47 +331,153 @@ class FileRepository(private val context: Context) {
             var processed = 0
             val scannedPaths = ArrayList<String>()
 
-            for ((index, sourcePath) in sourcePaths.withIndex()) {
-                coroutineContext.ensureActive()
+            // Pre-sum total bytes across sources for accurate progress, speed & ETA
+            val perSourceBytes = LongArray(total)
+            var totalBytes = 0L
+            for ((idx, sourcePath) in sourcePaths.withIndex()) {
+                checkNotCancelled(isCancelled)
                 val src = File(sourcePath)
-                if (!src.exists()) continue
+                if (!src.exists() && !isSymlink(src)) continue
+                val sz = computeSourceSizeFast(src, isCancelled)
+                perSourceBytes[idx] = sz
+                totalBytes += sz
+            }
 
+            val tracker = TransferSpeedTracker()
+            var bytesProcessed = 0L
+            var lastEmitNs = 0L
+            val progressIntervalNs = 80_000_000L
+
+            fun emitProgress(currentIdx: Int, fileName: String, force: Boolean = false) {
+                val nowNs = System.nanoTime()
+                if (!force && lastEmitNs != 0L && (nowNs - lastEmitNs) < progressIntervalNs) {
+                    return
+                }
+                lastEmitNs = nowNs
+                val (speed, eta) = tracker.record(bytesProcessed, totalBytes)
                 onProgress(
                     OperationProgress(
-                        label = if (op == ClipboardOp.COPY) "copy" else "move",
-                        current = index,
+                        label = label,
+                        current = currentIdx,
                         total = total,
-                        currentFileName = src.name,
+                        currentFileName = fileName,
+                        bytesProcessed = bytesProcessed,
+                        totalBytes = totalBytes,
+                        speedBytesPerSec = speed,
+                        etaSeconds = eta,
+                        cancellable = true,
                     ),
                 )
+            }
 
-                val srcCanonical = src.canonicalPath
-                if (src.isDirectory &&
-                    (destCanonical == srcCanonical ||
-                        destCanonical.startsWith(srcCanonical + File.separator))
-                ) {
-                    throw IllegalArgumentException(
-                        "Cannot ${op.name.lowercase(Locale.ROOT)} \"${src.name}\" into itself",
-                    )
+            for ((index, sourcePath) in sourcePaths.withIndex()) {
+                checkNotCancelled(isCancelled)
+                val src = File(sourcePath)
+                val srcIsSym = isSymlink(src)
+                if (!src.exists() && !srcIsSym) continue
+
+                emitProgress(index, src.name, force = true)
+
+                val srcIsDir = !srcIsSym && src.isDirectory
+                if (srcIsDir) {
+                    val srcCanonical = src.canonicalPath
+                    if (destCanonical == srcCanonical ||
+                        destCanonical.startsWith(srcCanonical + File.separator)
+                    ) {
+                        throw IllegalArgumentException(
+                            "Cannot ${op.name.lowercase(Locale.ROOT)} \"${src.name}\" into itself",
+                        )
+                    }
                 }
 
                 // Moving into the exact same parent directory is a no-op
                 val srcParentCanonical = src.parentFile?.canonicalPath
                 if (op == ClipboardOp.MOVE && srcParentCanonical == destCanonical) {
+                    bytesProcessed += perSourceBytes[index]
                     processed++
                     continue
                 }
 
-                val target = resolveConflictTarget(destDir, src.name, src.isDirectory)
+                val directCandidate = File(destDir, src.name)
+                val directExists = directCandidate.exists() || isSymlink(directCandidate)
+                val target: File = when {
+                    !directExists -> directCandidate
+                    conflictResolution == ConflictResolution.SKIP -> {
+                        bytesProcessed += perSourceBytes[index]
+                        continue
+                    }
+                    conflictResolution == ConflictResolution.RENAME -> {
+                        resolveConflictTarget(destDir, src.name, srcIsDir)
+                    }
+                    conflictResolution == ConflictResolution.REPLACE -> {
+                        val sameFile = runCatching {
+                            !srcIsSym && !isSymlink(directCandidate) &&
+                                src.canonicalPath == directCandidate.canonicalPath
+                        }.getOrDefault(false)
+                        if (sameFile) {
+                            bytesProcessed += perSourceBytes[index]
+                            processed++
+                            continue
+                        }
+                        if (!deleteRecursivelySafe(directCandidate, isCancelled)) {
+                            throw IllegalStateException("Failed to replace existing \"${directCandidate.name}\"")
+                        }
+                        directCandidate
+                    }
+                    conflictResolution == ConflictResolution.MERGE -> {
+                        if (srcIsDir && !isSymlink(directCandidate) && directCandidate.isDirectory) {
+                            directCandidate
+                        } else {
+                            val sameFile = runCatching {
+                                !srcIsSym && !isSymlink(directCandidate) &&
+                                    src.canonicalPath == directCandidate.canonicalPath
+                            }.getOrDefault(false)
+                            if (sameFile) {
+                                bytesProcessed += perSourceBytes[index]
+                                processed++
+                                continue
+                            }
+                            if (!deleteRecursivelySafe(directCandidate, isCancelled)) {
+                                throw IllegalStateException("Failed to replace existing \"${directCandidate.name}\"")
+                            }
+                            directCandidate
+                        }
+                    }
+                    else -> resolveConflictTarget(destDir, src.name, srcIsDir)
+                }
+
+                val isMergingIntoExistingDir = conflictResolution == ConflictResolution.MERGE &&
+                    srcIsDir && target.exists() && target.isDirectory
+
                 when (op) {
                     ClipboardOp.COPY -> {
-                        copyRecursivelySafe(src, target)
+                        copyRecursivelySafe(
+                            src = src,
+                            dst = target,
+                            conflictResolution = conflictResolution,
+                            isCancelled = isCancelled,
+                        ) { delta, activeName ->
+                            bytesProcessed += delta
+                            emitProgress(index, activeName)
+                        }
                         scannedPaths.add(target.absolutePath)
                     }
                     ClipboardOp.MOVE -> {
-                        if (!src.renameTo(target)) {
-                            copyRecursivelySafe(src, target)
-                            if (!deleteRecursivelySafe(src)) {
+                        val renamedDirectly = !isMergingIntoExistingDir && src.renameTo(target)
+                        if (renamedDirectly) {
+                            bytesProcessed += perSourceBytes[index]
+                            emitProgress(index, src.name)
+                        } else {
+                            copyRecursivelySafe(
+                                src = src,
+                                dst = target,
+                                conflictResolution = conflictResolution,
+                                isCancelled = isCancelled,
+                            ) { delta, activeName ->
+                                bytesProcessed += delta
+                                emitProgress(index, activeName)
+                            }
+                            if (!deleteRecursivelySafe(src, isCancelled)) {
                                 throw IllegalStateException(
                                     "Copied \"${src.name}\" but failed to remove original",
                                 )
@@ -351,17 +490,80 @@ class FileRepository(private val context: Context) {
                 processed++
             }
 
+            val finalBytes = maxOf(bytesProcessed, totalBytes)
+            val (finalSpeed, _) = tracker.record(finalBytes, finalBytes)
             onProgress(
                 OperationProgress(
-                    label = if (op == ClipboardOp.COPY) "copy" else "move",
+                    label = label,
                     current = total,
                     total = total,
+                    bytesProcessed = finalBytes,
+                    totalBytes = finalBytes,
+                    speedBytesPerSec = finalSpeed,
+                    etaSeconds = 0L,
+                    cancellable = true,
                 ),
             )
             if (scannedPaths.isNotEmpty()) {
                 scanMedia(scannedPaths)
             }
             processed
+        }
+    }
+
+    suspend fun batchRename(
+        items: List<FileItem>,
+        prefix: String,
+        suffix: String,
+        findText: String,
+        replaceText: String,
+        startNumber: Int? = null,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            var renamed = 0
+            val scanned = ArrayList<String>()
+            for ((index, item) in items.withIndex()) {
+                coroutineContext.ensureActive()
+                val src = File(item.path)
+                if (!src.exists() && !isSymlink(src)) continue
+                val parent = src.parentFile ?: continue
+
+                val (stem, ext) = splitNameAndExtension(item.name, item.isDirectory)
+                val replacedStem = if (findText.isNotEmpty()) {
+                    stem.replace(findText, replaceText)
+                } else {
+                    stem
+                }
+                val numPart = if (startNumber != null) {
+                    val seq = startNumber + index
+                    val baseBuilt = "$prefix$replacedStem$suffix"
+                    if (baseBuilt.isEmpty() || baseBuilt.endsWith('_') || baseBuilt.endsWith('-') || baseBuilt.endsWith(' ')) {
+                        "$seq"
+                    } else {
+                        "_$seq"
+                    }
+                } else {
+                    ""
+                }
+                val newNameRaw = "$prefix$replacedStem$suffix$numPart$ext"
+                val newName = validateEntryName(newNameRaw)
+                if (newName == item.name) continue
+
+                val target = File(parent, newName)
+                if (target.exists() && target.absolutePath != src.absolutePath) {
+                    throw IllegalStateException("A file or folder named \"$newName\" already exists")
+                }
+                if (!src.renameTo(target)) {
+                    throw IllegalStateException("Failed to rename \"${src.name}\" to \"$newName\"")
+                }
+                scanned.add(src.absolutePath)
+                scanned.add(target.absolutePath)
+                renamed++
+            }
+            if (scanned.isNotEmpty()) {
+                scanMedia(scanned)
+            }
+            renamed
         }
     }
 
@@ -415,6 +617,34 @@ class FileRepository(private val context: Context) {
                 md5.digest().toHexString() to sha256.digest().toHexString()
             }
         }
+
+    suspend fun computeChecksums(file: File): Map<String, String> = withContext(Dispatchers.IO) {
+        if (!file.exists() || !file.isFile) {
+            throw IllegalArgumentException("Not a readable file: ${file.absolutePath}")
+        }
+        val md5 = MessageDigest.getInstance("MD5")
+        val sha1 = MessageDigest.getInstance("SHA-1")
+        val sha256 = MessageDigest.getInstance("SHA-256")
+        val crc32 = CRC32()
+        val buffer = ByteArray(64 * 1024)
+        BufferedInputStream(FileInputStream(file), buffer.size).use { input ->
+            while (true) {
+                coroutineContext.ensureActive()
+                val read = input.read(buffer)
+                if (read <= 0) break
+                md5.update(buffer, 0, read)
+                sha1.update(buffer, 0, read)
+                sha256.update(buffer, 0, read)
+                crc32.update(buffer, 0, read)
+            }
+        }
+        linkedMapOf(
+            "MD5" to md5.digest().toHexString(),
+            "SHA-1" to sha1.digest().toHexString(),
+            "SHA-256" to sha256.digest().toHexString(),
+            "CRC32" to String.format(Locale.US, "%08x", crc32.value),
+        )
+    }
 
     suspend fun readTextFile(
         path: String,
@@ -536,60 +766,147 @@ class FileRepository(private val context: Context) {
         }
     }
 
-    private suspend fun deleteRecursivelySafe(target: File): Boolean {
+    private suspend fun checkNotCancelled(isCancelled: () -> Boolean) {
         coroutineContext.ensureActive()
-        if (!target.exists() && !isSymlink(target)) return false
-        if (isSymlink(target) || !target.isDirectory) {
+        if (isCancelled()) {
+            throw CancellationException("Operation cancelled")
+        }
+    }
+
+    private suspend fun computeSourceSizeFast(root: File, isCancelled: () -> Boolean): Long {
+        checkNotCancelled(isCancelled)
+        if (isSymlink(root)) return 0L
+        if (!root.isDirectory) return root.length().coerceAtLeast(0L)
+        var sum = 0L
+        val stack = ArrayDeque<File>()
+        stack.add(root)
+        while (stack.isNotEmpty()) {
+            checkNotCancelled(isCancelled)
+            val dir = stack.removeFirst()
+            val children = dir.listFiles() ?: continue
+            for (child in children) {
+                if (isSymlink(child)) continue
+                if (child.isDirectory) {
+                    stack.addLast(child)
+                } else {
+                    sum += child.length().coerceAtLeast(0L)
+                }
+            }
+        }
+        return sum
+    }
+
+    private suspend fun deleteRecursivelySafe(
+        target: File,
+        isCancelled: () -> Boolean = { false },
+    ): Boolean {
+        checkNotCancelled(isCancelled)
+        val sym = isSymlink(target)
+        if (!target.exists() && !sym) return false
+        if (sym || !target.isDirectory) {
             return target.delete()
         }
         val children = target.listFiles()
         if (children != null) {
             for (child in children) {
-                deleteRecursivelySafe(child)
+                deleteRecursivelySafe(child, isCancelled)
             }
         }
         return target.delete()
     }
 
-    private suspend fun copyRecursivelySafe(src: File, dst: File) {
-        coroutineContext.ensureActive()
+    private suspend fun copyRecursivelySafe(
+        src: File,
+        dst: File,
+        conflictResolution: ConflictResolution = ConflictResolution.REPLACE,
+        isCancelled: () -> Boolean = { false },
+        onBytesCopied: (delta: Long, fileName: String) -> Unit = { _, _ -> },
+    ) {
+        checkNotCancelled(isCancelled)
+        if (isSymlink(src)) {
+            val linkTarget = runCatching { Os.readlink(src.path) }.getOrNull()
+            if (linkTarget != null) {
+                if (dst.exists() || isSymlink(dst)) {
+                    deleteRecursivelySafe(dst, isCancelled)
+                }
+                dst.parentFile?.mkdirs()
+                try {
+                    Os.symlink(linkTarget, dst.path)
+                    return
+                } catch (_: ErrnoException) {
+                    // Fallback on filesystems without symlink support (e.g. FAT32/FUSE)
+                    if (src.exists() && src.isFile) {
+                        copyRegularFileWithProgress(src, dst, isCancelled, onBytesCopied)
+                    }
+                    return
+                }
+            }
+            return
+        }
         if (src.isDirectory) {
             if (!dst.exists() && !dst.mkdirs()) {
                 throw IllegalStateException("Failed to create directory \"${dst.name}\"")
             }
             val children = src.listFiles() ?: return
             for (child in children) {
-                if (isSymlink(child)) continue
-                copyRecursivelySafe(child, File(dst, child.name))
+                checkNotCancelled(isCancelled)
+                val childDst = File(dst, child.name)
+                if ((childDst.exists() || isSymlink(childDst)) && !child.isDirectory) {
+                    when (conflictResolution) {
+                        ConflictResolution.SKIP -> continue
+                        ConflictResolution.RENAME -> {
+                            val uniqueDst = resolveConflictTarget(dst, child.name, false)
+                            copyRecursivelySafe(child, uniqueDst, conflictResolution, isCancelled, onBytesCopied)
+                            continue
+                        }
+                        ConflictResolution.REPLACE, ConflictResolution.MERGE -> {
+                            deleteRecursivelySafe(childDst, isCancelled)
+                        }
+                    }
+                }
+                copyRecursivelySafe(child, childDst, conflictResolution, isCancelled, onBytesCopied)
             }
         } else {
-            dst.parentFile?.mkdirs()
-            val buffer = ByteArray(64 * 1024)
-            FileInputStream(src).use { input ->
-                FileOutputStream(dst).use { output ->
+            copyRegularFileWithProgress(src, dst, isCancelled, onBytesCopied)
+        }
+    }
+
+    private suspend fun copyRegularFileWithProgress(
+        src: File,
+        dst: File,
+        isCancelled: () -> Boolean,
+        onBytesCopied: (delta: Long, fileName: String) -> Unit,
+    ) {
+        dst.parentFile?.mkdirs()
+        val buffer = ByteArray(64 * 1024)
+        try {
+            BufferedInputStream(FileInputStream(src), buffer.size).use { input ->
+                BufferedOutputStream(FileOutputStream(dst), buffer.size).use { output ->
                     while (true) {
-                        coroutineContext.ensureActive()
+                        checkNotCancelled(isCancelled)
                         val read = input.read(buffer)
                         if (read <= 0) break
                         output.write(buffer, 0, read)
+                        onBytesCopied(read.toLong(), src.name)
                     }
                     output.flush()
                 }
             }
             dst.setLastModified(src.lastModified())
+        } catch (ce: CancellationException) {
+            runCatching { dst.delete() }
+            throw ce
         }
     }
 
     private fun resolveConflictTarget(destDir: File, originalName: String, isDir: Boolean): File {
         var candidate = File(destDir, originalName)
-        if (!candidate.exists()) return candidate
+        if (!candidate.exists() && !isSymlink(candidate)) return candidate
 
-        val dotIdx = if (!isDir) originalName.lastIndexOf('.') else -1
-        val stem = if (dotIdx > 0) originalName.substring(0, dotIdx) else originalName
-        val ext = if (dotIdx > 0) originalName.substring(dotIdx) else ""
+        val (stem, ext) = splitNameAndExtension(originalName, isDir)
 
         var counter = 1
-        while (candidate.exists()) {
+        while (candidate.exists() || isSymlink(candidate)) {
             candidate = File(destDir, "$stem ($counter)$ext")
             counter++
         }
@@ -636,10 +953,22 @@ class FileRepository(private val context: Context) {
             "py", "c", "cc", "cpp", "h", "hpp", "rs", "go", "js", "ts", "jsx", "tsx", "html",
             "htm", "css", "scss", "sql", "gradle", "bp", "mk", "rc", "gitignore", "env",
         )
+        val COMPOUND_EXTENSIONS = listOf(
+            "new.dat.br",
+            "new.dat",
+            "tar.gz",
+            "tar.bz2",
+            "tar.xz",
+            "tar.lzma",
+            "tar.lz4",
+            "tar.zst",
+        )
+
         private val SUPPORTED_ARCHIVE_EXTENSIONS = setOf(
             "zip", "jar", "cbz",
             "7z", "rar", "cbr",
             "tar", "tgz", "tbz2", "txz", "tzst", "tlz",
+            "tar.gz", "tar.bz2", "tar.xz", "tar.lzma", "tar.lz4", "tar.zst",
             "gz", "bz2", "xz", "lzma", "lz4", "zst",
             "iso", "udf", "wim", "esd", "swm", "cab", "cpio",
         )
@@ -679,6 +1008,13 @@ class FileRepository(private val context: Context) {
         }
 
         fun getExtension(name: String): String {
+            val lower = name.lowercase(Locale.ROOT)
+            for (compound in COMPOUND_EXTENSIONS) {
+                val suffix = ".$compound"
+                if (lower.endsWith(suffix) && lower.length > suffix.length) {
+                    return compound
+                }
+            }
             val dot = name.lastIndexOf('.')
             return if (dot > 0 && dot < name.lastIndex) {
                 name.substring(dot + 1).lowercase(Locale.ROOT)
@@ -687,13 +1023,34 @@ class FileRepository(private val context: Context) {
             }
         }
 
+        fun splitNameAndExtension(name: String, isDirectory: Boolean = false): Pair<String, String> {
+            if (isDirectory) return name to ""
+            val lower = name.lowercase(Locale.ROOT)
+            for (compound in COMPOUND_EXTENSIONS) {
+                val suffix = ".$compound"
+                if (lower.endsWith(suffix) && name.length > suffix.length) {
+                    return name.dropLast(suffix.length) to name.takeLast(suffix.length)
+                }
+            }
+            val dot = name.lastIndexOf('.')
+            return if (dot > 0 && dot < name.lastIndex) {
+                name.substring(0, dot) to name.substring(dot)
+            } else {
+                name to ""
+            }
+        }
+
         fun resolveMimeType(name: String, isDirectory: Boolean = false): String {
             if (isDirectory) return "resource/folder"
             val lower = name.lowercase(Locale.ROOT)
             when {
+                lower.endsWith(".new.dat.br") -> return "application/x-brotli"
+                lower.endsWith(".new.dat") -> return "application/octet-stream"
                 lower.endsWith(".tar.gz") -> return "application/gzip"
                 lower.endsWith(".tar.bz2") -> return "application/x-bzip2"
                 lower.endsWith(".tar.xz") -> return "application/x-xz"
+                lower.endsWith(".tar.lzma") -> return "application/x-lzma"
+                lower.endsWith(".tar.lz4") -> return "application/x-lz4"
                 lower.endsWith(".tar.zst") -> return "application/zstd"
             }
             val ext = getExtension(lower)
@@ -880,12 +1237,18 @@ class FileRepository(private val context: Context) {
             var perms = ""
             var canRead = true
             var canWrite = true
+            var uid = -1
+            var gid = -1
+            var symlinkTarget = ""
 
             try {
                 val lst = Os.lstat(fullPath)
                 val lmode = lst.st_mode
+                uid = lst.st_uid
+                gid = lst.st_gid
                 symlink = OsConstants.S_ISLNK(lmode)
                 if (symlink) {
+                    symlinkTarget = runCatching { Os.readlink(fullPath) }.getOrDefault("")
                     val target = try {
                         Os.stat(fullPath)
                     } catch (_: ErrnoException) {
@@ -943,6 +1306,9 @@ class FileRepository(private val context: Context) {
                 permissions = perms,
                 canRead = canRead,
                 canWrite = canWrite,
+                uid = uid,
+                gid = gid,
+                symlinkTarget = symlinkTarget,
             )
         }
 
