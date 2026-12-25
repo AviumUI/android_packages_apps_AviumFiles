@@ -2623,31 +2623,72 @@ class PrivilegedBackend(private val context: Context) {
                 fi
                 ;;
             esac
-            out=$(losetup -f --show$roFlag$offFlag$sizeLimitLong "${'$'}real_path" 2>&1)
-            rc=${'$'}?
-            if [ ${'$'}rc -eq 0 ]; then
+            fix_loop_node() {
+              d="${'$'}1"
+              b="${'$'}{d##*/}"
+              if [ -r "/sys/block/${'$'}b/dev" ]; then
+                mm=$(cat "/sys/block/${'$'}b/dev" 2>/dev/null || true)
+                maj="${'$'}{mm%%:*}"
+                min="${'$'}{mm#*:}"
+                if [ -n "${'$'}maj" ] && [ -n "${'$'}min" ]; then
+                  cur=$(stat -c '%t:%T' "${'$'}d" 2>/dev/null || true)
+                  exp=$(printf '%x:%x' "${'$'}maj" "${'$'}min" 2>/dev/null || true)
+                  if [ ! -b "${'$'}d" ] || { [ -n "${'$'}cur" ] && [ -n "${'$'}exp" ] && [ "${'$'}cur" != "${'$'}exp" ]; }; then
+                    rm -f "${'$'}d" 2>/dev/null || true
+                    mknod "${'$'}d" b "${'$'}maj" "${'$'}min" 2>/dev/null && chmod 0600 "${'$'}d" 2>/dev/null || true
+                  fi
+                fi
+              fi
+            }
+            last_err=""
+            # 1. Safe two-step attach first: avoids Toybox `losetup -f FILE` EBUSY FD-leak loop
+            #    and self-heals any mismatched /dev/block/loopN major:minor node before attaching.
+            for attempt in 1 2 3 4; do
+              dev=$(losetup -f 2>&1 | head -n 1 | tr -d '\r\n' || true)
+              case "${'$'}dev" in
+                /dev/*)
+                  fix_loop_node "${'$'}dev"
+                  if [ -n ${shellQuote(sizeLimitShort)} ]; then
+                    err=$(losetup$roFlag$offFlag$sizeLimitShort "${'$'}dev" "${'$'}real_path" 2>&1)
+                    if [ ${'$'}? -eq 0 ]; then
+                      printf '%s\n' "${'$'}dev"
+                      exit 0
+                    fi
+                    last_err="${'$'}err"
+                    err2=$(losetup$roFlag$offFlag$sizeLimitLong "${'$'}dev" "${'$'}real_path" 2>&1)
+                    if [ ${'$'}? -eq 0 ]; then
+                      printf '%s\n' "${'$'}dev"
+                      exit 0
+                    fi
+                    last_err="${'$'}err2"
+                  else
+                    err=$(losetup$roFlag$offFlag "${'$'}dev" "${'$'}real_path" 2>&1)
+                    if [ ${'$'}? -eq 0 ]; then
+                      printf '%s\n' "${'$'}dev"
+                      exit 0
+                    fi
+                    last_err="${'$'}err"
+                  fi
+                  ;;
+                *)
+                  last_err="${'$'}dev"
+                  break
+                  ;;
+              esac
+            done
+            # 2. Fallback: Toybox short flags (-f -s -S) then GNU/util-linux (--show --sizelimit)
+            out=$(losetup -f -s$roFlag$offFlag$sizeLimitShort "${'$'}real_path" 2>&1)
+            if [ ${'$'}? -eq 0 ]; then
               printf '%s\n' "${'$'}out"
               exit 0
             fi
-            if [ -n ${shellQuote(sizeLimitShort)} ]; then
-              out2=$(losetup -f --show$roFlag$offFlag$sizeLimitShort "${'$'}real_path" 2>&1)
-              if [ ${'$'}? -eq 0 ]; then
-                printf '%s\n' "${'$'}out2"
-                exit 0
-              fi
+            [ -z "${'$'}last_err" ] && last_err="${'$'}out"
+            out2=$(losetup -f --show$roFlag$offFlag$sizeLimitLong "${'$'}real_path" 2>&1)
+            if [ ${'$'}? -eq 0 ]; then
+              printf '%s\n' "${'$'}out2"
+              exit 0
             fi
-            dev=$(losetup -f 2>/dev/null | head -n 1 | tr -d '\r\n' || true)
-            if [ -n "${'$'}dev" ]; then
-              if losetup$roFlag$offFlag$sizeLimitLong "${'$'}dev" "${'$'}real_path" >/dev/null 2>&1; then
-                printf '%s\n' "${'$'}dev"
-                exit 0
-              fi
-              if [ -n ${shellQuote(sizeLimitShort)} ] && losetup$roFlag$offFlag$sizeLimitShort "${'$'}dev" "${'$'}real_path" >/dev/null 2>&1; then
-                printf '%s\n' "${'$'}dev"
-                exit 0
-              fi
-            fi
-            printf '%s\n' "${'$'}out" >&2
+            printf '%s\n' "${'$'}{last_err:-${'$'}out2}" >&2
             exit 1
         """.trimIndent()
 
@@ -3879,6 +3920,7 @@ class PrivilegedBackend(private val context: Context) {
                             *.pb|*.txt|*.json|install_status*|metadata*) continue ;;
                           esac
                           sz=$(stat -c '%s' "${'$'}f" 2>/dev/null || echo 0)
+                          [ "${'$'}{sz:-0}" -lt 1048576 ] 2>/dev/null && continue
                           printf 'F|%s|%s|%s|B%s\n' "${'$'}slot" "${'$'}fname" "${'$'}f" "${'$'}sz"
                         done
                       done

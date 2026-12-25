@@ -1392,7 +1392,7 @@ class RootDaemonClient(
     }
 
     companion object {
-        const val EXPECTED_VERSION = 1
+        const val EXPECTED_VERSION = 2
 
         private const val MAGIC = 0x41565244
         private const val HEADER_SIZE = 16

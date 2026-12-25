@@ -39,6 +39,7 @@
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -1851,9 +1852,18 @@ void handle_list_dsu(const std::shared_ptr<ClientConn>& conn, uint32_t req_id) {
                 fname == "boot_complete") {
                 continue;
             }
+            auto is_numbered_img = [](const std::string& n) -> bool {
+                size_t pos = n.rfind(".img.");
+                if (pos == std::string::npos || pos + 5 >= n.size()) return false;
+                for (size_t i = pos + 5; i < n.size(); ++i) {
+                    if (n[i] < '0' || n[i] > '9') return false;
+                }
+                return true;
+            };
             if (!ends_with(fname, "_gsi") &&
                 !ends_with(fname, "_gsi.img") &&
-                !ends_with(fname, ".img")) {
+                !ends_with(fname, ".img") &&
+                !is_numbered_img(fname)) {
                 continue;
             }
 
@@ -2499,44 +2509,115 @@ void handle_attach_loop(const std::shared_ptr<ClientConn>& conn, uint32_t req_id
     std::memcpy(info.lo_file_name, lower.data(), copy_len);
     info.lo_file_name[copy_len] = '\0';
 
-    int last_err = EBUSY;
-    std::string attached_dev;
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        int idx = ::ioctl(ctl_fd, LOOP_CTL_GET_FREE);
-        if (idx < 0) {
-            last_err = errno;
-            break;
-        }
+    auto read_sysfs_loop_dev = [](int idx, dev_t& out_dev) -> bool {
+        std::string sys_path = "/sys/block/loop" + std::to_string(idx) + "/dev";
+        std::string txt = trim_trailing(read_small_text_file(sys_path.c_str(), 64));
+        if (txt.empty()) return false;
+        unsigned int maj = 0, min = 0;
+        if (std::sscanf(txt.c_str(), "%u:%u", &maj, &min) != 2) return false;
+        out_dev = makedev(maj, min);
+        return true;
+    };
 
-        std::string dev_block = "/dev/block/loop" + std::to_string(idx);
-        std::string dev_plain = "/dev/loop" + std::to_string(idx);
-        std::string loop_dev;
-
-        struct stat st{};
-        if (::stat(dev_block.c_str(), &st) == 0 && S_ISBLK(st.st_mode)) {
-            loop_dev = dev_block;
-        } else if (::stat(dev_plain.c_str(), &st) == 0 && S_ISBLK(st.st_mode)) {
-            loop_dev = dev_plain;
-        } else {
-            dev_t dev_num = makedev(7, static_cast<unsigned int>(idx));
-            if (::mknod(dev_block.c_str(), S_IFBLK | 0600, dev_num) == 0 || errno == EEXIST) {
-                loop_dev = dev_block;
-            } else if (::mknod(dev_plain.c_str(), S_IFBLK | 0600, dev_num) == 0 || errno == EEXIST) {
-                loop_dev = dev_plain;
-            } else {
-                last_err = errno;
-                break;
+    auto compute_fallback_loop_dev = [](int idx) -> dev_t {
+        std::string mp = trim_trailing(read_small_text_file("/sys/module/loop/parameters/max_part", 32));
+        unsigned int step = 1u;
+        if (!mp.empty()) {
+            char* endp = nullptr;
+            unsigned long max_part = std::strtoul(mp.c_str(), &endp, 10);
+            if (endp != mp.c_str() && max_part > 0 && max_part < 256) {
+                // Kernel loop driver rounds (max_part + 1) up to power of 2 for part_shift.
+                unsigned int need = static_cast<unsigned int>(max_part + 1);
+                while (step < need && step < 256u) step <<= 1;
             }
         }
+        return makedev(7u, static_cast<unsigned int>(idx) * step);
+    };
 
+    // Wait for ueventd and verify/self-heal /dev/block/loop<idx> st_rdev against /sys/block/loop<idx>/dev.
+    // On Android kernels with max_part=7, loopN has minor N*8 (NOT N); a wrong minor collides with
+    // another busy APEX loop device and causes infinite EBUSY / EMFILE loops.
+    auto resolve_loop_node = [&](int idx, std::string& out_dev, int& out_err) -> bool {
+        const std::string dev_block = "/dev/block/loop" + std::to_string(idx);
+        const std::string dev_plain = "/dev/loop" + std::to_string(idx);
+
+        dev_t expected_dev = 0;
+        bool has_expected = false;
+        for (int wait_i = 0; wait_i < 25; ++wait_i) {
+            if (!has_expected) {
+                has_expected = read_sysfs_loop_dev(idx, expected_dev);
+            }
+            struct stat st{};
+            if (::stat(dev_block.c_str(), &st) == 0) {
+                if (S_ISBLK(st.st_mode) && (!has_expected || st.st_rdev == expected_dev)) {
+                    out_dev = dev_block;
+                    return true;
+                }
+                if (has_expected) {
+                    // Existing node has corrupt major/minor (e.g. from wrong mknod); break immediately to repair.
+                    break;
+                }
+            } else if (::stat(dev_plain.c_str(), &st) == 0) {
+                if (S_ISBLK(st.st_mode) && (!has_expected || st.st_rdev == expected_dev)) {
+                    out_dev = dev_plain;
+                    return true;
+                }
+                if (has_expected) {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+
+        if (!has_expected) {
+            has_expected = read_sysfs_loop_dev(idx, expected_dev);
+        }
+        dev_t target_rdev = has_expected ? expected_dev : compute_fallback_loop_dev(idx);
+
+        // Self-heal mismatched node or create missing node with true major:minor.
+        auto ensure_node = [&](const std::string& path) -> bool {
+            struct stat st{};
+            if (::stat(path.c_str(), &st) == 0) {
+                if (S_ISBLK(st.st_mode) && st.st_rdev == target_rdev) {
+                    return true;
+                }
+                ::unlink(path.c_str());
+            }
+            if (::mknod(path.c_str(), S_IFBLK | 0600, target_rdev) == 0) {
+                return true;
+            }
+            if (errno == EEXIST) {
+                if (::stat(path.c_str(), &st) == 0 && S_ISBLK(st.st_mode) && st.st_rdev == target_rdev) {
+                    return true;
+                }
+            }
+            out_err = errno;
+            return false;
+        };
+
+        struct stat dir_st{};
+        if (::stat("/dev/block", &dir_st) == 0 && S_ISDIR(dir_st.st_mode)) {
+            if (ensure_node(dev_block)) {
+                out_dev = dev_block;
+                return true;
+            }
+        }
+        if (ensure_node(dev_plain)) {
+            out_dev = dev_plain;
+            return true;
+        }
+        return false;
+    };
+
+    auto try_attach_dev = [&](const std::string& loop_dev, int& out_err, bool& status_fatal) -> bool {
+        status_fatal = false;
         int loop_fd = ::open(loop_dev.c_str(), O_RDWR | O_CLOEXEC);
         if (loop_fd < 0 && read_only != 0 && (errno == EROFS || errno == EACCES)) {
             loop_fd = ::open(loop_dev.c_str(), O_RDONLY | O_CLOEXEC);
         }
         if (loop_fd < 0) {
-            last_err = errno;
-            if (last_err == EBUSY) continue;
-            break;
+            out_err = errno;
+            return false;
         }
 
         // 1. Prefer atomic LOOP_CONFIGURE (Linux 5.8+) to avoid SET_FD/SET_STATUS64 races.
@@ -2546,27 +2627,25 @@ void handle_attach_loop(const std::shared_ptr<ClientConn>& conn, uint32_t req_id
         cfg.info = info;
         if (::ioctl(loop_fd, LOOP_CONFIGURE, &cfg) == 0) {
             ::close(loop_fd);
-            attached_dev = std::move(loop_dev);
-            break;
+            return true;
         }
         int cfg_err = errno;
         if (cfg_err == EBUSY) {
-            last_err = cfg_err;
+            out_err = cfg_err;
             ::close(loop_fd);
-            continue;
+            return false;
         }
         if (cfg_err != EINVAL && cfg_err != ENOTTY && cfg_err != ENOSYS) {
-            last_err = cfg_err;
+            out_err = cfg_err;
             ::close(loop_fd);
-            break;
+            return false;
         }
 
         // 2. Fallback to LOOP_SET_FD + LOOP_SET_STATUS64 with EAGAIN/EBUSY retries.
         if (::ioctl(loop_fd, LOOP_SET_FD, backing_fd) < 0) {
-            last_err = errno;
+            out_err = errno;
             ::close(loop_fd);
-            if (last_err == EBUSY) continue;
-            break;
+            return false;
         }
 
         int status_err = 0;
@@ -2586,16 +2665,111 @@ void handle_attach_loop(const std::shared_ptr<ClientConn>& conn, uint32_t req_id
         if (!status_ok) {
             ::ioctl(loop_fd, LOOP_CLR_FD, 0);
             ::close(loop_fd);
-            ::close(ctl_fd);
-            ::close(backing_fd);
-            conn->send_error(req_id, OP_ATTACH_LOOP, status_err,
-                             std::string("LOOP_SET_STATUS64 failed on ") + loop_dev + ": " + std::strerror(status_err));
-            return;
+            out_err = status_err;
+            status_fatal = true;
+            return false;
         }
 
         ::close(loop_fd);
-        attached_dev = std::move(loop_dev);
-        break;
+        return true;
+    };
+
+    int last_err = EBUSY;
+    std::string attached_dev;
+    std::unordered_set<int> failed_indices;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        int idx = ::ioctl(ctl_fd, LOOP_CTL_GET_FREE);
+        if (idx < 0) {
+            last_err = errno;
+            break;
+        }
+
+        std::string loop_dev;
+        if (!resolve_loop_node(idx, loop_dev, last_err)) {
+            if (!failed_indices.insert(idx).second) break;
+            continue;
+        }
+
+        bool status_fatal = false;
+        if (try_attach_dev(loop_dev, last_err, status_fatal)) {
+            attached_dev = std::move(loop_dev);
+            break;
+        }
+        if (status_fatal) {
+            ::close(ctl_fd);
+            ::close(backing_fd);
+            conn->send_error(req_id, OP_ATTACH_LOOP, last_err,
+                             std::string("LOOP_SET_STATUS64 failed on ") + loop_dev + ": " + std::strerror(last_err));
+            return;
+        }
+        if (!failed_indices.insert(idx).second) {
+            // Kernel keeps handing back the same unattachable index; break to explicit scan fallback.
+            break;
+        }
+        if (last_err != EBUSY && last_err != EAGAIN && last_err != ENXIO) {
+            break;
+        }
+    }
+
+    // Fallback: scan /sys/block/loop* for any unbacked loop device and explicitly allocate if needed.
+    if (attached_dev.empty()) {
+        int max_idx = -1;
+        DIR* sb = ::opendir("/sys/block");
+        if (sb) {
+            std::vector<int> free_candidates;
+            struct dirent* de = nullptr;
+            while ((de = ::readdir(sb)) != nullptr) {
+                if (std::strncmp(de->d_name, "loop", 4) != 0) continue;
+                const char* num_s = de->d_name + 4;
+                if (*num_s < '0' || *num_s > '9') continue;
+                char* endp = nullptr;
+                long v = std::strtol(num_s, &endp, 10);
+                if (!endp || *endp != '\0' || v < 0 || v > 1024) continue;
+                int idx = static_cast<int>(v);
+                if (idx > max_idx) max_idx = idx;
+                if (failed_indices.count(idx)) continue;
+                std::string bf = "/sys/block/loop" + std::to_string(idx) + "/loop/backing_file";
+                if (::access(bf.c_str(), F_OK) != 0) {
+                    free_candidates.push_back(idx);
+                }
+            }
+            ::closedir(sb);
+            std::sort(free_candidates.begin(), free_candidates.end());
+            for (int idx : free_candidates) {
+                std::string loop_dev;
+                int err = 0;
+                if (!resolve_loop_node(idx, loop_dev, err)) continue;
+                bool status_fatal = false;
+                if (try_attach_dev(loop_dev, err, status_fatal)) {
+                    attached_dev = std::move(loop_dev);
+                    break;
+                }
+                last_err = err;
+                if (status_fatal) break;
+            }
+        }
+        // Last resort: explicitly add a fresh loop device index via LOOP_CTL_ADD.
+        if (attached_dev.empty() && max_idx >= 0 && max_idx < 1020) {
+            for (int next_idx = max_idx + 1; next_idx <= max_idx + 4; ++next_idx) {
+                if (::ioctl(ctl_fd, LOOP_CTL_ADD, next_idx) < 0 && errno != EEXIST) {
+                    last_err = errno;
+                    break;
+                }
+                std::string loop_dev;
+                int err = 0;
+                if (!resolve_loop_node(next_idx, loop_dev, err)) {
+                    last_err = err;
+                    continue;
+                }
+                bool status_fatal = false;
+                if (try_attach_dev(loop_dev, err, status_fatal)) {
+                    attached_dev = std::move(loop_dev);
+                    break;
+                }
+                last_err = err;
+                if (status_fatal) break;
+            }
+        }
     }
 
     ::close(ctl_fd);
@@ -3418,6 +3592,22 @@ int main(int argc, char** argv) {
 
     ::umask(0077);
     ::signal(SIGPIPE, SIG_IGN);
+
+    // Ensure adequate open file descriptor limit for parallel RPC + loop operations.
+    {
+        struct rlimit rl{};
+        if (::getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+            rlim_t target = 4096;
+            if (rl.rlim_cur < target) {
+                rlim_t new_hard = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= target) ? rl.rlim_max : target;
+                struct rlimit next{target, new_hard};
+                if (::setrlimit(RLIMIT_NOFILE, &next) != 0 && rl.rlim_max != RLIM_INFINITY && rl.rlim_max > rl.rlim_cur) {
+                    struct rlimit soft_only{rl.rlim_max, rl.rlim_max};
+                    ::setrlimit(RLIMIT_NOFILE, &soft_only);
+                }
+            }
+        }
+    }
 
     if (!g_foreground) {
         if (!daemonize_process()) {

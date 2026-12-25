@@ -13,7 +13,7 @@ namespace avium::rootd {
 
 // Wire framing constants (all multi-byte integers are little-endian).
 constexpr uint32_t ROOTD_MAGIC = 0x41565244u;  // "DRVA" in LE ('A','V','R','D')
-constexpr uint32_t ROOTD_VERSION = 1u;
+constexpr uint32_t ROOTD_VERSION = 2u;
 constexpr uint32_t ROOTD_HEADER_SIZE = 16u;
 constexpr uint32_t ROOTD_MAX_PAYLOAD = 16u * 1024u * 1024u;
 
